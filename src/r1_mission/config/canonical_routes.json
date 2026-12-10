@@ -1,0 +1,4559 @@
+{
+  "1": {
+    "zone": 1,
+    "distance_mm": 14194.533938587392,
+    "points": [
+      {
+        "x": 2250,
+        "y": 150,
+        "yaw": 0.0,
+        "speed": 0,
+        "stop": true
+      },
+      {
+        "x": 2227,
+        "y": 162,
+        "yaw": 0.0,
+        "speed": 50,
+        "stop": false
+      },
+      {
+        "x": 2206,
+        "y": 175,
+        "yaw": 0.0,
+        "speed": 52,
+        "stop": false
+      },
+      {
+        "x": 2189,
+        "y": 188,
+        "yaw": 0.0,
+        "speed": 56,
+        "stop": false
+      },
+      {
+        "x": 2175,
+        "y": 200,
+        "yaw": 0.0,
+        "speed": 59,
+        "stop": false
+      },
+      {
+        "x": 2164,
+        "y": 212,
+        "yaw": 0.0,
+        "speed": 66,
+        "stop": false
+      },
+      {
+        "x": 2156,
+        "y": 225,
+        "yaw": 0.0,
+        "speed": 85,
+        "stop": false
+      },
+      {
+        "x": 2152,
+        "y": 238,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 2150,
+        "y": 250,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 2148,
+        "y": 270,
+        "yaw": 11.25,
+        "speed": 105,
+        "stop": false
+      },
+      {
+        "x": 2142,
+        "y": 288,
+        "yaw": 22.5,
+        "speed": 105,
+        "stop": false
+      },
+      {
+        "x": 2133,
+        "y": 306,
+        "yaw": 33.75,
+        "speed": 105,
+        "stop": false
+      },
+      {
+        "x": 2121,
+        "y": 321,
+        "yaw": 45.0,
+        "speed": 105,
+        "stop": false
+      },
+      {
+        "x": 2106,
+        "y": 333,
+        "yaw": 56.25,
+        "speed": 105,
+        "stop": false
+      },
+      {
+        "x": 2088,
+        "y": 342,
+        "yaw": 67.5,
+        "speed": 105,
+        "stop": false
+      },
+      {
+        "x": 2070,
+        "y": 348,
+        "yaw": 78.75,
+        "speed": 105,
+        "stop": false
+      },
+      {
+        "x": 2050,
+        "y": 350,
+        "yaw": 90.0,
+        "speed": 105,
+        "stop": false
+      },
+      {
+        "x": 2000,
+        "y": 350,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1943,
+        "y": 350,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1886,
+        "y": 350,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1829,
+        "y": 350,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1771,
+        "y": 350,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1714,
+        "y": 350,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1657,
+        "y": 350,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1600,
+        "y": 350,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1543,
+        "y": 350,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1486,
+        "y": 350,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1429,
+        "y": 350,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1371,
+        "y": 350,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1314,
+        "y": 350,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1257,
+        "y": 350,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 350,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": true
+      },
+      {
+        "x": 1200,
+        "y": 350,
+        "yaw": -90.0,
+        "speed": 0,
+        "stop": true
+      },
+      {
+        "x": 1258,
+        "y": 350,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1317,
+        "y": 350,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1375,
+        "y": 350,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1433,
+        "y": 350,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1492,
+        "y": 350,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1550,
+        "y": 350,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1608,
+        "y": 350,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1667,
+        "y": 350,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1725,
+        "y": 350,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1783,
+        "y": 350,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1842,
+        "y": 350,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1900,
+        "y": 350,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1921,
+        "y": 351,
+        "yaw": -84.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1942,
+        "y": 354,
+        "yaw": -78.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1962,
+        "y": 360,
+        "yaw": -72.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1981,
+        "y": 367,
+        "yaw": -66.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 2000,
+        "y": 377,
+        "yaw": -60.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 2018,
+        "y": 388,
+        "yaw": -54.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 2034,
+        "y": 401,
+        "yaw": -48.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 2049,
+        "y": 416,
+        "yaw": -42.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 2062,
+        "y": 432,
+        "yaw": -36.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 2073,
+        "y": 450,
+        "yaw": -30.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 2083,
+        "y": 469,
+        "yaw": -24.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 2090,
+        "y": 488,
+        "yaw": -18.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 2096,
+        "y": 508,
+        "yaw": -12.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 2099,
+        "y": 529,
+        "yaw": -6.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 2100,
+        "y": 550,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 2100,
+        "y": 609,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 2100,
+        "y": 668,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 2100,
+        "y": 727,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 2100,
+        "y": 786,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 2100,
+        "y": 845,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 2100,
+        "y": 905,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 2100,
+        "y": 964,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 2100,
+        "y": 1023,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 2100,
+        "y": 1082,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 2100,
+        "y": 1141,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 2100,
+        "y": 1200,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": true
+      },
+      {
+        "x": 2050,
+        "y": 1200,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": true
+      },
+      {
+        "x": 2050,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 0,
+        "stop": true
+      },
+      {
+        "x": 1991,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1932,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1873,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1814,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1755,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1696,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1638,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1579,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1520,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1461,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1402,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1343,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1284,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1225,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1166,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1107,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1048,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 989,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 930,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 871,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 812,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 754,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 695,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 636,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 577,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 518,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 459,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 400,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": true
+      },
+      {
+        "x": 400,
+        "y": 1200,
+        "yaw": -180.0,
+        "speed": 0,
+        "stop": true
+      },
+      {
+        "x": 350,
+        "y": 1200,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": true
+      },
+      {
+        "x": 400,
+        "y": 1200,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": true
+      },
+      {
+        "x": 400,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 0,
+        "stop": true
+      },
+      {
+        "x": 456,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 512,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 567,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 623,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 679,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 735,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 790,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 846,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 902,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 958,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1013,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1069,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1125,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1140,
+        "y": 1201,
+        "yaw": -78.75,
+        "speed": 78,
+        "stop": false
+      },
+      {
+        "x": 1154,
+        "y": 1206,
+        "yaw": -67.5,
+        "speed": 78,
+        "stop": false
+      },
+      {
+        "x": 1167,
+        "y": 1213,
+        "yaw": -56.25,
+        "speed": 78,
+        "stop": false
+      },
+      {
+        "x": 1178,
+        "y": 1222,
+        "yaw": -45.0,
+        "speed": 78,
+        "stop": false
+      },
+      {
+        "x": 1187,
+        "y": 1233,
+        "yaw": -33.75,
+        "speed": 78,
+        "stop": false
+      },
+      {
+        "x": 1194,
+        "y": 1246,
+        "yaw": -22.5,
+        "speed": 78,
+        "stop": false
+      },
+      {
+        "x": 1199,
+        "y": 1260,
+        "yaw": -11.25,
+        "speed": 78,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1275,
+        "yaw": 0.0,
+        "speed": 78,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1331,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1387,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1442,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1498,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1554,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1610,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1665,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1721,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1777,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1833,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1888,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1944,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 2000,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": true
+      },
+      {
+        "x": 1200,
+        "y": 2000,
+        "yaw": 90.0,
+        "speed": 0,
+        "stop": true
+      },
+      {
+        "x": 1200,
+        "y": 2050,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": true
+      },
+      {
+        "x": 1200,
+        "y": 2000,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": true
+      },
+      {
+        "x": 1200,
+        "y": 2000,
+        "yaw": -180.0,
+        "speed": 0,
+        "stop": true
+      },
+      {
+        "x": 1200,
+        "y": 1944,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1888,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1833,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1777,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1721,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1665,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1610,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1554,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1498,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1442,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1387,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1331,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1275,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1201,
+        "y": 1260,
+        "yaw": -168.75,
+        "speed": 78,
+        "stop": false
+      },
+      {
+        "x": 1206,
+        "y": 1246,
+        "yaw": -157.5,
+        "speed": 78,
+        "stop": false
+      },
+      {
+        "x": 1213,
+        "y": 1233,
+        "yaw": -146.25,
+        "speed": 78,
+        "stop": false
+      },
+      {
+        "x": 1222,
+        "y": 1222,
+        "yaw": -135.0,
+        "speed": 78,
+        "stop": false
+      },
+      {
+        "x": 1233,
+        "y": 1213,
+        "yaw": -123.75,
+        "speed": 78,
+        "stop": false
+      },
+      {
+        "x": 1246,
+        "y": 1206,
+        "yaw": -112.5,
+        "speed": 78,
+        "stop": false
+      },
+      {
+        "x": 1260,
+        "y": 1201,
+        "yaw": -101.25,
+        "speed": 78,
+        "stop": false
+      },
+      {
+        "x": 1275,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 78,
+        "stop": false
+      },
+      {
+        "x": 1335,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1394,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1454,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1513,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1573,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1633,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1692,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1752,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1812,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1871,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1931,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1990,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 2050,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": true
+      },
+      {
+        "x": 2050,
+        "y": 1200,
+        "yaw": 0.0,
+        "speed": 0,
+        "stop": true
+      },
+      {
+        "x": 2100,
+        "y": 1200,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": true
+      },
+      {
+        "x": 2050,
+        "y": 1200,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": true
+      },
+      {
+        "x": 2050,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 0,
+        "stop": true
+      },
+      {
+        "x": 1991,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1932,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1873,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1814,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1755,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1696,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1638,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1579,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1520,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1461,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1402,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1343,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1284,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1225,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1166,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1107,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1048,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 989,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 930,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 871,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 812,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 754,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 695,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 636,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 577,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 518,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 459,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 400,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": true
+      },
+      {
+        "x": 400,
+        "y": 1200,
+        "yaw": -180.0,
+        "speed": 0,
+        "stop": true
+      },
+      {
+        "x": 350,
+        "y": 1200,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": true
+      },
+      {
+        "x": 400,
+        "y": 1200,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": true
+      },
+      {
+        "x": 400,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 0,
+        "stop": true
+      },
+      {
+        "x": 456,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 512,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 567,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 623,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 679,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 735,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 790,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 846,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 902,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 958,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1013,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1069,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1125,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1140,
+        "y": 1201,
+        "yaw": -78.75,
+        "speed": 78,
+        "stop": false
+      },
+      {
+        "x": 1154,
+        "y": 1206,
+        "yaw": -67.5,
+        "speed": 78,
+        "stop": false
+      },
+      {
+        "x": 1167,
+        "y": 1213,
+        "yaw": -56.25,
+        "speed": 78,
+        "stop": false
+      },
+      {
+        "x": 1178,
+        "y": 1222,
+        "yaw": -45.0,
+        "speed": 78,
+        "stop": false
+      },
+      {
+        "x": 1187,
+        "y": 1233,
+        "yaw": -33.75,
+        "speed": 78,
+        "stop": false
+      },
+      {
+        "x": 1194,
+        "y": 1246,
+        "yaw": -22.5,
+        "speed": 78,
+        "stop": false
+      },
+      {
+        "x": 1199,
+        "y": 1260,
+        "yaw": -11.25,
+        "speed": 78,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1275,
+        "yaw": 0.0,
+        "speed": 78,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1331,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1387,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1442,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1498,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1554,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1610,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1665,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1721,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1777,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1833,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1888,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1944,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 2000,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": true
+      },
+      {
+        "x": 1200,
+        "y": 2000,
+        "yaw": 90.0,
+        "speed": 0,
+        "stop": true
+      },
+      {
+        "x": 1200,
+        "y": 2050,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": true
+      },
+      {
+        "x": 1200,
+        "y": 2000,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": true
+      },
+      {
+        "x": 1200,
+        "y": 2000,
+        "yaw": -180.0,
+        "speed": 0,
+        "stop": true
+      },
+      {
+        "x": 1200,
+        "y": 1942,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1883,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1825,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1767,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1708,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1650,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1592,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1533,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1475,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1417,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1358,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1300,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1242,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1183,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1125,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1067,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1008,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 950,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 892,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 833,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 775,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 717,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 658,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 600,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 542,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 483,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 425,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1201,
+        "y": 410,
+        "yaw": -168.75,
+        "speed": 78,
+        "stop": false
+      },
+      {
+        "x": 1206,
+        "y": 396,
+        "yaw": -157.5,
+        "speed": 78,
+        "stop": false
+      },
+      {
+        "x": 1213,
+        "y": 383,
+        "yaw": -146.25,
+        "speed": 78,
+        "stop": false
+      },
+      {
+        "x": 1222,
+        "y": 372,
+        "yaw": -135.0,
+        "speed": 78,
+        "stop": false
+      },
+      {
+        "x": 1233,
+        "y": 363,
+        "yaw": -123.75,
+        "speed": 78,
+        "stop": false
+      },
+      {
+        "x": 1246,
+        "y": 356,
+        "yaw": -112.5,
+        "speed": 78,
+        "stop": false
+      },
+      {
+        "x": 1260,
+        "y": 351,
+        "yaw": -101.25,
+        "speed": 78,
+        "stop": false
+      },
+      {
+        "x": 1275,
+        "y": 350,
+        "yaw": -90.0,
+        "speed": 78,
+        "stop": false
+      },
+      {
+        "x": 1331,
+        "y": 350,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1387,
+        "y": 350,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1442,
+        "y": 350,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1498,
+        "y": 350,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1554,
+        "y": 350,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1610,
+        "y": 350,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1665,
+        "y": 350,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1721,
+        "y": 350,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1777,
+        "y": 350,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1833,
+        "y": 350,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1888,
+        "y": 350,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1944,
+        "y": 350,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 2000,
+        "y": 350,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": true
+      },
+      {
+        "x": 2000,
+        "y": 350,
+        "yaw": 90.0,
+        "speed": 0,
+        "stop": true
+      },
+      {
+        "x": 2050,
+        "y": 350,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 2070,
+        "y": 348,
+        "yaw": 78.75,
+        "speed": 105,
+        "stop": false
+      },
+      {
+        "x": 2088,
+        "y": 342,
+        "yaw": 67.5,
+        "speed": 105,
+        "stop": false
+      },
+      {
+        "x": 2106,
+        "y": 333,
+        "yaw": 56.25,
+        "speed": 105,
+        "stop": false
+      },
+      {
+        "x": 2121,
+        "y": 321,
+        "yaw": 45.0,
+        "speed": 105,
+        "stop": false
+      },
+      {
+        "x": 2133,
+        "y": 306,
+        "yaw": 33.75,
+        "speed": 105,
+        "stop": false
+      },
+      {
+        "x": 2142,
+        "y": 288,
+        "yaw": 22.5,
+        "speed": 105,
+        "stop": false
+      },
+      {
+        "x": 2148,
+        "y": 270,
+        "yaw": 11.25,
+        "speed": 105,
+        "stop": false
+      },
+      {
+        "x": 2150,
+        "y": 250,
+        "yaw": 0.0,
+        "speed": 105,
+        "stop": false
+      },
+      {
+        "x": 2152,
+        "y": 238,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 2156,
+        "y": 225,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 2164,
+        "y": 212,
+        "yaw": 0.0,
+        "speed": 85,
+        "stop": false
+      },
+      {
+        "x": 2175,
+        "y": 200,
+        "yaw": 0.0,
+        "speed": 66,
+        "stop": false
+      },
+      {
+        "x": 2189,
+        "y": 188,
+        "yaw": 0.0,
+        "speed": 59,
+        "stop": false
+      },
+      {
+        "x": 2206,
+        "y": 175,
+        "yaw": 0.0,
+        "speed": 56,
+        "stop": false
+      },
+      {
+        "x": 2227,
+        "y": 162,
+        "yaw": 0.0,
+        "speed": 52,
+        "stop": false
+      },
+      {
+        "x": 2250,
+        "y": 150,
+        "yaw": 0.0,
+        "speed": 50,
+        "stop": true
+      }
+    ],
+    "checkpoints": [
+      {
+        "name": "扫描任务码",
+        "x": 1200,
+        "y": 350,
+        "yaw": 270
+      },
+      {
+        "name": "第1批 · 原料取料",
+        "x": 2100,
+        "y": 1200,
+        "yaw": 0
+      },
+      {
+        "name": "第1批 · 粗加工",
+        "x": 350,
+        "y": 1200,
+        "yaw": 180
+      },
+      {
+        "name": "第1批 · 暂存",
+        "x": 1200,
+        "y": 2050,
+        "yaw": 90
+      },
+      {
+        "name": "第2批 · 原料取料",
+        "x": 2100,
+        "y": 1200,
+        "yaw": 0
+      },
+      {
+        "name": "第2批 · 粗加工",
+        "x": 350,
+        "y": 1200,
+        "yaw": 180
+      },
+      {
+        "name": "第2批 · 同色码垛",
+        "x": 1200,
+        "y": 2050,
+        "yaw": 90
+      },
+      {
+        "name": "返回启停区1",
+        "x": 2250.0,
+        "y": 150.0,
+        "yaw": 0.0
+      }
+    ]
+  },
+  "2": {
+    "zone": 2,
+    "distance_mm": 14241.088486879562,
+    "points": [
+      {
+        "x": 150,
+        "y": 150,
+        "yaw": 0.0,
+        "speed": 0,
+        "stop": true
+      },
+      {
+        "x": 173,
+        "y": 162,
+        "yaw": 0.0,
+        "speed": 50,
+        "stop": false
+      },
+      {
+        "x": 194,
+        "y": 175,
+        "yaw": 0.0,
+        "speed": 52,
+        "stop": false
+      },
+      {
+        "x": 211,
+        "y": 188,
+        "yaw": 0.0,
+        "speed": 56,
+        "stop": false
+      },
+      {
+        "x": 225,
+        "y": 200,
+        "yaw": 0.0,
+        "speed": 59,
+        "stop": false
+      },
+      {
+        "x": 236,
+        "y": 212,
+        "yaw": 0.0,
+        "speed": 66,
+        "stop": false
+      },
+      {
+        "x": 244,
+        "y": 225,
+        "yaw": 0.0,
+        "speed": 85,
+        "stop": false
+      },
+      {
+        "x": 248,
+        "y": 238,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 250,
+        "y": 250,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 252,
+        "y": 270,
+        "yaw": -11.25,
+        "speed": 105,
+        "stop": false
+      },
+      {
+        "x": 258,
+        "y": 288,
+        "yaw": -22.5,
+        "speed": 105,
+        "stop": false
+      },
+      {
+        "x": 267,
+        "y": 306,
+        "yaw": -33.75,
+        "speed": 105,
+        "stop": false
+      },
+      {
+        "x": 279,
+        "y": 321,
+        "yaw": -45.0,
+        "speed": 105,
+        "stop": false
+      },
+      {
+        "x": 294,
+        "y": 333,
+        "yaw": -56.25,
+        "speed": 105,
+        "stop": false
+      },
+      {
+        "x": 312,
+        "y": 342,
+        "yaw": -67.5,
+        "speed": 105,
+        "stop": false
+      },
+      {
+        "x": 330,
+        "y": 348,
+        "yaw": -78.75,
+        "speed": 105,
+        "stop": false
+      },
+      {
+        "x": 350,
+        "y": 350,
+        "yaw": -90.0,
+        "speed": 105,
+        "stop": false
+      },
+      {
+        "x": 400,
+        "y": 350,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 457,
+        "y": 350,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 514,
+        "y": 350,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 571,
+        "y": 350,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 629,
+        "y": 350,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 686,
+        "y": 350,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 743,
+        "y": 350,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 800,
+        "y": 350,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 857,
+        "y": 350,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 914,
+        "y": 350,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 971,
+        "y": 350,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1029,
+        "y": 350,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1086,
+        "y": 350,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1143,
+        "y": 350,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 350,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": true
+      },
+      {
+        "x": 1258,
+        "y": 350,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1317,
+        "y": 350,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1375,
+        "y": 350,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1433,
+        "y": 350,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1492,
+        "y": 350,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1550,
+        "y": 350,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1608,
+        "y": 350,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1667,
+        "y": 350,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1725,
+        "y": 350,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1783,
+        "y": 350,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1842,
+        "y": 350,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1900,
+        "y": 350,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1921,
+        "y": 351,
+        "yaw": -84.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1942,
+        "y": 354,
+        "yaw": -78.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1962,
+        "y": 360,
+        "yaw": -72.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1981,
+        "y": 367,
+        "yaw": -66.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 2000,
+        "y": 377,
+        "yaw": -60.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 2018,
+        "y": 388,
+        "yaw": -54.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 2034,
+        "y": 401,
+        "yaw": -48.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 2049,
+        "y": 416,
+        "yaw": -42.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 2062,
+        "y": 432,
+        "yaw": -36.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 2073,
+        "y": 450,
+        "yaw": -30.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 2083,
+        "y": 469,
+        "yaw": -24.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 2090,
+        "y": 488,
+        "yaw": -18.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 2096,
+        "y": 508,
+        "yaw": -12.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 2099,
+        "y": 529,
+        "yaw": -6.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 2100,
+        "y": 550,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 2100,
+        "y": 609,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 2100,
+        "y": 668,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 2100,
+        "y": 727,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 2100,
+        "y": 786,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 2100,
+        "y": 845,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 2100,
+        "y": 905,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 2100,
+        "y": 964,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 2100,
+        "y": 1023,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 2100,
+        "y": 1082,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 2100,
+        "y": 1141,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 2100,
+        "y": 1200,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": true
+      },
+      {
+        "x": 2050,
+        "y": 1200,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": true
+      },
+      {
+        "x": 2050,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 0,
+        "stop": true
+      },
+      {
+        "x": 1991,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1932,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1873,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1814,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1755,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1696,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1638,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1579,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1520,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1461,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1402,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1343,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1284,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1225,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1166,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1107,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1048,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 989,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 930,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 871,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 812,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 754,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 695,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 636,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 577,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 518,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 459,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 400,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": true
+      },
+      {
+        "x": 400,
+        "y": 1200,
+        "yaw": -180.0,
+        "speed": 0,
+        "stop": true
+      },
+      {
+        "x": 350,
+        "y": 1200,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": true
+      },
+      {
+        "x": 400,
+        "y": 1200,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": true
+      },
+      {
+        "x": 400,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 0,
+        "stop": true
+      },
+      {
+        "x": 456,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 512,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 567,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 623,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 679,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 735,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 790,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 846,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 902,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 958,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1013,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1069,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1125,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1140,
+        "y": 1201,
+        "yaw": -78.75,
+        "speed": 78,
+        "stop": false
+      },
+      {
+        "x": 1154,
+        "y": 1206,
+        "yaw": -67.5,
+        "speed": 78,
+        "stop": false
+      },
+      {
+        "x": 1167,
+        "y": 1213,
+        "yaw": -56.25,
+        "speed": 78,
+        "stop": false
+      },
+      {
+        "x": 1178,
+        "y": 1222,
+        "yaw": -45.0,
+        "speed": 78,
+        "stop": false
+      },
+      {
+        "x": 1187,
+        "y": 1233,
+        "yaw": -33.75,
+        "speed": 78,
+        "stop": false
+      },
+      {
+        "x": 1194,
+        "y": 1246,
+        "yaw": -22.5,
+        "speed": 78,
+        "stop": false
+      },
+      {
+        "x": 1199,
+        "y": 1260,
+        "yaw": -11.25,
+        "speed": 78,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1275,
+        "yaw": 0.0,
+        "speed": 78,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1331,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1387,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1442,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1498,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1554,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1610,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1665,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1721,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1777,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1833,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1888,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1944,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 2000,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": true
+      },
+      {
+        "x": 1200,
+        "y": 2000,
+        "yaw": 90.0,
+        "speed": 0,
+        "stop": true
+      },
+      {
+        "x": 1200,
+        "y": 2050,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": true
+      },
+      {
+        "x": 1200,
+        "y": 2000,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": true
+      },
+      {
+        "x": 1200,
+        "y": 2000,
+        "yaw": -180.0,
+        "speed": 0,
+        "stop": true
+      },
+      {
+        "x": 1200,
+        "y": 1944,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1888,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1833,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1777,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1721,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1665,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1610,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1554,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1498,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1442,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1387,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1331,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1275,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1201,
+        "y": 1260,
+        "yaw": -168.75,
+        "speed": 78,
+        "stop": false
+      },
+      {
+        "x": 1206,
+        "y": 1246,
+        "yaw": -157.5,
+        "speed": 78,
+        "stop": false
+      },
+      {
+        "x": 1213,
+        "y": 1233,
+        "yaw": -146.25,
+        "speed": 78,
+        "stop": false
+      },
+      {
+        "x": 1222,
+        "y": 1222,
+        "yaw": -135.0,
+        "speed": 78,
+        "stop": false
+      },
+      {
+        "x": 1233,
+        "y": 1213,
+        "yaw": -123.75,
+        "speed": 78,
+        "stop": false
+      },
+      {
+        "x": 1246,
+        "y": 1206,
+        "yaw": -112.5,
+        "speed": 78,
+        "stop": false
+      },
+      {
+        "x": 1260,
+        "y": 1201,
+        "yaw": -101.25,
+        "speed": 78,
+        "stop": false
+      },
+      {
+        "x": 1275,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 78,
+        "stop": false
+      },
+      {
+        "x": 1335,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1394,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1454,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1513,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1573,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1633,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1692,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1752,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1812,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1871,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1931,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1990,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 2050,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": true
+      },
+      {
+        "x": 2050,
+        "y": 1200,
+        "yaw": 0.0,
+        "speed": 0,
+        "stop": true
+      },
+      {
+        "x": 2100,
+        "y": 1200,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": true
+      },
+      {
+        "x": 2050,
+        "y": 1200,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": true
+      },
+      {
+        "x": 2050,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 0,
+        "stop": true
+      },
+      {
+        "x": 1991,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1932,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1873,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1814,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1755,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1696,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1638,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1579,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1520,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1461,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1402,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1343,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1284,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1225,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1166,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1107,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1048,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 989,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 930,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 871,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 812,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 754,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 695,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 636,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 577,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 518,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 459,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 400,
+        "y": 1200,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": true
+      },
+      {
+        "x": 400,
+        "y": 1200,
+        "yaw": -180.0,
+        "speed": 0,
+        "stop": true
+      },
+      {
+        "x": 350,
+        "y": 1200,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": true
+      },
+      {
+        "x": 400,
+        "y": 1200,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": true
+      },
+      {
+        "x": 400,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 0,
+        "stop": true
+      },
+      {
+        "x": 456,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 512,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 567,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 623,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 679,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 735,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 790,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 846,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 902,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 958,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1013,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1069,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1125,
+        "y": 1200,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1140,
+        "y": 1201,
+        "yaw": -78.75,
+        "speed": 78,
+        "stop": false
+      },
+      {
+        "x": 1154,
+        "y": 1206,
+        "yaw": -67.5,
+        "speed": 78,
+        "stop": false
+      },
+      {
+        "x": 1167,
+        "y": 1213,
+        "yaw": -56.25,
+        "speed": 78,
+        "stop": false
+      },
+      {
+        "x": 1178,
+        "y": 1222,
+        "yaw": -45.0,
+        "speed": 78,
+        "stop": false
+      },
+      {
+        "x": 1187,
+        "y": 1233,
+        "yaw": -33.75,
+        "speed": 78,
+        "stop": false
+      },
+      {
+        "x": 1194,
+        "y": 1246,
+        "yaw": -22.5,
+        "speed": 78,
+        "stop": false
+      },
+      {
+        "x": 1199,
+        "y": 1260,
+        "yaw": -11.25,
+        "speed": 78,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1275,
+        "yaw": 0.0,
+        "speed": 78,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1331,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1387,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1442,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1498,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1554,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1610,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1665,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1721,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1777,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1833,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1888,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 1944,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1200,
+        "y": 2000,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": true
+      },
+      {
+        "x": 1200,
+        "y": 2000,
+        "yaw": 90.0,
+        "speed": 0,
+        "stop": true
+      },
+      {
+        "x": 1200,
+        "y": 2050,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": true
+      },
+      {
+        "x": 1141,
+        "y": 2050,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1082,
+        "y": 2050,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 1023,
+        "y": 2050,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 964,
+        "y": 2050,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 905,
+        "y": 2050,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 845,
+        "y": 2050,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 786,
+        "y": 2050,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 727,
+        "y": 2050,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 668,
+        "y": 2050,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 609,
+        "y": 2050,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 550,
+        "y": 2050,
+        "yaw": 90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 529,
+        "y": 2049,
+        "yaw": 96.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 508,
+        "y": 2046,
+        "yaw": 102.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 488,
+        "y": 2040,
+        "yaw": 108.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 469,
+        "y": 2033,
+        "yaw": 114.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 450,
+        "y": 2023,
+        "yaw": 120.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 432,
+        "y": 2012,
+        "yaw": 126.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 416,
+        "y": 1999,
+        "yaw": 132.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 401,
+        "y": 1984,
+        "yaw": 138.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 388,
+        "y": 1968,
+        "yaw": 144.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 377,
+        "y": 1950,
+        "yaw": 150.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 367,
+        "y": 1931,
+        "yaw": 156.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 360,
+        "y": 1912,
+        "yaw": 162.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 354,
+        "y": 1892,
+        "yaw": 168.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 351,
+        "y": 1871,
+        "yaw": 174.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 350,
+        "y": 1850,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 350,
+        "y": 1790,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 350,
+        "y": 1730,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 350,
+        "y": 1670,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 350,
+        "y": 1610,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 350,
+        "y": 1550,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 350,
+        "y": 1490,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 350,
+        "y": 1430,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 350,
+        "y": 1370,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 350,
+        "y": 1310,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 350,
+        "y": 1250,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 350,
+        "y": 1190,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 350,
+        "y": 1130,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 350,
+        "y": 1070,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 350,
+        "y": 1010,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 350,
+        "y": 950,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 350,
+        "y": 890,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 350,
+        "y": 830,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 350,
+        "y": 770,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 350,
+        "y": 710,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 350,
+        "y": 650,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 350,
+        "y": 590,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 350,
+        "y": 530,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 350,
+        "y": 470,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 350,
+        "y": 410,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 350,
+        "y": 350,
+        "yaw": -180.0,
+        "speed": 120,
+        "stop": true
+      },
+      {
+        "x": 350,
+        "y": 350,
+        "yaw": -90.0,
+        "speed": 0,
+        "stop": true
+      },
+      {
+        "x": 400,
+        "y": 350,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 350,
+        "y": 350,
+        "yaw": -90.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 330,
+        "y": 348,
+        "yaw": -78.75,
+        "speed": 105,
+        "stop": false
+      },
+      {
+        "x": 312,
+        "y": 342,
+        "yaw": -67.5,
+        "speed": 105,
+        "stop": false
+      },
+      {
+        "x": 294,
+        "y": 333,
+        "yaw": -56.25,
+        "speed": 105,
+        "stop": false
+      },
+      {
+        "x": 279,
+        "y": 321,
+        "yaw": -45.0,
+        "speed": 105,
+        "stop": false
+      },
+      {
+        "x": 267,
+        "y": 306,
+        "yaw": -33.75,
+        "speed": 105,
+        "stop": false
+      },
+      {
+        "x": 258,
+        "y": 288,
+        "yaw": -22.5,
+        "speed": 105,
+        "stop": false
+      },
+      {
+        "x": 252,
+        "y": 270,
+        "yaw": -11.25,
+        "speed": 105,
+        "stop": false
+      },
+      {
+        "x": 250,
+        "y": 250,
+        "yaw": 0.0,
+        "speed": 105,
+        "stop": false
+      },
+      {
+        "x": 248,
+        "y": 238,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 244,
+        "y": 225,
+        "yaw": 0.0,
+        "speed": 120,
+        "stop": false
+      },
+      {
+        "x": 236,
+        "y": 212,
+        "yaw": 0.0,
+        "speed": 85,
+        "stop": false
+      },
+      {
+        "x": 225,
+        "y": 200,
+        "yaw": 0.0,
+        "speed": 66,
+        "stop": false
+      },
+      {
+        "x": 211,
+        "y": 188,
+        "yaw": 0.0,
+        "speed": 59,
+        "stop": false
+      },
+      {
+        "x": 194,
+        "y": 175,
+        "yaw": 0.0,
+        "speed": 56,
+        "stop": false
+      },
+      {
+        "x": 173,
+        "y": 162,
+        "yaw": 0.0,
+        "speed": 52,
+        "stop": false
+      },
+      {
+        "x": 150,
+        "y": 150,
+        "yaw": 0.0,
+        "speed": 50,
+        "stop": true
+      }
+    ],
+    "checkpoints": [
+      {
+        "name": "扫描任务码",
+        "x": 1200,
+        "y": 350,
+        "yaw": 270
+      },
+      {
+        "name": "第1批 · 原料取料",
+        "x": 2100,
+        "y": 1200,
+        "yaw": 0
+      },
+      {
+        "name": "第1批 · 粗加工",
+        "x": 350,
+        "y": 1200,
+        "yaw": 180
+      },
+      {
+        "name": "第1批 · 暂存",
+        "x": 1200,
+        "y": 2050,
+        "yaw": 90
+      },
+      {
+        "name": "第2批 · 原料取料",
+        "x": 2100,
+        "y": 1200,
+        "yaw": 0
+      },
+      {
+        "name": "第2批 · 粗加工",
+        "x": 350,
+        "y": 1200,
+        "yaw": 180
+      },
+      {
+        "name": "第2批 · 同色码垛",
+        "x": 1200,
+        "y": 2050,
+        "yaw": 90
+      },
+      {
+        "name": "返回启停区2",
+        "x": 150.0,
+        "y": 150.0,
+        "yaw": 0.0
+      }
+    ]
+  }
+}
