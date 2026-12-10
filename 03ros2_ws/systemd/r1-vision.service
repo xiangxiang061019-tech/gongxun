@@ -1,0 +1,33 @@
+[Unit]
+Description=R1 ROS2 vision node (compressed image -> materials / rings)
+Documentation=file:///home/youyeetoo/ros2_ws/README.md
+After=network.target r1-camera.service
+# 弱依赖：camera_node 不在时本节点仍应启动（订阅惰性，等消息来）。
+# 与 r1-qr 同理 —— 相机重启不该连带把识别节点拉下去。
+Wants=r1-camera.service
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=youyeetoo
+Group=youyeetoo
+WorkingDirectory=/home/youyeetoo/ros2_ws
+Environment=HOME=/home/youyeetoo
+Environment=XDG_RUNTIME_DIR=/run/user/1000
+# 识别只要订阅图像，不需要碰 /dev/video*（相机归 camera_node 独占）。
+# process_hz=0 = 每帧都算（不限速）：单帧 10~17ms（解码 6.7 + 扫描 7~10），
+# 30fps 下只用掉 ~50% 一个核，A76 独占 4 个核完全够 —— 要的就是发布率跟上
+# 相机帧率（实测 28~30Hz），画面上标记才不「一顿一顿」。
+# ★ 别写 15/30 这类贴着相机帧率的 Hz：skip 判据是「距上次处理 < 1/hz」，
+#   撞上 33.3ms 的帧网格会整数分频，15 实测只跑出 13.4Hz（白扔一半算力）。
+ExecStart=/home/youyeetoo/ros2_ws/bin/ros2_run.sh r1_vision vision_node --ros-args -p process_hz:=0.0
+KillSignal=SIGTERM
+TimeoutStopSec=15
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

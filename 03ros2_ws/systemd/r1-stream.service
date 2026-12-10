@@ -1,0 +1,25 @@
+[Unit]
+Description=R1 ROS2 MJPEG stream node (HTTP :8090, upper-GUI tuning tool)
+Documentation=file:///home/youyeetoo/ros2_ws/README.md
+After=network.target r1-camera.service
+Wants=r1-camera.service
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=youyeetoo
+Group=youyeetoo
+WorkingDirectory=/home/youyeetoo/ros2_ws
+Environment=HOME=/home/youyeetoo
+Environment=XDG_RUNTIME_DIR=/run/user/1000
+ExecStart=/home/youyeetoo/ros2_ws/bin/ros2_run.sh r1_stream stream_node
+KillSignal=SIGTERM
+TimeoutStopSec=15
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

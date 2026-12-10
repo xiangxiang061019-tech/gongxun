@@ -1,0 +1,23 @@
+r1_ui_bridge:
+  ros__parameters:
+    host: 0.0.0.0
+    port: 80
+    board_api: http://127.0.0.1:8091/api/v3
+    stream_url: http://127.0.0.1:8090
+    odom_timeout_s: 1.0
+    poll_interval_s: 1.0
+    map_frame: map
+    base_frame: base_link
+    # Map-only test mode: start the route without radar or QR gates.
+    # Restore both values to true before competition validation.
+    mission_startup_scan_enabled: false
+    mission_wait_for_task_code: false
+    replay_start_service: /replay/start
+    select_zone_service: /r1/select_start_zone
+    mission_action: /r1/run_mission
+    motion_service: /r1/base/set_motion_enabled
+    arm_service: /r1/base/arm_command
+    ops_service: /r1/base/ops_command
+    motor_service: /r1/base/motor_debug
+    service_reset: /r1/base/service_reset
+    emergency_stop_service: /r1/base/emergency_stop

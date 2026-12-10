@@ -1,0 +1,9 @@
+uint8 op
+uint8 axis
+int32 target_cmm
+uint16 speed
+uint16 accel
+int32 goal
+---
+bool success
+string message

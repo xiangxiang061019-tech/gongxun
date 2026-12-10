@@ -1,0 +1,28 @@
+[Unit]
+Description=R1 ROS2 QR decode node (compressed image -> TaskCode)
+Documentation=file:///home/youyeetoo/ros2_ws/README.md
+After=network.target r1-camera.service
+# 弱依赖：camera_node 不在时本节点仍应启动（订阅是惰性的，等消息来）。
+# 用 Wants 而非 Requires —— 相机挂了不该连带把识别节点也停掉，
+# 否则 camera_node 重启期间 qr_node 会被 systemd 一起拉下去，锁存状态丢失。
+Wants=r1-camera.service
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=youyeetoo
+Group=youyeetoo
+WorkingDirectory=/home/youyeetoo/ros2_ws
+Environment=HOME=/home/youyeetoo
+Environment=XDG_RUNTIME_DIR=/run/user/1000
+ExecStart=/home/youyeetoo/ros2_ws/bin/ros2_run.sh r1_qr qr_node
+KillSignal=SIGTERM
+TimeoutStopSec=15
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

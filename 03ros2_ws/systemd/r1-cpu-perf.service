@@ -1,0 +1,16 @@
+[Unit]
+Description=R1 CPU governor = performance + desktop affinity (RK3588: 4xA76 + 4xA55)
+After=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'for p in /sys/devices/system/cpu/cpufreq/policy*; do echo performance > $p/scaling_governor; done'
+# 桌面会话（gnome-shell/Xorg 实测吃 0.5 个核）钉到小核，别抢物料识别的大核。
+# ★ 为什么用脚本而不是直接写在 ExecStartPost 里：systemd 会对 $ 做变量替换，
+#   带 $(...) 的一行必须全部转义成 $$ —— 写成独立脚本可读也可测。
+# ★ 为什么不用 user.slice 的 CPUAffinity：实测对已存在进程不生效。
+ExecStartPost=/usr/local/bin/r1-desktop-affinity.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

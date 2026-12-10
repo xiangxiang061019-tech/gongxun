@@ -1,0 +1,6 @@
+string mode
+bool reset_history
+---
+bool success
+string active_mode
+string message

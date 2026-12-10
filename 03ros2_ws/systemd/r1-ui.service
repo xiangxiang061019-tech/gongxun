@@ -1,0 +1,21 @@
+[Unit]
+Description=R1 ROS2 competition web control and debug UI
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=youyeetoo
+Group=youyeetoo
+WorkingDirectory=/home/youyeetoo/ros2_ws
+Environment=HOME=/home/youyeetoo
+Environment=XDG_RUNTIME_DIR=/run/user/1000
+ExecStart=/bin/bash -lc 'source /opt/ros/humble/setup.bash && source /home/youyeetoo/ros2_ws/install/setup.bash && exec ros2 launch r1_ui ui.launch.py'
+Restart=always
+RestartSec=3
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+
+[Install]
+WantedBy=multi-user.target

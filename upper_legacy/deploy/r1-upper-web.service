@@ -1,0 +1,24 @@
+[Unit]
+Description=R1 smart-transport upper web service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=youyeetoo
+SupplementaryGroups=dialout
+WorkingDirectory=/home/youyeetoo/IndustrialTraining/upper
+Environment=PYTHONUTF8=1
+Environment=WEB_DEBUG_PORT=80
+Environment=UPPER_SERIAL_PORT=/dev/ttyS7
+Environment=UPPER_SERIAL_BAUD=460800
+Environment=R1_BOARD_API=http://127.0.0.1:8091/api/v3
+Environment=R1_VISION_URL=http://127.0.0.1:8090
+ExecStart=/home/youyeetoo/IndustrialTraining/upper/start_web_r1.sh
+Restart=always
+RestartSec=2
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,81 @@
+mission:
+  frame_id: map
+  corridors:
+    x_m: [0.35, 1.20, 2.05]
+    y_m: [0.30, 1.20, 2.05]
+    corner_radius_m: 0.24
+    access:
+      - terminal_m: [2.25, 0.15]
+        lane_m: [2.185, 0.30]
+      - terminal_m: [0.15, 0.15]
+        lane_m: [0.215, 0.30]
+      - terminal_m: [1.20, 0.30]
+        lane_m: [1.20, 0.30]
+      - terminal_m: [0.35, 1.20]
+        lane_m: [0.40, 1.20]
+      - terminal_m: [1.20, 2.05]
+        lane_m: [1.20, 2.00]
+      - terminal_m: [2.05, 1.20]
+        lane_m: [2.05, 1.20]
+  start_zones:
+    - zone: 1
+      name: 启停区1
+      x: 2.25
+      y: 0.15
+      yaw_deg: 90.0
+    - zone: 2
+      name: 启停区2
+      x: 0.15
+      y: 0.15
+      yaw_deg: 90.0
+  checkpoints:
+    - name: 扫描任务码
+      stage: QR_SCAN
+      x: 1.20
+      y: 0.30
+      yaw_deg: 0.0
+      dwell_s: 1.0
+      wait_for_task_code: true
+      timeout_s: 90.0
+    - name: 第1批原料取料
+      stage: RAW_PICK_1
+      x: 2.05
+      y: 1.20
+      yaw_deg: 90.0
+      dwell_s: 1.0
+    - name: 第1批粗加工
+      stage: ROUGH_1
+      x: 0.35
+      y: 1.20
+      yaw_deg: -90.0
+      dwell_s: 1.0
+    - name: 第1批暂存
+      stage: STORAGE_1
+      x: 1.20
+      y: 2.05
+      yaw_deg: 180.0
+      dwell_s: 1.0
+    - name: 第2批原料取料
+      stage: RAW_PICK_2
+      x: 2.05
+      y: 1.20
+      yaw_deg: 90.0
+      dwell_s: 1.0
+    - name: 第2批粗加工
+      stage: ROUGH_2
+      x: 0.35
+      y: 1.20
+      yaw_deg: -90.0
+      dwell_s: 1.0
+    - name: 第2批同色码垛
+      stage: STORAGE_2
+      x: 1.20
+      y: 2.05
+      yaw_deg: 180.0
+      dwell_s: 1.0
+    - name: 返回启停区
+      stage: RETURN_TO_START
+      x: 0.0
+      y: 0.0
+      yaw_deg: 90.0
+      dwell_s: 1.0

@@ -1,0 +1,31 @@
+[Unit]
+Description=R1 ROS2 watchdog node (camera health -> /diagnostics)
+Documentation=file:///home/youyeetoo/ros2_ws/README.md
+After=network.target r1-camera.service
+# 弱依赖：守护的价值恰恰在 camera_node 挂了的时候，绝不能因它挂了而不启动。
+Wants=r1-camera.service
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=youyeetoo
+Group=youyeetoo
+WorkingDirectory=/home/youyeetoo/ros2_ws
+Environment=HOME=/home/youyeetoo
+Environment=XDG_RUNTIME_DIR=/run/user/1000
+# ★ auto_recover 默认关（只诊断不动手）。要开自动恢复必须同时满足：
+#   ① 显式传 --ros-args -p auto_recover:=true
+#   ② r1-camera.service 当前 active（绝不 start 未运行的单元）
+#   这是用户 m01918 第③条「板子开机不自启推流」的延伸约束：
+#   守护只修已在跑的东西，不擅自拉起任何服务。
+ExecStart=/home/youyeetoo/ros2_ws/bin/ros2_run.sh r1_watchdog watchdog_node
+KillSignal=SIGTERM
+TimeoutStopSec=15
+Restart=always
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

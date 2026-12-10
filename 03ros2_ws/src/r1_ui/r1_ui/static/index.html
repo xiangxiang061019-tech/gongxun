@@ -1,0 +1,489 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>R1 视觉与机械臂控制台</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">R1</div>
+      <div class="brand-text">
+        <strong>R1 控制台</strong>
+        <small>VISION · ARM · TRAY</small>
+      </div>
+    </div>
+
+    <nav class="tabs" role="tablist">
+      <button class="tab-btn active" data-tab="vision" type="button">视觉与算法</button>
+      <button class="tab-btn" data-tab="arm" type="button">机械臂与夹爪</button>
+    </nav>
+
+    <div class="topbar-right">
+      <span class="link-chip" id="chip-link"><i></i><span id="chip-link-txt">等待连接</span></span>
+      <span class="chip-badge" id="chip-mode">模式 --</span>
+      <span class="chip-badge mono" id="chip-qr">任务码 --</span>
+      <button class="btn ghost sm" id="btn-stop" type="button">停止</button>
+      <button class="btn estop sm" id="btn-estop" type="button">急停</button>
+    </div>
+  </header>
+
+  <main id="main">
+    <div class="container">
+      <!-- ==================== 1. 视觉与算法 ==================== -->
+      <section class="page active" id="page-vision">
+        <div class="grid-vision">
+          <!-- 左主区：算法标注视频画布 + 模式控制 -->
+          <div class="col-main">
+            <article class="card hero-card">
+              <div class="card-head">
+                <div>
+                  <h2>实时视觉画布</h2>
+                  <span class="sub" id="stream-meta">已开启算法结果叠加（?overlay=1）</span>
+                </div>
+                <div class="btn-row wrap">
+                  <div class="seg" id="stream-source-seg">
+                    <button class="seg-btn active" data-src="main-ov" type="button">主摄叠加</button>
+                    <button class="seg-btn" data-src="main-raw" type="button">主摄原图</button>
+                    <button class="seg-btn" data-src="qr-ov" type="button">扫码叠加</button>
+                  </div>
+                  <button class="btn ghost sm" id="btn-stream-reconnect" type="button">重连</button>
+                  <button class="btn primary sm" id="btn-stream-start" type="button">启流</button>
+                  <button class="btn ghost sm" id="btn-stream-stop" type="button">停流</button>
+                </div>
+              </div>
+
+              <div class="video-frame">
+                <img id="vision-stream" src="/api/vision/stream?camera=main&overlay=1" alt="算法叠加视频流">
+                <div class="video-placeholder" id="video-placeholder" hidden>
+                  <div>视频流未连接，点击右上「启流」或「重连」</div>
+                </div>
+                <div class="video-hud">
+                  <span class="hud-pill ok" id="hud-mode">mode: --</span>
+                  <span class="hud-pill" id="hud-mat">物料: 0</span>
+                  <span class="hud-pill" id="hud-stream-fps">流: --</span>
+                </div>
+              </div>
+
+              <div class="mode-bar">
+                <span class="mode-title">工位视觉模式</span>
+                <div class="mode-pills" id="vision-mode-btns">
+                  <button class="btn mode-btn" data-mode="material" type="button">物料识别</button>
+                  <button class="btn mode-btn" data-mode="turntable" type="button">转盘外圆</button>
+                  <button class="btn mode-btn" data-mode="pickup" type="button">抓取区</button>
+                  <button class="btn mode-btn" data-mode="ring_station" type="button">三圆环</button>
+                  <button class="btn mode-btn" data-mode="ring_stacking" type="button">码垛对位</button>
+                  <button class="btn mode-btn" data-mode="all" type="button">全开</button>
+                  <button class="btn mode-btn" data-mode="idle" type="button">休眠</button>
+                </div>
+              </div>
+            </article>
+
+            <!-- 单帧验证与色彩标定 -->
+            <article class="card">
+              <div class="card-head">
+                <div>
+                  <h2>单帧诊断与色彩标定</h2>
+                  <span class="sub">按当前帧直接生成算法检测标注图</span>
+                </div>
+                <button class="btn soft-blue sm" id="btn-calib-auto" type="button">六色自动标定</button>
+              </div>
+              <div class="btn-row wrap">
+                <button class="btn ghost sm" data-board-run="turntable" type="button">转盘跑一帧</button>
+                <button class="btn ghost sm" data-board-run="pickup" type="button">抓取区跑一帧</button>
+                <button class="btn ghost sm" data-board-run="rings" type="button">三圆环跑一帧</button>
+                <button class="btn ghost sm" data-board-run="stacked" type="button">码垛跑一帧</button>
+              </div>
+              <div class="diag-preview-box" id="diag-preview-box" hidden>
+                <div class="diag-preview-head">
+                  <strong id="diag-preview-title">单帧预览</strong>
+                  <button class="btn ghost sm" id="btn-diag-close" type="button">收起</button>
+                </div>
+                <img id="diag-preview-img" alt="单帧算法结果">
+                <pre class="diag-meta" id="diag-preview-meta"></pre>
+              </div>
+            </article>
+
+            <!-- 三圆环与底盘方向一键标定 -->
+            <article class="card" id="ring-calib-card">
+              <div class="card-head">
+                <div>
+                  <h2>三圆环与底盘方向一键标定</h2>
+                  <span class="sub">标定 ring_station.json（±1.5mm 1环基准）与 station_align.json（3×3 方向矩阵）</span>
+                </div>
+                <span class="pill" id="rc-status-pill">--</span>
+              </div>
+              <div class="status-line mono" id="rc-status-summary">正在读取标定文件与 /odom 状态...</div>
+              <div class="btn-row wrap mt10">
+                <label class="field-inline">
+                  <span>环间距(mm)</span>
+                  <input id="rc-spacing" type="number" step="1" min="50" max="400" value="150">
+                </label>
+                <button class="btn primary sm" id="btn-rc-quick" type="button">一键标定三圆环</button>
+                <button class="btn soft-blue sm" id="btn-rc-verify" type="button">静态验方向(不动电机)</button>
+                <button class="btn ghost sm" id="btn-rc-refresh" type="button">刷新状态</button>
+              </div>
+
+              <details class="fold-box mt10" open>
+                <summary class="summary-toggle">四步手推标定 3×3 底盘方向矩阵（全程不动电机）</summary>
+                <div class="sub mt8">/odom 在线时自动读取 OPS 位移；/odom 离线时自动采用下方手推参考值，标定后粗加工区与暂存区共用。</div>
+                <div class="btn-row wrap mt8">
+                  <button class="btn ghost sm" id="btn-rc-step-ref" data-rc-step="ref" type="button">1. 采基准(Ref)</button>
+                  <button class="btn ghost sm" id="btn-rc-step-x" data-rc-step="x" type="button">2. 前推(+X)</button>
+                  <button class="btn ghost sm" id="btn-rc-step-y" data-rc-step="y" type="button">3. 左推(+Y)</button>
+                  <button class="btn ghost sm" id="btn-rc-step-yaw" data-rc-step="yaw" type="button">4. 左转(+Yaw)</button>
+                </div>
+                <div class="btn-row wrap mt8">
+                  <label class="field-inline"><span>前推X(mm)</span><input id="rc-dx" type="number" step="1" value="30"></label>
+                  <label class="field-inline"><span>左推Y(mm)</span><input id="rc-dy" type="number" step="1" value="30"></label>
+                  <label class="field-inline"><span>左转Yaw(°)</span><input id="rc-dyaw" type="number" step="0.5" value="8"></label>
+                  <label class="chk"><input id="rc-use-manual" type="checkbox"><span>强制用手动值</span></label>
+                </div>
+                <div class="btn-row wrap mt8">
+                  <button class="btn primary sm" id="btn-rc-solve" type="button" disabled>解算并保存 3×3 矩阵</button>
+                  <button class="btn ghost sm" id="btn-rc-reset" type="button">重置步骤</button>
+                </div>
+              </details>
+              <pre class="diag-meta" id="rc-output" hidden></pre>
+            </article>
+          </div>
+
+          <!-- 右侧栏：检测遥测 + 转盘追抓 + 视觉跟随 -->
+          <div class="col-side">
+            <article class="card">
+              <div class="card-head">
+                <h2>算法输出遥测</h2>
+                <span class="pill" id="vision-age-pill">--</span>
+              </div>
+              <div class="det-grid">
+                <div class="det-block">
+                  <div class="det-label">转盘外圆 · /r1/vision/turntable</div>
+                  <div class="det-val" id="det-turntable">--</div>
+                </div>
+                <div class="det-block">
+                  <div class="det-label">抓取区 · /r1/vision/pickup</div>
+                  <div class="det-val" id="det-pickup">--</div>
+                </div>
+                <div class="det-block">
+                  <div class="det-label">三圆环 / 码垛 · /r1/vision/rings</div>
+                  <div class="det-val" id="det-rings">--</div>
+                </div>
+              </div>
+              <div class="mat-head">
+                <span>物料识别列表</span>
+                <span class="sub" id="mat-count">0 件</span>
+              </div>
+              <div class="mat-list" id="mat-list">
+                <div class="sub">暂无物料</div>
+              </div>
+            </article>
+
+            <article class="card" id="servo-grab-card">
+              <div class="card-head">
+                <div>
+                  <h2>观测锁圆 → 圆心下方解算(X/R)抓 → 入车载料盘</h2>
+                  <span class="sub">机械臂参数实时跟随「机械臂与夹爪」写入的速度/阻尼；在观测位锁定转盘圆心，对圆心下方色块实时解算 (X, R) 并按设定 Z 直接抓</span>
+                </div>
+                <span class="pill" id="sg-state-pill">待命</span>
+              </div>
+              <div class="ctrl-row wrap">
+                <label class="field-inline">
+                  <span>颜色</span>
+                  <select id="sg-color">
+                    <option value="0">0 任意色</option>
+                    <option value="1">1 红</option>
+                    <option value="2">2 黄</option>
+                    <option value="3">3 蓝</option>
+                    <option value="4" selected>4 绿</option>
+                    <option value="5">5 黑</option>
+                    <option value="6">6 浅蓝</option>
+                  </select>
+                </label>
+                <label class="field-inline">
+                  <span>槽位</span>
+                  <select id="sg-slot">
+                    <option value="0" selected>0</option>
+                    <option value="1">1</option>
+                    <option value="2">2</option>
+                  </select>
+                </label>
+                <button class="btn primary sm" id="btn-sg-grab-all" type="button">一键抓完转盘(连抓入盘)</button>
+                <button class="btn soft-blue sm" id="btn-sg-grab" type="button">单次观测→解算抓</button>
+                <button class="btn soft-blue sm" id="btn-sg-align" type="button">仅对圆粗对位</button>
+                <button class="btn soft-amber sm" id="btn-sg-solve" type="button">仅实时解算(X/R)</button>
+                <button class="btn ghost sm" id="btn-sg-track" type="button">仅悬停追踪</button>
+                <button class="btn danger sm" id="btn-sg-stop" type="button">停止</button>
+              </div>
+              <div class="status-line" id="sg-detail">等待示教装盘位或直接启动调试</div>
+              <div class="sub mono mt8" id="sg-pose-summary">--</div>
+              <div class="sub mono mt8" id="sg-uv-info">夹爪中心UV: --</div>
+              <div class="sub mono mt8" id="sg-live-metrics">视觉误差: -- | 底盘: -- | X速度: --</div>
+              <div class="btn-row wrap mt8">
+                <button class="btn soft-amber sm" id="btn-sg-teach-observe" type="button">记当前为观测对圆位(X/R/Z)</button>
+                <button class="btn soft-blue sm" id="btn-sg-go-observe" type="button">一键去观测位</button>
+                <button class="btn soft-amber sm" id="btn-sg-teach-tray" type="button">记当前为装盘位(X/R/Z)</button>
+                <button class="btn ghost sm" id="btn-sg-teach-grab-z" type="button">记当前Z为抓料Z</button>
+                <button class="btn soft-amber sm" id="btn-sg-teach-uv" type="button">记当前料心为夹爪UV</button>
+                <button class="btn ghost sm" id="btn-sg-teach-start" type="button">记当前为追踪起点</button>
+                <button class="btn ghost sm" id="btn-sg-teach-ttref" type="button">记圆盘像素基准</button>
+                <button class="btn soft-blue sm" id="btn-sg-preview-tray" type="button">安全Z试移装盘上方</button>
+              </div>
+              <details class="mt8 fold-box">
+                <summary class="summary-toggle">圆心下方解算参数 / 对圆与伺服参数 / 装盘（臂速/阻尼按机械臂页写入值）</summary>
+                <div class="param-grid mt8">
+                  <label><span>观测X(mm)</span><input id="sg-obs-x" type="number" step="0.5"></label>
+                  <label><span>观测R(°)</span><input id="sg-obs-r" type="number" step="0.5"></label>
+                  <label><span>观测Z(mm)</span><input id="sg-obs-z" type="number" step="0.5"></label>
+                  <label><span>安全Z(≥75)</span><input id="sg-safe-z" type="number" step="0.5"></label>
+                  <label><span>盲区Z(mm)</span><input id="sg-blind-z" type="number" step="0.5"></label>
+                  <label><span>抓料Z(mm)</span><input id="sg-grab-z" type="number" step="0.5"></label>
+                  <label><span>px/mm_u</span><input id="sg-ppm-u" type="number" step="0.1"></label>
+                  <label><span>px/mm_v</span><input id="sg-ppm-v" type="number" step="0.1"></label>
+                  <label><span>臂基长L0(mm)</span><input id="sg-l0" type="number" step="1"></label>
+                  <label><span>R符号(±1)</span><input id="sg-sign-r" type="number" step="1"></label>
+                  <label><span>下方最小Δv(px)</span><input id="sg-below-dv" type="number" step="5"></label>
+                  <label><span>下方半宽(px)</span><input id="sg-below-hw" type="number" step="10"></label>
+                  <label><span>静止阈值(px)</span><input id="sg-still-px" type="number" step="1"></label>
+                  <label><span>静止时长(s)</span><input id="sg-still-dwell" type="number" step="0.05"></label>
+                  <label><span>连抓件数</span><input id="sg-grab-count" type="number" min="1" max="6" step="1"></label>
+                  <label><span>装盘X(mm)</span><input id="sg-tray-x" type="number" step="0.5"></label>
+                  <label><span>装盘R(°)</span><input id="sg-tray-r" type="number" step="0.5"></label>
+                  <label><span>放盘Z(mm)</span><input id="sg-tray-z" type="number" step="0.5"></label>
+                  <label><span>圆盘容差(px)</span><input id="sg-align-tol" type="number" step="5"></label>
+                  <label><span>槽轨比(×R)</span><input id="sg-tt-ratio" type="number" step="0.05"></label>
+                  <label><span>对圆限速(mm/s)</span><input id="sg-align-vmax" type="number" step="10"></label>
+                  <label><span>对圆围栏(mm)</span><input id="sg-align-fence" type="number" min="20" max="1000" step="10"></label>
+                  <label><span>横移Kp_vy</span><input id="sg-kp-vy" type="number" step="0.01"></label>
+                  <label><span>最大vy(mm/s)</span><input id="sg-max-vy" type="number" step="5"></label>
+                  <label><span>vy符号(±1)</span><input id="sg-sign-vy" type="number" step="1"></label>
+                  <label><span>X增益Kp_x</span><input id="sg-kp-x" type="number" step="0.01"></label>
+                  <label><span>X符号(±1)</span><input id="sg-sign-x" type="number" step="1"></label>
+                  <label><span>前辅Kp_vx</span><input id="sg-kp-vx" type="number" step="0.01"></label>
+                  <label><span>最大vx(mm/s)</span><input id="sg-max-vx" type="number" step="5"></label>
+                  <label><span>vx符号(±1)</span><input id="sg-sign-vx" type="number" step="1"></label>
+                  <label><span>锁角Kp_yaw</span><input id="sg-kp-yaw" type="number" step="0.1"></label>
+                  <label><span>前后围栏(mm)</span><input id="sg-fence-x" type="number" step="5"></label>
+                  <label><span>横移围栏(mm)</span><input id="sg-fence-y" type="number" step="5"></label>
+                  <label><span>死区(px)</span><input id="sg-deadband" type="number" step="1"></label>
+                  <label><span>锁定宽(px)</span><input id="sg-lock-tol" type="number" step="1"></label>
+                  <label><span>锁定保持(s)</span><input id="sg-lock-hold" type="number" step="0.02"></label>
+                  <label><span>夹爪速度</span><input id="sg-grip-speed" type="number" min="0" max="4095" step="50"></label>
+                  <label><span>托盘速度</span><input id="sg-tray-speed" type="number" min="0" max="4095" step="50"></label>
+                </div>
+                <div class="ctrl-row mt8 wrap">
+                  <label class="chk"><input id="sg-below-mode" type="checkbox" checked><span>圆心下方解算(X/R)抓</span></label>
+                  <label class="chk"><input id="sg-ret-obs" type="checkbox" checked><span>放盘后回观测位</span></label>
+                  <label class="chk"><input id="sg-use-obs" type="checkbox" checked><span>对圆前先去观测位</span></label>
+                  <label class="chk"><input id="sg-align-first" type="checkbox" checked><span>抓前先对转盘外圆</span></label>
+                  <label class="chk"><input id="sg-place-tray" type="checkbox" checked><span>抓后入车载料盘</span></label>
+                  <label class="chk"><input id="sg-tt-auto-ref" type="checkbox" disabled><span>自动基准停用，请记圆盘基准</span></label>
+                  <label class="chk"><input id="sg-auto-next" type="checkbox" checked><span>入盘切下一槽</span></label>
+                  <label class="chk"><input id="sg-use-vx" type="checkbox" checked><span>底盘vx辅助前后</span></label>
+                  <label class="chk"><input id="sg-freeze-chassis" type="checkbox" checked><span>对圆后锁死底盘(只臂抓)</span></label>
+                  <label class="chk"><input id="sg-use-ops" type="checkbox" checked><span>OPS锁角+围栏</span></label>
+                  <label class="chk"><input id="sg-req-stable" type="checkbox"><span>仅追稳定目标</span></label>
+                  <label class="chk"><input id="sg-move-start" type="checkbox"><span>抓前移至起点</span></label>
+                </div>
+                <div class="btn-row wrap mt8">
+                  <button class="btn primary sm" id="btn-sg-save" type="button">保存参数</button>
+                </div>
+              </details>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== 2. 机械臂与夹爪 ==================== -->
+      <section class="page" id="page-arm">
+        <article class="card" style="margin-bottom:16px">
+          <div class="card-head" style="margin-bottom:0">
+            <div>
+              <h2>全轴开机自动回零 (R先归零 → X与Z同步归零 0mm)</h2>
+              <span class="sub" id="autohome-reason">开机或下位机复位后自动执行三轴归零（R先归零，X/Z同步归0mm）</span>
+            </div>
+            <div class="btn-row wrap">
+              <span class="pill" id="autohome-state-pill">待命</span>
+              <label class="chk"><input id="autohome-enabled" type="checkbox" checked><span>开机自动回零</span></label>
+              <button class="btn soft-blue sm" id="btn-autohome-start" type="button">一键全轴回零</button>
+              <button class="btn danger sm" id="btn-autohome-stop" type="button">中止</button>
+            </div>
+          </div>
+          <div class="ctrl-row mt10" style="padding-top:10px;border-top:1px solid var(--border)">
+            <span class="sub" style="font-weight:600">三轴联动一起移动：</span>
+            <label class="field-inline"><span>X(mm)</span><input id="xzr-x" type="number" step="1" placeholder="留空不动"></label>
+            <label class="field-inline"><span>Z(mm)</span><input id="xzr-z" type="number" step="1" placeholder="≥75"></label>
+            <label class="field-inline"><span>R(°)</span><input id="xzr-r" type="number" step="1" placeholder="-180~360"></label>
+            <button class="btn ghost sm" id="btn-xzr-fill" type="button">填入当前</button>
+            <button class="btn primary sm" id="btn-xzr-move" type="button">三轴一起移动</button>
+          </div>
+        </article>
+        <div class="axis-grid" id="axis-grid"></div>
+
+        <div class="grid-arm-bottom">
+          <!-- 夹爪与三点标定 -->
+          <article class="card">
+            <div class="card-head">
+              <div>
+                <h2>总线舵机夹爪</h2>
+                <span class="sub">支持跨零重置（2048）与闭合/中位/张开标定</span>
+              </div>
+              <div class="btn-row wrap">
+                <span class="pill" id="grip-online">离线</span>
+                <span class="pill" id="grip-torque">--</span>
+                <span class="pill" id="grip-cal-pill">未校准</span>
+              </div>
+            </div>
+
+            <div class="kv-grid">
+              <div class="kv-tile">
+                <span class="kv-k">当前编码器</span>
+                <b class="kv-v mono" id="grip-live-pos">--</b>
+              </div>
+              <div class="kv-tile">
+                <span class="kv-k">标定记录 (闭 / 中 / 开)</span>
+                <b class="kv-v mono" id="grip-cal-points">--</b>
+              </div>
+            </div>
+
+            <div class="btn-row wrap mt10">
+              <button class="btn primary sm" data-grip-apply="open" type="button">一键张开</button>
+              <button class="btn ghost sm" data-grip-apply="center" type="button">一键居中</button>
+              <button class="btn primary sm" data-grip-apply="closed" type="button">一键闭合</button>
+            </div>
+
+            <div class="ctrl-row mt10">
+              <label class="field-inline"><span>目标刻度</span><input id="grip-pos" type="number" min="0" max="4095" value="2048"></label>
+              <label class="field-inline"><span>速度</span><input id="grip-speed" type="number" min="0" max="4095" value="400"></label>
+              <button class="btn ghost sm" id="btn-grip-move" type="button">手动移动</button>
+              <button class="btn soft-blue sm" id="btn-grip-save-speed" type="button">写入速度</button>
+            </div>
+
+            <div class="cal-box mt10">
+              <div class="sub">若编码器跨零 (&gt;4095) 或过载：先「进入对准(释力)」→ 手动掰半开 → 点「舵机置中(2048)」→ 记录三点 → 退出锁力。</div>
+              <div class="btn-row wrap mt8">
+                <button class="btn ghost sm" id="btn-grip-cal-enter" type="button">进入对准(释力)</button>
+                <button class="btn soft-amber sm" id="btn-grip-cal-mid" type="button">舵机置中(2048)</button>
+                <button class="btn ghost sm" data-grip-cap="closed" type="button">记闭合</button>
+                <button class="btn ghost sm" data-grip-cap="center" type="button">记中位</button>
+                <button class="btn ghost sm" data-grip-cap="open" type="button">记张开</button>
+                <button class="btn ghost sm" id="btn-grip-cal-exit" type="button">退出锁力</button>
+                <button class="btn danger sm" id="btn-grip-cal-clear" type="button">清空</button>
+              </div>
+            </div>
+            <div class="status-line mt10" id="grip-result">--</div>
+          </article>
+
+          <!-- 右侧：旋转托盘 + 参数化高度模型 -->
+          <div class="col-side">
+            <article class="card">
+              <div class="card-head">
+                <div>
+                  <h2>车载旋转托盘 (ID=2 / op=28)</h2>
+                  <span class="sub">一点标定 · 每格60° · 方向可选</span>
+                </div>
+                <div class="btn-row wrap">
+                  <span class="pill" id="tray-online">待标定</span>
+                  <span class="pill" id="tray-torque">已锁力</span>
+                  <span class="pill" id="tray-cal-pill">未校准</span>
+                </div>
+              </div>
+
+              <div class="kv-grid">
+                <div class="kv-tile">
+                  <span class="kv-k">当前编码器 (仅对准时读取 ID=2)</span>
+                  <b class="kv-v mono" id="tray-live-pos">--</b>
+                </div>
+                <div class="kv-tile">
+                  <span class="kv-k">推算位置 (槽0 / 槽1 / 槽2)</span>
+                  <b class="kv-v mono" id="tray-cal-points">--</b>
+                </div>
+              </div>
+
+              <div class="seg-full mt10">
+                <button class="btn primary sm" data-tray-slot="0" type="button">一键槽位 0</button>
+                <button class="btn ghost sm" data-tray-slot="1" type="button">一键槽位 1</button>
+                <button class="btn primary sm" data-tray-slot="2" type="button">一键槽位 2</button>
+              </div>
+              <div class="ctrl-row mt10">
+                <label class="field-inline"><span>目标刻度(0-4095)</span><input id="tray-tick" type="number" min="0" max="4095" value="2048"></label>
+                <label class="field-inline"><span>速度</span><input id="tray-speed" type="number" min="0" max="4095" value="500"></label>
+                <button class="btn ghost sm" id="btn-tray-move" type="button">手动移动</button>
+                <button class="btn soft-blue sm" id="btn-tray-save-speed" type="button">写入速度</button>
+              </div>
+
+              <div class="cal-box mt10">
+                <div class="sub">先进入释力，手动把槽位0对准装料位置，只记一次基准。其余槽按每格角度推算；方向表示槽号增加时编码器增/减，首次低速试槽位1确认。跨零时在基准位置中2048后重新记录。</div>
+                <div class="btn-row wrap mt8">
+                  <button class="btn ghost sm" id="btn-tray-cal-enter" type="button">进入对准(释力)</button>
+                  <button class="btn soft-amber sm" id="btn-tray-cal-mid" type="button">舵机置中(2048)</button>
+                  <label class="field-inline"><span>每格角度(°)</span><input id="tray-step-deg" type="number" min="1" max="120" step="0.1" value="60"></label>
+                  <label class="field-inline"><span>槽位增加方向</span><select id="tray-direction"><option value="1">正向（刻度增加）</option><option value="-1">反向（刻度减少）</option></select></label>
+                  <button class="btn ghost sm" id="btn-tray-index-save" type="button">保存角度与方向</button>
+                  <button class="btn primary sm" id="btn-tray-base" type="button">记当前为槽位0基准</button>
+                  <button class="btn ghost sm" id="btn-tray-cal-exit" type="button">退出锁力</button>
+                  <button class="btn danger sm" id="btn-tray-cal-clear" type="button">清空</button>
+                </div>
+              </div>
+              <div class="status-line mt10" id="tray-result">--</div>
+            </article>
+
+            <article class="card">
+              <div class="card-head">
+                <div>
+                  <h2>参数化高度模型</h2>
+                  <span class="sub">持久化到 workcell_poses.json</span>
+                </div>
+                <div class="btn-row">
+                  <button class="btn ghost sm" id="btn-wc-reload" type="button">刷新</button>
+                  <button class="btn primary sm" id="btn-wc-save" type="button">保存模型</button>
+                </div>
+              </div>
+              <div class="param-grid">
+                <label><span>地面零点 Z</span><input id="hm-floor" type="number" step="0.5"></label>
+                <label><span>夹取偏置</span><input id="hm-grip" type="number" step="0.5"></label>
+                <label><span>物料高(mm)</span><input id="hm-mat-h" type="number" step="0.5"></label>
+                <label><span>码垛余量</span><input id="hm-stack-clr" type="number" step="0.5"></label>
+                <label><span>默认转盘高</span><input id="hm-table-h" type="number" step="0.5"></label>
+                <label><span>车载盘面高</span><input id="hm-tray-h" type="number" step="0.5"></label>
+                <label><span>安全抬升 Z</span><input id="hm-safe-z" type="number" step="0.5"></label>
+                <label><span>焦距常数 K</span><input id="hm-focal-k" type="number" step="100"></label>
+              </div>
+              <div class="ctrl-row mt10">
+                <label class="chk"><input id="hm-use-param" type="checkbox"><span>启用参数化Z</span></label>
+                <label class="chk"><input id="hm-auto-radius" type="checkbox"><span>单目半径推台高</span></label>
+                <label class="chk"><input id="hm-tof" type="checkbox"><span>ToF闭环预留</span></label>
+              </div>
+              <div class="preview-banner mt10 mono" id="hm-preview">推算Z：转盘 -- / 环首层 -- / 码垛 -- / 托盘 --</div>
+            </article>
+          </div>
+        </div>
+
+        <details class="card mt14 fold-card">
+          <summary class="card-head summary-head">
+            <h2>操作日志</h2>
+            <span class="sub">点击展开最近 15 条指令与状态记录</span>
+          </summary>
+          <div class="event-log mt8" id="event-log"></div>
+        </details>
+      </section>
+    </div>
+  </main>
+
+  <div class="toast" id="toast" hidden></div>
+
+  <div class="modal-mask" id="modal-mask" hidden>
+    <div class="modal-box">
+      <h3 id="modal-title">确认操作</h3>
+      <p id="modal-body"></p>
+      <div class="modal-actions">
+        <button class="btn ghost" id="modal-cancel" type="button">取消</button>
+        <button class="btn estop" id="modal-ok" type="button">确认</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

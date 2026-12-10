@@ -1,0 +1,285 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>智能搬运调试台</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span class="brand-mark">R1</span>
+      <span>智能搬运 · 上位机</span>
+    </div>
+    <div class="head-status">
+      <span id="phase" class="pill">等待状态</span>
+      <span id="serial" class="muted">串口 --</span>
+      <span id="clock" class="mono">--:--:--</span>
+    </div>
+  </header>
+
+  <div class="shell">
+    <nav>
+      <button class="active" data-page="overview"><b>01</b>总览</button>
+      <button data-page="vision"><b>02</b>视觉算法</button>
+      <button data-page="qr"><b>03</b>二维码</button>
+      <button data-page="chassis"><b>04</b>底盘 / OPS</button>
+      <button data-page="arm"><b>05</b>机械臂 / 夹爪</button>
+      <button data-page="devices"><b>06</b>设备与日志</button>
+    </nav>
+
+    <main>
+      <section id="page-overview" class="page active">
+        <div class="page-title overview-title">
+          <div><p class="eyebrow">R1 / NAVIGATION</p><h1>赛场路线</h1><p>扫码 → 两批搬运 → 返回启停区</p></div>
+        </div>
+        <div class="overview-grid">
+          <article class="card map-card">
+            <div class="card-head">
+              <div><h2>初赛场地</h2><p class="map-subtitle">2,400 × 2,400 mm · 车载坐标</p></div>
+              <span class="map-badge" id="route-detail">尚未规划</span>
+            </div>
+            <canvas id="map" role="img" aria-label="初赛场地：车道、启停区、物料转盘和路线预览"></canvas>
+            <div class="map-legend" aria-label="图例">
+              <span><i class="key key-lane"></i>车道</span>
+              <span><i class="key key-limit"></i>禁行区</span>
+              <span><i class="key key-start"></i>启停区</span>
+              <span><i class="key key-raw"></i>转盘</span>
+              <span><i class="key key-path"></i>预览路线</span>
+            </div>
+          </article>
+          <div class="stack overview-side">
+            <article class="card route-panel">
+              <p class="eyebrow">01 / PREVIEW</p>
+              <h2>选择启停区</h2>
+              <p class="muted">不需要 OPS。这里只规划，不下发运动指令。</p>
+              <div class="zone-picker" role="group" aria-label="选择路线起点">
+                <button id="plan1" type="button" aria-pressed="false"><b>01</b>右下启停区</button>
+                <button id="plan2" type="button" aria-pressed="false"><b>02</b>左下启停区</button>
+              </div>
+              <dl class="facts">
+                <dt>路线</dt><dd id="route-state">--</dd>
+                <dt>停靠进度</dt><dd id="route-progress">--</dd>
+              </dl>
+              <p id="route-error" class="route-error" role="alert" hidden></p>
+            </article>
+            <article class="card execution-panel">
+              <p class="eyebrow">02 / EXECUTION</p>
+              <h2>实车就绪</h2>
+              <dl class="facts">
+                <dt>任务</dt><dd id="phase-detail">--</dd>
+                <dt>OPS 定位</dt><dd id="ov-ops">--</dd>
+                <dt>下位机</dt><dd id="ov-link">--</dd>
+                <dt>底盘电机</dt><dd id="ov-motor">--</dd>
+              </dl>
+              <p id="execution-hint" class="execution-hint" aria-live="polite">等待运行服务状态。</p>
+            </article>
+            <article class="card overview-qr">
+              <div><h2>任务码</h2><span id="ov-qr-meta" class="muted">尚未识别</span></div>
+              <div id="ov-qr-code" class="task-code small">—</div>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <section id="page-vision" class="page">
+        <div class="page-title">
+          <div><p class="eyebrow">VISION WORKBENCH</p><h1>视觉算法</h1></div>
+          <div class="inline-field">
+            <label>摄像头</label>
+            <select id="camera-select"><option value="main">抓取机构相机</option><option value="qr">二维码相机</option></select>
+          </div>
+        </div>
+        <div class="vision-grid">
+          <article class="card video-card">
+            <div class="card-head"><h2>实时画面</h2><button id="stream-reload" class="ghost small">刷新</button></div>
+            <div class="video-wrap"><img id="stream" src="/api/vision/stream" alt="实时画面"></div>
+          </article>
+          <article class="card">
+            <div class="card-head"><h2>算法与动作</h2><button id="manifest-reload" class="ghost small">同步板端</button></div>
+            <div class="inline-field">
+              <label>算法模块</label>
+              <select id="feature-select"></select>
+            </div>
+            <div id="feature-actions" class="actions wrap"></div>
+            <div class="inline-field compact">
+              <label>额外参数 JSON</label>
+              <input id="action-query" placeholder='{"color":1}'>
+              <button id="action-json">执行当前动作</button>
+            </div>
+            <div class="actions wrap quick-actions">
+              <button data-action="detection/probe">重新检测</button>
+              <button data-action="rings/run">三圆环</button>
+            </div>
+            <div class="preview-wrap"><img id="feature-preview" alt="算法标注预览" hidden></div>
+            <pre id="action-result" class="json">等待操作</pre>
+          </article>
+        </div>
+        <div class="grid2">
+          <article class="card"><div class="card-head"><h2>参数</h2><button id="params-reload" class="ghost small">读取</button></div><div id="params" class="params"></div></article>
+          <article class="card"><h2>板端状态</h2><pre id="vision-state" class="json tall">等待板端状态...</pre></article>
+        </div>
+      </section>
+
+      <section id="page-qr" class="page">
+        <div class="page-title">
+          <div><p class="eyebrow">TASK CODE</p><h1>二维码识别与生成</h1></div>
+        </div>
+        <div class="qr-layout">
+          <article class="card qr-hero">
+            <span>当前识别结果</span>
+            <div id="qr-code" class="task-code">--</div>
+            <p id="qr-meta" class="muted">等待二维码识别</p>
+          </article>
+          <article class="card">
+            <h2>任务拆解</h2>
+            <div class="grid2 inner">
+              <div><h3>第一批</h3><div id="batch1" class="batch"></div></div>
+              <div><h3>第二批</h3><div id="batch2" class="batch"></div></div>
+            </div>
+          </article>
+        </div>
+        <article class="card qr-maker">
+          <div class="card-head"><h2>二维码生成 / 打印</h2><span class="muted">纯 Python 标准库生成，不依赖网络</span></div>
+          <div class="inline-field">
+            <label>任务码</label>
+            <input id="qr-input" value="156+123+516+231" spellcheck="false">
+            <button id="qr-generate" class="primary">生成并校验</button>
+            <a id="qr-download" class="button-link" download="task.png">下载 PNG</a>
+            <a id="qr-pdf" class="button-link ghost" href="/api/tools/qr.pdf?code=156%2B123%2B516%2B231">打印 PDF</a>
+          </div>
+          <div class="qr-preview">
+            <img id="qr-image" src="/api/tools/qr.png?code=156%2B123%2B516%2B231" alt="二维码预览">
+            <pre id="qr-maker-info" class="json">输入任务码后生成</pre>
+          </div>
+        </article>
+        <article class="card"><h2>原始识别结果</h2><pre id="qr-json" class="json">--</pre></article>
+      </section>
+
+      <section id="page-chassis" class="page">
+        <div class="page-title">
+          <div><p class="eyebrow">MOTION DEBUG</p><h1>底盘 / OPS</h1></div>
+          <div class="actions wrap">
+            <button id="connect">查询串口</button>
+            <button id="disconnect" class="ghost">断开调试</button>
+            <button id="stop" class="warn">停止</button>
+            <button id="estop" class="danger">急停</button>
+          </div>
+        </div>
+        <div class="cards">
+          <article class="card stat"><span>位姿</span><strong id="pose-xya">--</strong><small id="pose-flags">--</small></article>
+          <article class="card stat"><span>链路统计</span><strong id="link-health">--</strong><small id="link-stats">--</small></article>
+          <article class="card stat"><span>路线</span><strong id="chassis-route">--</strong><small id="chassis-progress">--</small></article>
+          <article class="card stat"><span>安全</span><strong id="safe-state">--</strong><small id="diag-state">--</small></article>
+        </div>
+        <div class="chassis-grid">
+          <article class="card">
+            <h2>点动控制</h2>
+            <p class="muted">按住方向键持续发送，松开自动零速度；比赛路线上限 150 mm/s，手动调试最高 300 mm/s。</p>
+            <div class="inline-field"><label>线速度</label><input id="jog-speed" type="range" min="20" max="300" value="100"><output id="jog-speed-out">100 mm/s</output></div>
+            <div class="dpad">
+              <button data-move="forward">前进</button><button data-move="left">左移</button>
+              <button data-move="zero" class="warn">零速</button><button data-move="right">右移</button>
+              <button data-move="back">后退</button>
+            </div>
+            <div class="actions">
+              <button data-yaw="1">左转</button><button data-yaw="-1">右转</button>
+              <button id="service-reset">会话复位</button>
+            </div>
+          </article>
+          <article class="card">
+            <h2>电机调试</h2>
+            <div class="form-grid">
+              <label>轮位<select id="wheel"><option value="0">FL</option><option value="1">FR</option><option value="2">RR</option><option value="3">RL</option><option value="-1">四轮</option></select></label>
+              <label>转速 RPM<input id="motor-rpm" type="number" value="0" min="-3000" max="3000"></label>
+            </div>
+            <div class="actions wrap">
+              <button id="motor-run">下发转速</button><button id="motor-zero" class="warn">全轮零速</button>
+              <button id="motor-clear">位置清零</button><button id="motor-reinit">电机重初始化</button>
+            </div>
+            <div class="inline-field compact"><label>OPS 比例</label><input id="position-scale" type="number" value="1" step="0.001"><button id="scale-apply">应用</button></div>
+          </article>
+          <article class="card">
+            <h2>OPS9 透传</h2>
+            <p class="muted">命令经 UART4 下发，再由下位机透传给 OPS；调试时最多 32 字节。</p>
+            <div class="inline-field compact"><input id="ops-command" placeholder="AT 或设备命令"><button id="ops-send">发送</button></div>
+            <pre id="ops-log" class="json log">等待 OPS 数据...</pre>
+          </article>
+        </div>
+        <article class="card"><h2>原始底盘状态</h2><pre id="chassis-json" class="json tall">--</pre></article>
+      </section>
+
+      <section id="page-arm" class="page">
+        <div class="page-title">
+          <div><p class="eyebrow">MANIPULATOR</p><h1>机械臂 / 夹爪</h1></div>
+          <button id="arm-stop" class="warn">机械臂停止</button>
+        </div>
+        <div class="grid2">
+          <article class="card">
+            <h2>轴控制</h2>
+            <div class="form-grid">
+              <label>轴<select id="arm-axis"><option value="0">Z 升降轴 (mm)</option><option value="1">X 伸缩轴 (mm)</option><option value="2">R 旋转轴 (°, 需 Z≥75mm)</option></select></label>
+              <label>动作<select id="arm-op"><option value="1">回零</option><option value="2">绝对定位</option><option value="3">停止</option><option value="4">清故障</option><option value="5">当前位置设零</option><option value="6">点动</option><option value="8">行程测试</option></select></label>
+              <label>目标 mm / °<input id="arm-target" type="number" value="0" step="0.1"></label>
+              <label>速度 0.1(mm|°)/s<input id="arm-speed" type="number" value="100" min="0"></label>
+              <label>加速度 (mm|°)/s²<input id="arm-accel" type="number" value="20" min="0"></label>
+            </div>
+            <div class="actions"><button id="arm-send" class="primary">执行</button><button id="arm-clear" class="ghost">清故障</button><button id="arm-zero" class="ghost">软原点</button></div>
+          </article>
+          <article class="card">
+            <h2>夹爪</h2>
+            <div class="inline-field"><label>位置</label><input id="grip-pos" type="range" min="0" max="4095" value="2048"><output id="grip-pos-out">2048</output></div>
+            <div class="inline-field"><label>速度</label><input id="grip-speed" type="number" value="200" min="0" max="65535"></div>
+            <div class="actions"><button id="grip-send" class="primary">移动到位置</button><button id="grip-zero">当前位置设零</button><button id="grip-clear" class="ghost">清夹爪故障</button></div>
+            <pre id="gripper-state" class="json">等待夹爪状态...</pre>
+          </article>
+        </div>
+        <div class="chassis-grid">
+          <article class="card"><h2>Z 轴状态</h2><pre id="arm-z" class="json tall">等待状态...</pre></article>
+          <article class="card"><h2>X 轴状态</h2><pre id="arm-x" class="json tall">等待状态...</pre></article>
+          <article class="card"><h2>R 旋转轴状态</h2><pre id="arm-r" class="json tall">等待状态...</pre></article>
+        </div>
+        <article class="card">
+          <h2>颜色跟随（视觉伺服）</h2>
+          <p class="muted">先将 Z 升至 ≥ 75 mm 并对 X / R 完成回零或设零，选择颜色后机械臂 R / X 轴将自动对准画面中心。</p>
+          <div class="inline-field compact">
+            <label>目标颜色</label>
+            <select id="track-color">
+              <option value="1">红 (1)</option>
+              <option value="2">黄 (2)</option>
+              <option value="4">绿 (4)</option>
+              <option value="3">蓝 (3)</option>
+              <option value="6">浅蓝 (6)</option>
+              <option value="5">黑 (5)</option>
+            </select>
+            <button id="track-start" class="primary">开始跟随</button>
+            <button id="track-stop" class="warn">停止跟随</button>
+          </div>
+          <pre id="arm-track-state" class="json">未启动跟随</pre>
+        </article>
+      </section>
+
+      <section id="page-devices" class="page">
+        <div class="page-title">
+          <div><p class="eyebrow">SYSTEM</p><h1>设备与日志</h1></div>
+          <div class="actions"><button id="board-refresh" class="ghost">刷新板端状态</button></div>
+        </div>
+        <div class="cards">
+          <article class="card stat"><span>视觉服务</span><strong id="board-connection">--</strong><small>R1 V3 API</small></article>
+          <article class="card stat"><span>摄像头</span><strong id="board-camera">--</strong><small id="board-fps">--</small></article>
+          <article class="card stat"><span>识别结果</span><strong id="board-detection">--</strong><small id="board-backend">--</small></article>
+          <article class="card stat"><span>固件链路</span><strong id="device-link">--</strong><small id="device-port">--</small></article>
+        </div>
+        <div class="grid2">
+          <article class="card"><h2>视觉完整状态</h2><pre id="device-board" class="json tall">等待板端状态...</pre></article>
+          <article class="card"><h2>运行事件</h2><pre id="events" class="json tall log">等待事件...</pre></article>
+        </div>
+        <article class="card"><h2>合并状态</h2><pre id="all-state" class="json tall">--</pre></article>
+      </section>
+    </main>
+  </div>
+  <script src="/field-map.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

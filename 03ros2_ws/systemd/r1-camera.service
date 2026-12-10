@@ -1,0 +1,29 @@
+[Unit]
+Description=R1 ROS2 camera node (dual USB camera -> compressed topics)
+Documentation=file:///home/youyeetoo/ros2_ws/README.md
+After=network.target
+# 相机节点是整条链的源头：qr_node / stream_node / board_node 都靠它。
+# 开机自启是必须的 —— 看板要在没有推流的情况下也能显示任务码。
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=youyeetoo
+Group=youyeetoo
+# video 组用于访问 /dev/video*
+SupplementaryGroups=video
+WorkingDirectory=/home/youyeetoo/ros2_ws
+Environment=HOME=/home/youyeetoo
+Environment=XDG_RUNTIME_DIR=/run/user/1000
+ExecStart=/home/youyeetoo/ros2_ws/bin/ros2_run.sh r1_camera camera_node
+# SIGTERM 让 rclpy 正常收尾；15s 内没退就 SIGKILL
+KillSignal=SIGTERM
+TimeoutStopSec=15
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

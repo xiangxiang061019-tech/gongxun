@@ -1,0 +1,10 @@
+# Select a start zone and execute the fixed competition checkpoint sequence.
+uint8 start_zone
+bool perform_startup_scan
+bool wait_for_task_code
+---
+bool success
+uint16 error_code
+string message
+---
+MissionStatus status

@@ -1,0 +1,22 @@
+[Unit]
+Description=R1 ROS2 base, Nav2 and competition mission
+After=network.target r1-camera.service r1-qr.service
+Wants=r1-camera.service r1-qr.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=youyeetoo
+Group=dialout
+SupplementaryGroups=dialout video
+WorkingDirectory=/home/youyeetoo/ros2_ws
+Environment=HOME=/home/youyeetoo
+Environment=XDG_RUNTIME_DIR=/run/user/1000
+ExecStart=/bin/bash -lc 'source /opt/ros/humble/setup.bash && source /home/youyeetoo/ros2_ws/install/setup.bash && exec ros2 launch r1_bringup r1_full.launch.py use_replay:=false start_lidar:=false start_navigation:=true start_mission:=true publish_static_map_odom:=false publish_map_to_odom:=true motion_enabled:=false manage_base_motion:=true ops_local_origin:=true ops_reset_ros_yaw_deg:=90.0 use_canonical_routes:=false'
+KillSignal=SIGTERM
+TimeoutStopSec=20
+Restart=on-failure
+RestartSec=4
+
+[Install]
+WantedBy=multi-user.target

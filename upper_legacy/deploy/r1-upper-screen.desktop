@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=R1 Smart Transport Screen
+Comment=Start the HDMI competition screen after the GNOME desktop is ready
+Exec=/home/youyeetoo/IndustrialTraining/upper/start_r1_ui.sh
+Terminal=false
+OnlyShowIn=GNOME;
+X-GNOME-Autostart-enabled=true
+X-GNOME-Autostart-Delay=3
