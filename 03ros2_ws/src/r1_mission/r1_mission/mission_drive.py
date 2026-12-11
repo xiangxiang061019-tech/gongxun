@@ -21,7 +21,6 @@ from .drive_plan import (
 )
 from .lattice_plan import LATTICE_RESOLUTION, checked_leg
 from .profile_tracker import TrackProfile
-from .ops_straight import StepControl, checked_steps, connector_poses, safe_step_command
 from .run_recorder import downsample_poses, signed_cross_track_error
 
 
@@ -95,8 +94,6 @@ class MissionDrive:
         self.unconfirmed_goal = False
         self.settled = False
         self.profile_tracking = False
-        self.ops_straight = False
-        self._smoothed_sample = (0.0, (0.0, 0.0, 0.0))
         self.replans = 0
         self.slowed_for_clearance = 0
         self.last_leg_metrics = None
@@ -119,7 +116,6 @@ class MissionDrive:
 
     def _on_smoothed_cmd(self, message):
         self._smoothed_cmd = (message.linear.x, message.linear.y, message.angular.z)
-        self._smoothed_sample = (time.monotonic(), self._smoothed_cmd)
 
     def _reason(self):
         return self.stop_reason() or (
@@ -304,11 +300,10 @@ class MissionDrive:
             and abs(reading.velocity[2]) <= 0.045
         )
 
-    def _stopped(self, *, require_smoothed_zero=False):
+    def _stopped(self):
         """Keep Nav2 output closed until fresh odometry confirms a full stop."""
         deadline = time.monotonic() + 2.0
         start = None
-        requested = time.monotonic()
         while rclpy.ok() and time.monotonic() < deadline:
             self._publish_stop()
             try:
@@ -318,12 +313,7 @@ class MissionDrive:
                 time.sleep(0.02)
                 continue
             vx, vy, wz = reading.velocity
-            smoothed_ok = True
-            if require_smoothed_zero:
-                stamp, output = self._smoothed_sample
-                smoothed_ok = (stamp >= requested and time.monotonic() - stamp <= .25
-                               and all(math.isfinite(v) and abs(v) <= .001 for v in output))
-            if not smoothed_ok or math.hypot(vx, vy) > 0.009 or abs(wz) > 0.045:
+            if math.hypot(vx, vy) > 0.009 or abs(wz) > 0.045:
                 start = None
             elif start is None or (
                 distance(start.pose, reading.pose) > 0.002
@@ -432,18 +422,6 @@ class MissionDrive:
         self, field, start, goal, *, recover=False, spent_lateral=0.0, check=False,
         round_turns=True, round_start=False
     ):
-        if getattr(self, 'ops_straight', False):
-            if check and (reason := self._reason()):
-                raise DriveError(reason)
-            leg = self.network.plan(field, start, goal, recover=recover,
-                                    spent_lateral=spent_lateral, allow_reverse=True)
-            if leg is None:
-                raise DriveError("OPS: no safe straight corridor route")
-            try:
-                checked_steps(field, leg.poses())
-            except ValueError as exc:
-                raise DriveError(str(exc)) from exc
-            return leg
         if abs(field.resolution - LATTICE_RESOLUTION) > 1e-6:
             raise DriveError("Omni Lattice needs a 5 mm global costmap")
         if not self.planner.wait_for_server(timeout_sec=1.5):
@@ -1006,110 +984,14 @@ class MissionDrive:
             self._leg_phase = "idle"
             self._publish_stop()
 
-    def _ops_stopped(self):
-        self._publish_stop()
-        # Wait for both OPS standstill and the smoother's actual zero output.
-        if not self._stopped(require_smoothed_zero=True):
-            raise DriveError("OPS: chassis or velocity smoother did not reach zero")
-        return self._read().pose
-
-    def _ops_steps(self, steps, xy_tol, yaw_tol, clocks):
-        pose = self._ops_stopped()
-        for i, step in enumerate(steps):
-            goal = step.target
-            terminal = i + 1 == len(steps)
-            final_xy = terminal or (i + 2 == len(steps) and steps[-1].rotating)
-            step_xy = xy_tol if final_xy else .008
-            step_yaw = (yaw_tol if terminal else math.radians(.9)) if step.rotating else math.radians(1.5)
-            ctrl = StepControl(step, pose, step_xy, step_yaw)
-            if distance(pose, step.start) > .025:
-                raise DriveError("OPS: segment start deviates from the planned waypoint")
-            if not self.field.permits(pose, ctrl.path_from(pose)):
-                raise DriveError("OPS: segment from the measured pose has insufficient clearance")
-            if step.rotating:
-                self._leg_phase = "pivot"
-            elif abs(in_body(goal.x - step.start.x, goal.y - step.start.y, goal.yaw)[1]) > 0.001:
-                self._leg_phase = "connector"
-            else:
-                self._leg_phase = "straight"
-            started = time.monotonic()
-            step_deadline = min(self.deadline, started + (12.0 if step.rotating else 6.0 + 12.0 * distance(step.start, goal)))
-            try:
-                while time.monotonic() < step_deadline:
-                    reading = self._read()
-                    values = safe_step_command(
-                        self.field, reading.pose, reading.velocity,
-                        ctrl.tick(reading.pose, reading.velocity, reading.stamp),
-                    )
-                    if ctrl.ready(reading.pose):
-                        pose = self._ops_stopped()
-                        if time.monotonic() >= step_deadline:
-                            raise DriveError(f"OPS: {self._leg_phase} did not settle before timeout")
-                        ctrl.tick(pose, (0., 0., 0.), time.monotonic())
-                        if ctrl.ready(pose):
-                            break
-                    else:
-                        self._command(reading, values, False)
-                        time.sleep(.02)
-                else:
-                    raise DriveError(f"OPS: {self._leg_phase} segment timed out")
-            finally:
-                clocks[self._leg_phase] += time.monotonic() - started
-        return pose
-
-    def _run_ops_leg(self, leg, timeout, *, stage, xy_tol, yaw_tol):
-        if self.unconfirmed_goal:
-            return False, "previous FollowPath did not acknowledge stop; restart navigation"
-        self.deadline = time.monotonic() + timeout
-        self._reset_pose_sample()
-        target = leg.goal
-        points = tuple(leg.poses())
-        self._begin_leg_metrics(stage, ref_poses=points)
-        self.last_leg_metrics = None
-        started = time.monotonic()
-        clocks = {"departure": 0., "pivot": 0., "straight": 0., "connector": 0., "mppi": 0., "dock": 0.}
-        steps = ()
-        final = None
-        try:
-            steps = checked_steps(self.field, points)
-            final = self._ops_steps(steps, xy_tol, yaw_tol, clocks)
-            if not self._at_pose(final, target, xy_tol, yaw_tol) and distance(final, target) <= xy_tol:
-                trim = Pose(final.x, final.y, target.yaw)
-                final = self._ops_steps(checked_steps(self.field, (final, trim)), xy_tol, yaw_tol, clocks)
-            if not self._at_pose(final, target, xy_tol, yaw_tol):
-                raise DriveError(f"OPS: stopped outside target tolerance ({distance(final, target)*1000:.1f} mm, {math.degrees(abs(wrap(final.yaw-target.yaw))):.2f} deg)")
-            return True, ""
-        except (DriveError, ValueError) as exc:
-            self._publish_stop()
-            stopped = self._stopped()
-            return False, str(exc) if stopped else f"{exc}; chassis stop not confirmed"
-        finally:
-            latest = self.last_reading
-            self.last_leg_metrics = self._build_leg_metrics(
-                target=target, final_pose=latest.pose if latest is not None else final,
-                duration_s=time.monotonic()-started, phase_s=clocks, attempts=1,
-                track_count=sum(not step.rotating for step in steps),
-            )
-            self._leg_phase = "idle"
-            self._publish_stop()
-
     def run_connector(self, target, timeout):
         """Check an explicitly requested short departure or scan rotation."""
         self.deadline = time.monotonic() + timeout
         self._reset_pose_sample()
         try:
-            if getattr(self, 'ops_straight', False):
-                points = connector_poses(self._read().pose, target)
-                steps = checked_steps(self.field, points)
-                self._begin_leg_metrics("PRE_SCAN", ref_poses=points)
-                final = self._ops_steps(steps, FINAL_XY_TOL, FINAL_YAW_TOL,
-                                        {"straight": 0., "pivot": 0., "connector": 0.})
-                if not self._at_pose(final, target, FINAL_XY_TOL, FINAL_YAW_TOL):
-                    raise DriveError("OPS: pre-scan connector missed its target")
-            else:
-                self._dock(target, False)
+            self._dock(target, False)
             return True, ""
-        except (DriveError, ValueError) as exc:
+        except DriveError as exc:
             self._stopped()
             return False, str(exc)
         finally:
@@ -1119,8 +1001,6 @@ class MissionDrive:
         self, leg, timeout, on_replan, *, stage="",
         xy_tol=FINAL_XY_TOL, yaw_tol=FINAL_YAW_TOL
     ):
-        if getattr(self, 'ops_straight', False):
-            return self._run_ops_leg(leg, timeout, stage=stage, xy_tol=xy_tol, yaw_tol=yaw_tol)
         if not self.profile_tracking:
             return self._run_mpi_leg(
                 leg, timeout, on_replan, stage=stage, xy_tol=xy_tol, yaw_tol=yaw_tol

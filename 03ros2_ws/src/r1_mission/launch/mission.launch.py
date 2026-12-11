@@ -27,10 +27,6 @@ def generate_launch_description():
                 "ops_reset_ros_yaw_deg", default_value="0.0"
             ),
             DeclareLaunchArgument(
-                "ops_straight", default_value="false",
-                description="Select OPS stop-turn-straight controller.",
-            ),
-            DeclareLaunchArgument(
                 "profile_tracking",
                 default_value="false",
                 description="Use the experimental profile tracker instead of Nav2 MPPI.",
@@ -92,9 +88,6 @@ def generate_launch_description():
                         "ops_reset_ros_yaw_deg": ParameterValue(
                             LaunchConfiguration("ops_reset_ros_yaw_deg"),
                             value_type=float,
-                        ),
-                        "ops_straight": ParameterValue(
-                            LaunchConfiguration("ops_straight"), value_type=bool,
                         ),
                         "profile_tracking": ParameterValue(
                             LaunchConfiguration("profile_tracking"),

@@ -141,11 +141,6 @@ class MissionNode(Node):
         self.declare_parameter("enable_station_ops", False)
         self.declare_parameter("enable_visual_align", True)
         self.declare_parameter("enable_ops_drift_update", True)
-        self.declare_parameter(
-            "ops_straight", False,
-            ParameterDescriptor(description="Use OPS-only stop-turn-straight control", read_only=True),
-        )
-        self.ops_straight = bool(self.get_parameter("ops_straight").value)
         self.declare_parameter("ops_update_max_xy_m", 0.15)
         self.declare_parameter("ops_update_max_yaw_deg", 12.0)
         self.declare_parameter("ops_update_correct_yaw", True)
@@ -278,7 +273,7 @@ class MissionNode(Node):
         self._ops_lock = threading.Lock()
         self._ops_corrector = OpsDriftCorrector(
             OpsUpdateConfig(
-                enabled=(not self.ops_straight and bool(self.get_parameter("enable_ops_drift_update").value)),
+                enabled=bool(self.get_parameter("enable_ops_drift_update").value),
                 max_xy_corr_m=float(self.get_parameter("ops_update_max_xy_m").value),
                 max_yaw_corr_deg=float(self.get_parameter("ops_update_max_yaw_deg").value),
                 correct_yaw=bool(self.get_parameter("ops_update_correct_yaw").value),
@@ -374,7 +369,6 @@ class MissionNode(Node):
             self.callback_group,
         )
         self.drive.profile_tracking = self.get_parameter("profile_tracking").value
-        self.drive.ops_straight = self.ops_straight
         self.recorder = RunRecorder(
             log_dir=str(self.get_parameter("run_log_dir").value),
             log_file=str(self.get_parameter("run_log_file").value),
@@ -402,8 +396,7 @@ class MissionNode(Node):
             callback_group=self.callback_group,
         )
         self._publish_status()
-        tracker = ("OPS stop-turn-straight" if self.ops_straight else
-                   "curvature profile + OPS" if self.drive.profile_tracking else "MPPI Omni")
+        tracker = "curvature profile + OPS" if self.drive.profile_tracking else "MPPI Omni"
         self.get_logger().info(
             f"loaded mission with {len(self.mission.checkpoints)} checkpoints; tracker: {tracker}"
         )
@@ -614,22 +607,15 @@ class MissionNode(Node):
             )
         except Exception:
             pass
-        snapshot = load_config_snapshot(
+        return load_config_snapshot(
             mission_file=mission_file,
             nav2_file=nav2_file,
             base_file=base_file,
         )
-        snapshot["ops_navigation"] = {
-            "ops_straight": self.ops_straight,
-            "ops_local_origin": self.ops_local_origin,
-            "ops_reset_ros_yaw_deg": self.ops_reset_ros_yaw_deg,
-            "station_pose_correction": self._ops_corrector.cfg.enabled,
-        }
-        return snapshot
 
     def _execution_pose_blocker(self) -> str:
         valid, received_at = self._pose_signal
-        if (self.ops_straight or bool(self.get_parameter("require_pose_valid").value)) and (
+        if bool(self.get_parameter("require_pose_valid").value) and (
             not valid or time.monotonic() - received_at > POSE_SIGNAL_MAX_AGE_S
         ):
             return "OPS 定位未就绪，不能启动实车"
@@ -766,8 +752,6 @@ class MissionNode(Node):
         self._planned_zone = self.selected_zone
         self._route_length_m = sum(distance(a, b) for a, b in pairwise(points))
         label = "开局扫描后 Lattice 路线" if after_scan else "Lattice 通道路线"
-        if self.ops_straight:
-            label = "OPS 分段直线路线"
         self._plan_message = f"{label}：{self._route_length_m:.2f} m"
         if hasattr(self, "recorder"):
             self.recorder.set_planned_route_length(self._route_length_m)
@@ -1115,8 +1099,7 @@ class MissionNode(Node):
         self._last_diag_anomaly_key = None
         self.recorder.start_run(
             start_zone=self.selected_zone,
-            controller_mode=("ops_straight" if self.ops_straight else
-                             "profile" if self.drive.profile_tracking else "mppi"),
+            controller_mode="profile" if self.drive.profile_tracking else "mppi",
             total_checkpoints=len(sequence),
             config_snapshot=self._build_config_snapshot(),
             start_diag=self._latest_base_diag,
@@ -1276,8 +1259,6 @@ class MissionNode(Node):
 
             if bool(self.get_parameter("replan_each_leg").value):
                 reading = self._drive_reading()
-                if reading is None and self.ops_straight:
-                    return self._mission_failed(goal_handle, result, "OPS: missing fresh waypoint pose")
                 if reading is not None:
                     try:
                         leg = self.drive.plan_leg(
@@ -1288,8 +1269,6 @@ class MissionNode(Node):
                             round_start=True,
                         )
                     except DriveError as exc:
-                        if self.ops_straight:
-                            return self._mission_failed(goal_handle, result, f"{checkpoint.name}: {exc}")
                         self.get_logger().warn(
                             f"{checkpoint.name}: measured-pose replan failed; "
                             f"using preview leg: {exc}"
@@ -1328,11 +1307,6 @@ class MissionNode(Node):
                 )
                 return self._mission_failed(goal_handle, result, error)
             self.drive.checkpoint_reached()
-            # Navigation-only benchmark: start at mission launch, finish after
-            # the confirmed final stop. Log this separately from station runs.
-            if (checkpoint.stage == "RETURN_TO_START" and not self.enable_station_ops
-                    and not request.wait_for_task_code):
-                self.recorder.mark_route_stopped()
 
             if checkpoint.wait_for_task_code and request.wait_for_task_code:
                 self.state = STATE_WAITING_QR

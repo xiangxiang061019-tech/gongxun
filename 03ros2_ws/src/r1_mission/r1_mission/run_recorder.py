@@ -18,9 +18,6 @@ except ImportError:  # pragma: no cover - optional on minimal Windows test Pytho
 from .drive_plan import in_body, wrap
 
 
-ROUTE_BUDGET_S = 60.0
-
-
 SUMMARY_COLUMNS = (
     "run_id",
     "started_at",
@@ -217,10 +214,6 @@ def load_config_snapshot(
                 "max_vy_m_s",
                 "max_wz_rad_s",
                 "command_y_sign",
-                "ops_x_sign",
-                "ops_y_sign",
-                "ops_yaw_sign",
-                "ops_yaw_offset_deg",
             )
             if k in base
         }
@@ -288,7 +281,6 @@ class RunRecorder:
         self._run_id = ""
         self._started_at = ""
         self._start_mono = 0.0
-        self._route_elapsed_s = None
         self._last_sample_mono = float("-inf")
         self._start_zone = 0
         self._controller_mode = "mppi"
@@ -315,7 +307,6 @@ class RunRecorder:
         self._run_id = now.strftime("%Y%m%d_%H%M%S")
         self._started_at = now.isoformat(timespec="seconds")
         self._start_mono = time.monotonic()
-        self._route_elapsed_s = None
         self._last_sample_mono = float("-inf")
         self._start_zone = int(start_zone)
         self._controller_mode = str(controller_mode)
@@ -328,10 +319,6 @@ class RunRecorder:
         self._legs = []
         self._trajectory = []
         self.active = True
-
-    def mark_route_stopped(self):
-        if self.active and self._route_elapsed_s is None:
-            self._route_elapsed_s = max(0.0, time.monotonic() - self._start_mono)
 
     def set_planned_route_length(self, length_m: float) -> None:
         if self.active and math.isfinite(length_m):
@@ -536,10 +523,6 @@ class RunRecorder:
             "total_checkpoints": self._total_checkpoints,
             "total_duration_s": total_duration_s,
             "driving_duration_s": driving_duration_s,
-            "route_budget_s": ROUTE_BUDGET_S,
-            "route_elapsed_s": _finite_round(self._route_elapsed_s, 3) if self._route_elapsed_s is not None else None,
-            "route_within_budget": (self._route_elapsed_s <= ROUTE_BUDGET_S if self._route_elapsed_s is not None
-                                    and status == "COMPLETED" else None),
             "dwell_duration_s": dwell_duration_s,
             "planned_route_length_m": self._planned_route_length_m,
             "actual_travel_m": actual_travel_m,

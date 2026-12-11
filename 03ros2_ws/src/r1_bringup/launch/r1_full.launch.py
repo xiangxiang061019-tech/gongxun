@@ -32,7 +32,6 @@ def generate_launch_description():
     ops_reset_ros_yaw_deg = LaunchConfiguration(
         "ops_reset_ros_yaw_deg"
     )
-    ops_straight = LaunchConfiguration("ops_straight")
     run_log_dir = LaunchConfiguration("run_log_dir")
     run_log_file = LaunchConfiguration("run_log_file")
     record_trajectory = LaunchConfiguration("record_trajectory")
@@ -96,7 +95,6 @@ def generate_launch_description():
             ),
             DeclareLaunchArgument("run_log_file", default_value=""),
             DeclareLaunchArgument("record_trajectory", default_value="true"),
-            DeclareLaunchArgument("ops_straight", default_value="false"),
             DeclareLaunchArgument("enable_station_ops", default_value="false"),
             DeclareLaunchArgument("enable_visual_align", default_value="true"),
             IncludeLaunchDescription(
@@ -180,7 +178,6 @@ def generate_launch_description():
                     "publish_map_to_odom": publish_map_to_odom,
                     "ops_local_origin": ops_local_origin,
                     "ops_reset_ros_yaw_deg": ops_reset_ros_yaw_deg,
-                    "ops_straight": ops_straight,
                     "run_log_dir": run_log_dir,
                     "run_log_file": run_log_file,
                     "record_trajectory": record_trajectory,

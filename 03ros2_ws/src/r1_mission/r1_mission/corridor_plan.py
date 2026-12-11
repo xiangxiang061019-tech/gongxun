@@ -133,7 +133,7 @@ class CorridorNetwork:
                     links[b].append(a)
         return links
 
-    def _main_segments(self, field, departure, approach, *, allow_reverse=False):
+    def _main_segments(self, field, departure, approach):
         links = self._graph(departure, approach)
         order = count()
         queue = [(0.0, next(order), departure, ())]
@@ -153,35 +153,32 @@ class CorridorNetwork:
                     finish, result = total, path
             for point in links[current[:2]]:
                 heading = math.atan2(point[1] - current.y, point[0] - current.x)
-                headings = (heading, wrap(heading + math.pi)) if allow_reverse else (heading,)
-                for yaw in headings:
-                    first, last = Pose(*current[:2], yaw), Pose(*point, yaw)
-                    turn = abs(wrap(yaw - current.yaw))
-                    if (first, last) not in checked:
-                        checked[first, last] = field.permits(first, last, 0.012)
-                    if not checked[first, last] or not field.permits(current, first):
-                        continue
-                    middle = (first.x == last.x == self.x[len(self.x) // 2]
-                              or first.y == last.y == self.y[len(self.y) // 2])
-                    cost_per_m = 1.0 if middle else 1.04
-                    if abs(wrap(yaw - heading)) > math.pi / 2:
-                        cost_per_m *= 1.35  # Reverse is slower; pay only to save turns.
-                    candidate = cost + distance(first, last) * cost_per_m + 0.12 * turn
-                    if candidate >= best.get(last, math.inf) - 1e-9:
-                        continue
-                    best[last] = candidate
-                    if path and path[-1][1] == first:
-                        segments = (*path[:-1], (path[-1][0], last))
-                    else:
-                        segments = (*path, (first, last))
-                    heappush(queue, (candidate, next(order), last, segments))
+                first, last = Pose(*current[:2], heading), Pose(*point, heading)
+                turn = abs(wrap(heading - current.yaw))
+                if (first, last) not in checked:
+                    checked[first, last] = field.permits(first, last, 0.012)
+                if not checked[first, last] or not field.permits(current, first):
+                    continue
+                # Prefer the central cross when two routes are similar in
+                # length. This is a tie preference, not a shortcut off a lane.
+                middle = (first.x == last.x == self.x[len(self.x) // 2]
+                          or first.y == last.y == self.y[len(self.y) // 2])
+                candidate = cost + distance(first, last) * (1.0 if middle else 1.04) + 0.12 * turn
+                if candidate >= best.get(last, math.inf) - 1e-9:
+                    continue
+                best[last] = candidate
+                if path and path[-1][1] == first:
+                    segments = (*path[:-1], (path[-1][0], last))
+                else:
+                    segments = (*path, (first, last))
+                heappush(queue, (candidate, next(order), last, segments))
         return result
 
-    def plan(self, field, start, goal, *, recover=False, spent_lateral=0.0, allow_reverse=False):
+    def plan(self, field, start, goal, *, recover=False, spent_lateral=0.0):
         for departure, approach in self.access_points(
             field, start, goal, recover=recover, spent_lateral=spent_lateral
         ):
-            segments = self._main_segments(field, departure, approach, allow_reverse=allow_reverse)
+            segments = self._main_segments(field, departure, approach)
             if segments is not None:
                 return Leg(start, departure, segments, approach, goal)
         return None
