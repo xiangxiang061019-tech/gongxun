@@ -12,6 +12,13 @@
 static void system_startup_failed(void)
 {
     rk_tx_report_startup_failure();
+    /* The scheduler cannot start. Allow the fault report to leave DMA before
+     * resetting. This path only runs before any motor is enabled. */
+    uint32_t started = HAL_GetTick();
+    while (rk_tx_startup_failure_pending() &&
+           (uint32_t)(HAL_GetTick() - started) < 20U) {
+        __WFI();
+    }
     Error_Handler();
 }
 

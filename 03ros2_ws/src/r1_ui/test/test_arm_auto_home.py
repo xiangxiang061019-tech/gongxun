@@ -38,166 +38,100 @@ def make_arm(
 
 
 class ArmAutoHomeTest(unittest.TestCase):
-    def test_unhomed_boot_sequence_and_never_emits_op8(self):
-        ah = ArmAutoHomer()
-        ah.configure(enabled=True, settle_s=1.0, lift_after_home=True, lift_z_mm=150.0)
-        emitted = []
+    def setUp(self):
+        self.h = ArmAutoHomer()
+        self.h.configure(settle_s=.5)
+        self.xz = [{"op":1, "axis":1}, {"op":1, "axis":0}]
 
-        def run_step(arm, now):
-            cmds = ah.step(arm, False, True, now, saved_z_max=160.0)
-            for c in cmds:
-                self.assertNotEqual(c["op"], 8)
-            emitted.extend(cmds)
-            return cmds
+    def tick(self, now, *, saved=166., busy=(), gate=75., **arm):
+        cmds = self.h.step(make_arm(now, **arm), False, True, now,
+                           busy_axes=busy, saved_z_max=saved, rotate_min_z_mm=gate)
+        self.assertFalse(any(c["op"] == 8 for c in cmds))
+        return cmds
 
-        # Boot settle wait
-        c0 = run_step(make_arm(10.0), 10.0)
-        self.assertEqual(c0, [])
-        self.assertEqual(ah.state, "waiting_ready")
-        run_step(make_arm(10.5), 10.5)
-        self.assertEqual(ah.state, "waiting_ready")
+    def boot(self):
+        self.assertEqual(self.tick(0.), [])
+        self.assertEqual(self.tick(.3), [])
+        self.assertEqual(self.tick(.6), [{"op":13, "axis":0, "target_cmm":16600}])
+        self.assertEqual(self.tick(.7), [])
+        self.assertEqual(self.tick(.8, z_max=166, busy=(0,)), [])
+        self.assertEqual(self.tick(.9, z_max=166), self.xz)
+        self.assertEqual(self.tick(1., z_max=166, z_state="HOMING", x_homed=True), [])
 
-        # After 1.0s settle -> homing_r first (op=1, axis=2)
-        c1 = run_step(make_arm(11.1), 11.1)
-        self.assertEqual(ah.state, "homing_r")
-        self.assertEqual(c1, [{"op": 1, "axis": 2}])
+    def test_restore_before_parallel_home_then_r_top_no_lift(self):
+        self.h.configure(lift_after_home=True, lift_z_mm=189)
+        self.boot()
+        args = dict(z_homed=True,x_homed=True,z_pos=166.,z_max=166.)
+        self.assertEqual(self.tick(2.,**args),[{"op":1,"axis":2}])
+        self.assertEqual(self.tick(2.3, r_homed=True,**args),[])
+        self.assertEqual(self.h.state,"done")
 
-        # While homing R, must not start X or Z yet
-        c2 = run_step(make_arm(11.6, r_state="HOMING"), 11.6)
-        self.assertEqual(c2, [])
+    def test_legacy_bottom_lifts_only_when_needed(self):
+        self.h.configure(lift_after_home=True, lift_z_mm=133)
+        self.boot()
+        args = dict(z_homed=True,x_homed=True,z_max=166.)
+        cmd, = self.tick(2.,**args)
+        self.assertEqual((cmd["op"],cmd["axis"],cmd["target_cmm"]),(2,0,13300))
+        self.assertEqual(self.tick(2.1,z_state="MOVING",**args),[])
+        self.assertEqual(self.tick(3.,z_pos=133.,**args),[{"op":1,"axis":2}])
+        self.assertEqual(self.tick(3.2,z_pos=133.,r_homed=True,**args),[])
+        self.assertEqual(self.h.state,"done")
 
-        # R homed -> homing_xz together (op=1 on axis=1 and axis=0 simultaneously!)
-        c3 = run_step(make_arm(12.5, r_homed=True), 12.5)
-        self.assertEqual(ah.state, "homing_xz")
-        self.assertEqual(c3, [{"op": 1, "axis": 1}, {"op": 1, "axis": 0}])
+    def test_legacy_default_soft_r_no_motion(self):
+        self.boot()
+        self.assertEqual(self.tick(2.,z_homed=True,x_homed=True,z_max=166.),
+                         [{"op":1,"axis":2}])
 
-        # While only X finished and Z still homing, wait in homing_xz
-        c4 = run_step(make_arm(13.5, r_homed=True, x_homed=True, z_state="HOMING"), 13.5)
-        self.assertEqual(ah.state, "homing_xz")
-        self.assertEqual(c4, [])
+    def test_manual_rotation_waits_for_user_clearance_on_legacy(self):
+        self.h.start_manual()
+        args = dict(z_homed=True,x_homed=True,r_homed=True,r_pos=20,z_max=166,gate=82)
+        self.assertEqual(self.tick(.1,**args)[0]["op"],13)
+        self.assertEqual(self.tick(.2,**args),self.xz)
+        self.assertEqual(self.tick(.3,z_max=166,x_state="HOMING",z_state="HOMING",r_homed=True),[])
+        cmd, = self.tick(1.1,**args)
+        self.assertEqual((cmd["axis"],cmd["target_cmm"]),(0,8200))
+        self.assertEqual(self.tick(1.3,z_pos=81.9,**args),[])
+        cmd, = self.tick(1.5,z_pos=82.,**args)
+        self.assertEqual((cmd["axis"],cmd["op"],cmd["target_cmm"]),(2,2,0))
+        self.assertEqual(self.tick(2.,z_pos=82.,**dict(args, r_pos=0)),[])
+        self.assertEqual(self.h.state,"done")
 
-        # Both X and Z homed -> restoring_limits (op=13, axis=0, target=160.0)
-        c5 = run_step(make_arm(16.0, x_homed=True, z_homed=True, r_homed=True, z_max=144.7), 16.0)
-        self.assertEqual(ah.state, "restoring_limits")
-        self.assertEqual(c5, [{"op": 13, "axis": 0, "target_cmm": 16000}])
+    def test_already_homed_and_stm32_reboot(self):
+        self.assertEqual(self.tick(0.,z_homed=True,x_homed=True,r_homed=True),[])
+        self.assertEqual(self.h.state,"done")
+        self.assertEqual(self.tick(.1),[])
+        self.assertEqual(self.tick(.7)[0]["op"],13)
 
-        # Limit restored -> lifting_z (op=2, axis=0, target=150.0, accel=320)
-        c6 = run_step(make_arm(16.3, x_homed=True, z_homed=True, r_homed=True, z_max=160.0, z_pos=1.5), 16.3)
-        self.assertEqual(ah.state, "lifting_z")
-        self.assertEqual(c6[0]["op"], 2)
-        self.assertEqual(c6[0]["axis"], 0)
-        self.assertEqual(c6[0]["target_cmm"], 15000)
-        self.assertEqual(c6[0]["accel"], 320)
+    def test_abort_fault_estop(self):
+        self.boot()
+        self.assertEqual(self.tick(1.2,fault=1),[])
+        self.assertEqual(self.h.state,"failed")
+        self.h.start_manual()
+        self.assertEqual(self.h.step({},True,False,2.),[])
+        self.assertEqual(self.h.state,"aborted")
+        self.h.start_manual()
+        self.h.abort()
+        self.assertEqual(self.tick(3.),[])
+        self.assertEqual(self.h.state,"aborted")
 
-        # Arrived at 150.0 -> done
-        c7 = run_step(make_arm(18.0, x_homed=True, z_homed=True, r_homed=True, z_max=160.0, z_pos=150.0), 18.0)
-        self.assertEqual(c7, [])
-        self.assertEqual(ah.state, "done")
-        self.assertEqual(ah.reason, "auto_home_completed")
-        self.assertTrue(all(c["op"] != 8 for c in emitted))
+    def test_missing_saved_uses_live_and_rejects_middle_reference(self):
+        self.h.start_manual()
+        self.assertEqual(self.tick(.1,saved=None),self.xz)
+        self.assertEqual(self.tick(.9,saved=None,z_homed=True,x_homed=True,z_pos=81.),[])
+        self.assertEqual(self.h.reason,"z_home_reference_invalid")
 
-    def test_manual_home_rotates_r_back_to_zero_first_then_homes_xz_together(self):
-        ah = ArmAutoHomer()
-        ah.configure(lift_after_home=True, lift_z_mm=150.0)
-        ah.start_manual(10.0, force_all=True)
+    def test_limit_readback_resolution(self):
+        self.h.start_manual()
+        self.assertEqual(self.tick(.1,saved=166.14)[0]["target_cmm"],16614)
+        self.assertEqual(self.tick(.2,saved=166.14,z_max=166.),[])
+        self.assertEqual(self.tick(.3,saved=166.14,z_max=166.1),self.xz)
+        self.assertEqual(self.tick(.4,saved=166.14,z_max=140.),[])
+        self.assertEqual(self.h.reason,"z_limit_changed")
 
-        # Already homed at R=120°, Z=150mm -> rotate R back to 0° first (op=2, axis=2)
-        c1 = ah.step(
-            make_arm(10.0, z_homed=True, x_homed=True, r_homed=True, z_pos=150.0, x_pos=40.0, r_pos=120.0),
-            False, True, 10.0, saved_z_max=160.0,
-        )
-        self.assertEqual(ah.state, "homing_r")
-        self.assertEqual(c1, [{"op": 2, "axis": 2, "target_cmm": 0, "speed": 750, "accel": 100}])
-
-        # While R is rotating at 45°
-        c2 = ah.step(
-            make_arm(11.0, z_homed=True, x_homed=True, r_homed=True, z_pos=150.0, x_pos=40.0, r_pos=45.0, r_state="MOVING"),
-            False, True, 11.0, saved_z_max=160.0,
-        )
-        self.assertEqual(c2, [])
-
-        # R reached 0° -> now home X and Z together!
-        c3 = ah.step(
-            make_arm(12.2, z_homed=True, x_homed=True, r_homed=True, z_pos=150.0, x_pos=40.0, r_pos=0.2),
-            False, True, 12.2, saved_z_max=160.0,
-        )
-        self.assertEqual(ah.state, "homing_xz")
-        self.assertEqual(c3, [{"op": 1, "axis": 1}, {"op": 1, "axis": 0}])
-
-    def test_already_homed_at_startup_emits_zero_commands(self):
-        ah = ArmAutoHomer()
-        cmds = ah.step(
-            make_arm(5.0, z_homed=True, x_homed=True, r_homed=True, z_pos=150.0, z_max=160.0),
-            False, True, 5.0, saved_z_max=160.0,
-        )
-        self.assertEqual(cmds, [])
-        self.assertEqual(ah.state, "done")
-        self.assertEqual(ah.reason, "already_homed")
-
-    def test_stm32_reboot_retriggers_auto_homing(self):
-        ah = ArmAutoHomer()
-        ah.configure(settle_s=0.5, lift_after_home=False)
-        # First observe already homed
-        ah.step(make_arm(1.0, z_homed=True, x_homed=True, r_homed=True), False, True, 1.0)
-        self.assertEqual(ah.state, "done")
-
-        # STM32 resets -> all axes report homed=False
-        ah.step(make_arm(2.0, z_homed=False, x_homed=False, r_homed=False), False, True, 2.0)
-        self.assertEqual(ah.state, "waiting_ready")
-        cmds = ah.step(make_arm(2.6, z_homed=False, x_homed=False, r_homed=False), False, True, 2.6)
-        self.assertEqual(ah.state, "homing_r")
-        self.assertEqual(cmds, [{"op": 1, "axis": 2}])
-
-    def test_fault_estop_and_manual_abort_stop_cleanly(self):
-        ah = ArmAutoHomer()
-        ah.configure(settle_s=0.2)
-        ah.step(make_arm(1.0), False, True, 1.0)
-        ah.step(make_arm(1.3), False, True, 1.3)
-        self.assertEqual(ah.state, "homing_r")
-
-        # Estop aborts and never auto-retries
-        ah.step(make_arm(1.5), True, True, 1.5)
-        self.assertEqual(ah.state, "aborted")
-        self.assertEqual(ah.reason, "emergency_stop")
-        cmds_after = ah.step(make_arm(2.5), False, True, 2.5)
-        self.assertEqual(cmds_after, [])
-        self.assertEqual(ah.state, "aborted")
-
-        # Fault puts machine in failed without retry
-        ah2 = ArmAutoHomer()
-        ah2.configure(settle_s=0.1)
-        ah2.step(make_arm(1.0), False, True, 1.0)
-        ah2.step(make_arm(1.2), False, True, 1.2)
-        self.assertEqual(ah2.state, "homing_r")
-        ah2.step(make_arm(1.4, r_state="FAULT", fault=1), False, True, 1.4)
-        self.assertEqual(ah2.state, "failed")
-        self.assertEqual(ah2.step(make_arm(2.0), False, True, 2.0), [])
-
-        # Manual abort halts cleanly
-        ah3 = ArmAutoHomer()
-        ah3.start_manual(10.0, force_all=True)
-        ah3.abort("user_stop")
-        self.assertEqual(ah3.state, "aborted")
-        self.assertEqual(ah3.step(make_arm(10.5), False, True, 10.5), [])
-
-    def test_default_homing_stays_at_z_zero_without_lifting(self):
-        ah = ArmAutoHomer()
-        self.assertFalse(ah.lift_after_home)
-        emitted = []
-        ah.start_manual(1.0, force_all=True)
-
-        c1 = ah.step(make_arm(1.0, r_pos=25.0, z_pos=100.0, z_homed=True, x_homed=True, r_homed=True), False, True, 1.0, saved_z_max=160.0)
-        emitted.extend(c1)
-        self.assertEqual(ah.state, "homing_r")
-
-        c2 = ah.step(make_arm(2.0, r_pos=0.0, z_pos=100.0, z_homed=True, x_homed=True, r_homed=True), False, True, 2.0, saved_z_max=160.0)
-        emitted.extend(c2)
-        self.assertEqual(ah.state, "homing_xz")
-
-        c3 = ah.step(make_arm(3.0, r_pos=0.0, z_pos=0.0, z_homed=True, x_homed=True, r_homed=True, z_max=160.0), False, True, 3.0, saved_z_max=160.0)
-        emitted.extend(c3)
-        self.assertEqual(ah.state, "done")
-        self.assertFalse(any(c["op"] == 2 and c["axis"] == 0 for c in emitted))
+    def test_active_telemetry_timeout(self):
+        self.h.start_manual()
+        self.assertEqual(self.h.step(make_arm(.1),False,True,30.),[])
+        self.assertEqual(self.h.reason,"telemetry_stale_during_home")
 
 
 if __name__ == "__main__":

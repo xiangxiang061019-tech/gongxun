@@ -57,6 +57,7 @@
 from __future__ import annotations
 
 import copy
+from functools import cached_property
 import math
 import os
 import threading
@@ -72,7 +73,7 @@ from sensor_msgs.msg import CompressedImage
 
 from r1_interfaces.msg import (Material, MaterialDetection, Overlay,
                                OverlaySet, PickupDetection, RingObs,
-                               RingStationDetection, TurntableDetection)
+                               RingStationDetection, TurntableDetection, TaskCode)
 from r1_interfaces.srv import SetVisionMode
 
 from . import tune_server
@@ -288,6 +289,20 @@ def filter_material_overlay_hits(hits, min_frames: int = 2):
     return out
 
 
+class _PreviewJPEG:
+    """One immutable idle exposure. Only HTTP consumers pay for decoding."""
+
+    def __init__(self, data):
+        self.data = bytes(data)
+
+    @cached_property
+    def bgr(self):
+        try:
+            return cv2.imdecode(np.frombuffer(self.data, np.uint8), cv2.IMREAD_COLOR)
+        except cv2.error:
+            return None
+
+
 class VisionNode(Node):
     def __init__(self):
         super().__init__(_NODE)
@@ -486,6 +501,9 @@ class VisionNode(Node):
             TurntableDetection, '/r1/vision/turntable', pub_qos)
         self.pub_pickup = self.create_publisher(
             PickupDetection, '/r1/vision/pickup', pub_qos)
+        from .station_qr import StationQR
+        self._station_qr = StationQR(self, sub_qos, CompressedImage, TaskCode,
+            self.create_publisher(TaskCode, '/r1/vision/station_qr', pub_qos))
         self._ov_seq = 0
         self.sub = self.create_subscription(
             CompressedImage, self.image_topic, self._on_image, sub_qos)
@@ -502,10 +520,8 @@ class VisionNode(Node):
         self._fps_ema = 0.0
         self._last_proc_t = 0.0
         self._last = None                       # (hits, stable, count, age, ms)
-        # 最近一帧的 BGR 拷贝，仅供在线调参 /api/v3/detection/preview 回放用。
-        # ★ 只在 probe 需要时才用；不参与正常检测路径，也不额外复制 ——
-        #   这里存的就是本回调刚解码出来的那张图，回调结束后没人再改它。
-        self._last_bgr = None
+        self._preview_source = None
+        self._last_image_t = 0.0
         self._tuning = {}
         self._t_status = self.create_timer(5.0, self._status_tick)
 
@@ -609,9 +625,15 @@ class VisionNode(Node):
     # 算法本体在 turntable_detect.py / stacked_detect.py / pickup_detect.py，
     # 都是纯 cv2/numpy、不 import ROS。这里只做「建对象 / 单帧跑 / 缓存 /
     # 参数读写」，HTTP 层（features/<name>.py）通过下面的方法访问。
+    def _preview_bgr(self):
+        # Capture one reference. A slow HTTP decode cannot overwrite a newer
+        # callback, publish a result, or enter the detector stability window.
+        src = self._preview_source
+        return src.bgr if isinstance(src, _PreviewJPEG) else src
+
     def latest_frame(self):
         """最近一帧 BGR 的拷贝；还没收到帧时返回 None。"""
-        frame = getattr(self, '_last_bgr', None)
+        frame = self._preview_bgr()
         return None if frame is None else frame.copy()
 
     def _encode_jpeg(self, frame, quality=88):
@@ -659,11 +681,11 @@ class VisionNode(Node):
         }
         self._algo_count = {name: 0 for name in self._algo_every}
 
-        # 转盘检测（含三物料粗定位 seed；seed 默认关闭）
+        # 转盘仅在初始化和重载时读取标定、颜色与三物料种子。
         try:
             from . import turntable_detect as _module
             document = _module.load_document()
-            detector, seed_error = _module.make_detector(document=document)
+            detector, seed_error = _module.make_detector(document=document, warn=self.get_logger().warning)
             self._algo['turntable'] = {
                 'module': _module, 'document': document, 'detector': detector,
                 'last': None, 'last_obj': None, 'last_ms': 0.0, 'stamp': 0.0,
@@ -677,7 +699,7 @@ class VisionNode(Node):
         try:
             from . import stacked_detect as _module
             document = _module.load_document()
-            ring_config = _module.load_ring_cfg()
+            ring_config = self._stack_profile()
             detector = _module.make_detector(document=document,
                                              ring_config=ring_config)
             self._algo['stacked'] = {
@@ -731,6 +753,9 @@ class VisionNode(Node):
         if state is None:
             state = entry['module'].empty_state(
                 '还没跑过：点「跑一次」或打开 %s_enable' % name)
+            if name == 'turntable' and entry.get('detector') is not None:
+                cfg = entry['detector'].config
+                state['effective_radius_px'] = [cfg.minimum_radius_px, min(720., cfg.maximum_radius_px)]
         state = dict(state)
         state['available'] = True
         state['enabled'] = bool(self._algo_enable.get(name, False))
@@ -762,7 +787,7 @@ class VisionNode(Node):
     def algorithm_status(self, name):
         return self._algo_state(name)
 
-    def algorithm_run(self, name, frame=None):
+    def algorithm_run(self, name, frame=None, *, with_object=False):
         """对最近一帧强制跑一次（单帧，不依赖 enable 开关）。"""
         entry = self._algo.get(name)
         if entry is None:
@@ -774,10 +799,18 @@ class VisionNode(Node):
         module = entry['module']
         started = time.monotonic()
         if name == 'pickup':
-            hits = list(getattr(self, '_last_hits', ()) or ())
+            if not with_object and self._vision_mode == 'idle':
+                # A cold idle node has no live hits. Scan the requested image
+                # once without updating tracks or publishing a control sample.
+                hits, _ = self._scan_cv(frame, False)
+                hits = self._decorate(hits, frame.shape)
+                positions = {}
+            else:
+                hits = list(getattr(self, '_last_hits', ()) or ())
+                positions = self._algo_positions()
             state = module.detect_frame(
                 hits, document=entry['document'],
-                positions=self._algo_positions(), timestamp=time.monotonic())
+                positions=positions, timestamp=time.monotonic())
             obj = state
         else:
             if entry.get('detector') is None:
@@ -793,6 +826,8 @@ class VisionNode(Node):
         state['available'] = True
         state['enabled'] = bool(self._algo_enable.get(name, False))
         self._algo_put(name, state, obj, ms)
+        if with_object:
+            return state, obj
         return {'result': state, 'process_ms': round(ms, 2)}
 
     def algorithm_preview(self, name):
@@ -853,7 +888,7 @@ class VisionNode(Node):
         module = entry['module']
         entry['document'] = document
         if name == 'turntable':
-            detector, seed_error = module.make_detector(document=document)
+            detector, seed_error = module.make_detector(document=document, warn=self.get_logger().warning)
             entry['detector'] = detector
             entry['seed_error'] = seed_error
         elif name == 'stacked':
@@ -944,6 +979,34 @@ class VisionNode(Node):
         response.message = str(msg)
         return response
 
+    def _stack_profile(self):
+        path = str(self.get_parameter("rings_calib_path").value or "").strip()
+        root, _ = os.path.splitext(path or "~/.config/r1_vision/ring_station.json")
+        try:
+            return load_ring_cfg(root + "_stack.json")
+        except (OSError, ValueError, TypeError) as exc:
+            self.get_logger().warning(f"二层标定无效，暂时仅输出像素以便重标。{exc}")
+            return load_ring_cfg()
+
+    def _reload_station(self, mode):
+        if mode == "ring_station":
+            try:
+                self.rings_reload()
+            except (OSError, ValueError, TypeError) as exc:
+                self.get_logger().warning(f"一层标定无效，暂时仅输出像素以便重标。{exc}")
+                self.ring_det = RingStationDetector(load_ring_cfg())
+        elif mode == "ring_stacking":
+            entry = self._algo.get("stacked")
+            if entry is None:
+                raise ValueError("码垛视觉模块不可用")
+            entry["ring_config"] = self._stack_profile()
+            self._algo_rebuild("stacked", entry["document"])
+        elif mode == "turntable":
+            if "turntable" not in self._algo:
+                raise ValueError("转盘检测器不可用")
+            # Reload only auxiliary files. Keep unsaved tuning edits in memory.
+            self._algo_rebuild("turntable", self._algo["turntable"]["document"])
+
     def set_vision_mode(self, mode: str, reset_history: bool = True):
         """切换视觉工位工作模式并可选清零检测历史。"""
         with self._mode_lock:
@@ -952,6 +1015,15 @@ class VisionNode(Node):
             except ValueError as exc:
                 return False, self._vision_mode, str(exc)
             norm = flags['mode']
+            if reset_history:
+                try:
+                    self._reload_station(norm)
+                except (ValueError, OSError, TypeError) as exc:
+                    return False, self._vision_mode, str(exc)
+            try:
+                self._station_qr.activate(norm == "station_qr")
+            except Exception as exc:
+                return False, self._vision_mode, f"扫码相机未就绪 ({exc})"
             self._vision_mode = norm
             self._raw_vision_mode = str(mode or 'default').strip().lower()
             self._run_materials = bool(flags['materials'])
@@ -1001,18 +1073,16 @@ class VisionNode(Node):
             if self._algo_count[name] % max(1, self._algo_every.get(name, 3)) != 0:
                 continue
             try:
-                self.algorithm_run(name, bgr)
+                # A simultaneous HTTP preview must never get stamped as a
+                # newer camera exposure by reading the shared "last" cache.
+                state, obj = self.algorithm_run(name, bgr, with_object=True)
                 if stamp is not None:
-                    entry = self._algo.get(name) or {}
-                    if name == 'turntable' and entry.get('last_obj') is not None:
-                        self.pub_turntable.publish(
-                            self._to_turntable_msg(stamp, entry['last_obj']))
-                    elif name == 'pickup' and entry.get('last') is not None:
-                        self.pub_pickup.publish(
-                            self._to_pickup_msg(stamp, entry['last']))
-                    elif name == 'stacked' and entry.get('last_obj') is not None:
-                        self.pub_rings.publish(
-                            self._stacked_to_ring_msg(stamp, entry['last_obj']))
+                    if name == 'turntable' and obj is not None:
+                        self.pub_turntable.publish(self._to_turntable_msg(stamp, obj))
+                    elif name == 'pickup' and state is not None:
+                        self.pub_pickup.publish(self._to_pickup_msg(stamp, state))
+                    elif name == 'stacked' and obj is not None:
+                        self.pub_rings.publish(self._stacked_to_ring_msg(stamp, obj))
             except Exception as exc:                   # noqa: BLE001
                 self.get_logger().warning(
                     '%s 算法失败（不影响识别）：%s' % (name, exc),
@@ -1152,7 +1222,19 @@ class VisionNode(Node):
 
     def _on_image(self, msg):
         self._frames_in += 1
+        if self._vision_mode == "station_qr":
+            return
         now = time.monotonic()
+        if not (self._run_materials or self._run_rings or any(self._algo_enable.values())):
+            self._frames_skipped += 1
+            self._fps_ema = self._last_proc_t = 0.0
+            if not len(msg.data):
+                self._decode_fail += 1
+                self._preview_source = None
+                return
+            self._preview_source = _PreviewJPEG(msg.data)
+            self._last_image_t = now
+            return
         if self._min_interval and (now - self._last_process) < self._min_interval:
             self._frames_skipped += 1
             return
@@ -1176,7 +1258,8 @@ class VisionNode(Node):
 
         t0 = time.monotonic()
         # 留一份引用给 /api/v3/detection/preview 回放（不是拷贝：这张图在本回调里已不再被改）
-        self._last_bgr = bgr
+        self._preview_source = bgr
+        self._last_image_t = now
         # 需要「被拒候选明细」的场合：打日志、或要在画面上画出拒绝原因
         want_rows = self.verbose or (self.publish_overlay
                                      and self.overlay_rejected)
@@ -1264,7 +1347,7 @@ class VisionNode(Node):
         if self.ring_det is not None and self._run_rings:
             self._ring_frames += 1
             # 有环时每帧跟；没环时降频（省 9.5ms/帧的全帧 Canny）
-            every = 1 if self._ring_last_detected else self.rings_every_missed
+            every = 1 if (self._ring_last_detected or self._vision_mode == "ring_station") else self.rings_every_missed
             if self._ring_frames % max(1, every) == 0:
                 try:
                     ring_res = self.ring_det.detect(bgr)
@@ -1274,7 +1357,7 @@ class VisionNode(Node):
                 if ring_res is not None:
                     self._ring_last_detected = bool(ring_res.detected)
                     self._ring_last = ring_res
-                    if self.ring_publish_empty or ring_res.detected:
+                    if self.ring_publish_empty or ring_res.detected or self._vision_mode == "ring_station":
                         self.pub_rings.publish(
                             self._to_ring_msg(msg.header.stamp, ring_res))
 
@@ -1702,7 +1785,8 @@ class VisionNode(Node):
         msg.detected = bool(getattr(res, 'detected', False))
         msg.stable = bool(getattr(res, 'stable', False))
         centers = getattr(res, 'centers_px', ()) or ()
-        msg.calibrated = bool(getattr(res, 'detected', False) and len(centers) == 3)
+        cfg = (self._algo.get("stacked") or {}).get("ring_config")
+        msg.calibrated = bool(getattr(cfg, "calibrated", False) and len(centers) == 3)
         msg.confidence = float(getattr(res, 'confidence', 0.0) or 0.0)
         msg.station_yaw_deg = float(getattr(res, 'station_yaw_deg', 0.0) or 0.0)
         msg.angle_error_deg = float(getattr(res, 'angle_error_deg', 0.0) or 0.0)
@@ -1890,8 +1974,8 @@ class VisionNode(Node):
             'decode_fail': self._decode_fail,
             'process_ms': round(float(ms), 2),
             'fps': round(self._fps_ema, 2),
-            'last_frame_age_s': (round(time.monotonic() - self._last_proc_t, 2)
-                                 if self._last_proc_t else 999.0),
+            'last_frame_age_s': (round(time.monotonic() - self._last_image_t, 2)
+                                 if self._last_image_t else 999.0),
             'count': len(hits),
             'stable_count': int(stable_count),
             'stable': bool(stable),
@@ -1947,9 +2031,9 @@ class VisionNode(Node):
           重新等一帧要走 30fps 的相机流，最坏 33ms 还要处理并发；而调参时
           人看的是「刚才那个画面」，缓存帧既快又能和屏幕上的画面严格对应。
         ★ 为什么先拿到帧拷贝：
-          回调线程可能同时在改 self._last_bgr 的引用，先把引用读进局部变量。
+          回调线程可能同时在改预览帧的引用，先把引用读进局部变量。
         """
-        bgr = self._last_bgr
+        bgr = self._preview_bgr()
         if bgr is None:
             return {'ok': False,
                     'error': '还没有收到过图像帧（相机流未就绪？）',
@@ -2006,7 +2090,7 @@ class VisionNode(Node):
         与 `probe()` 一样用最近一帧缓存，不重新取流：调参时人看的就是
         「刚才那个画面」，缓存帧既快又能和屏幕严格对应。
         """
-        bgr = self._last_bgr
+        bgr = self._preview_bgr()
         if bgr is None:
             raise RuntimeError('还没有收到过图像帧（相机流未就绪？）')
         h, w = bgr.shape[:2]
@@ -2120,7 +2204,7 @@ class VisionNode(Node):
             return {'ok': False,
                     'error': '未知颜色 %r' % (color,),
                     'known': list(COLOR_SLUGS.values())}
-        bgr = self._last_bgr
+        bgr = self._preview_bgr()
         if bgr is None:
             return {'ok': False,
                     'error': '还没有收到过图像帧（相机流未就绪？）',
@@ -2218,7 +2302,7 @@ class VisionNode(Node):
                         'error': '读不到存图 %r（路径不对或不是图片）'
                                  % (str(frame),)}
         else:
-            bgr = self._last_bgr
+            bgr = self._preview_bgr()
         if bgr is None:
             return {'ok': False,
                     'error': '还没有收到过图像帧（相机流未就绪？）'}
@@ -2553,7 +2637,7 @@ class VisionNode(Node):
         except KeyError:
             return {'ok': False, 'error': '未知颜色 %r' % (color,),
                     'known': list(COLOR_SLUGS.values())}
-        bgr = self._last_bgr
+        bgr = self._preview_bgr()
         if bgr is None:
             return {'ok': False, 'error': '还没有收到过图像帧（相机流未就绪？）',
                     'frames_in': self._frames_in}

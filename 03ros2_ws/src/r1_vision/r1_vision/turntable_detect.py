@@ -1,14 +1,4 @@
-"""不依赖 ROS 和物料特征的 300 mm 转盘外圆检测器。
-
-检测分为两个阶段：
-
-1. 未锁定圆盘时，在缩小图上使用 Hough 大圆检测快速得到粗略种子；
-2. 在完整分辨率图像上，沿种子圆的径向批量采样边缘，并用鲁棒
-   最小二乘圆拟合恢复亚像素圆心和半径。
-
-锁定以后只执行第二阶段。若局部精修失败，则在同一帧立即回到第一
-阶段重新定位，因此转盘在画面中发生大幅位移后也不需要重启程序。
-"""
+"""R1 1080p 转盘。标定与三物料仅用于提议，所有输出均由当帧原图外圆确认。"""
 
 from __future__ import annotations
 
@@ -20,11 +10,20 @@ import math
 import os
 from pathlib import Path
 from statistics import median
+import logging
 import tempfile
+from functools import lru_cache
 import time
 
 import cv2
 import numpy as np
+
+# HoughCircles cannot be preempted by the Python deadline. Bound the
+# thumbnail edge population before every vote, including the raw fallback.
+_MAX_HOUGH_EDGES = 12000
+_DENSE_HOUGH_EDGES = 18000
+_SEARCH_BUDGET_S = .200
+_RIM_BAND_PX = 26.
 
 
 class TurntableDetectionError(ValueError):
@@ -70,6 +69,14 @@ class CircleFit:
     fit_rms_px: float = math.inf
     confidence: float = 0.0
     detail: str = ""
+    retry_config: TurntableDetectorConfig | None = None
+    retry_mode: str = ""
+    arc_total_deg: float = 0.
+    arc_span_deg: float = 0.
+    dual_arc: bool = False
+    plate_ratio: float = 0.
+    rim_ratio: float = 0.
+    multi_arc: bool = False
 
 
 @dataclass(frozen=True)
@@ -107,6 +114,12 @@ class TurntableDetection:
     tracking_mode: str
     detail: str
     material_centers_px: tuple[tuple[float, float], ...] = ()
+    effective_radius_px: tuple[float, float] = ()
+    arc_total_deg: float = 0.
+    arc_span_deg: float = 0.
+    dual_arc: bool = False
+    plate_ratio: float = 0.
+    rim_ratio: float = 0.
 
 
 def _require(condition: bool, message: str) -> None:
@@ -115,38 +128,8 @@ def _require(condition: bool, message: str) -> None:
 
 
 def build_default_turntable_detector_document() -> dict:
-    """返回项目推荐的转盘检测参数字典。"""
-
-    return {
-        "format_version": 1,
-        "coarse_search": {
-            "image_scale": 0.45,
-            "minimum_radius_px": 250.0,
-            "maximum_radius_px": 450.0,
-            "hough_dp": 1.2,
-            "minimum_center_distance_px": 160.0,
-            "canny_threshold": 40.0,
-            "accumulator_threshold": 30.0,
-            "maximum_candidates": 5,
-        },
-        "refinement": {
-            "radial_search_half_width_px": 55.0,
-            "angular_step_deg": 2.0,
-            "minimum_visible_arc_deg": 80.0,
-            "maximum_fit_rms_px": 3.0,
-            "minimum_edge_strength": 2.0,
-            "saturated_pixel_threshold": 90,
-            "local_recheck_confidence_below": 0.72,
-            "local_recheck_rms_above_px": 2.2,
-            "local_recheck_interval_frames": 5,
-            "reacquisition_jump_px": 30.0,
-        },
-        "stability": {
-            "window_frames": 5,
-            "maximum_center_jitter_px": 8.0,
-            "maximum_radius_jitter_px": 5.0,
-        },
-    }
+    """恢复默认和启动共用一份原生像素配置。"""
+    return default_document()
 
 
 def turntable_config_from_document(document: dict) -> TurntableDetectorConfig:
@@ -448,31 +431,121 @@ def _fit_circle(points: np.ndarray, weights=None) -> np.ndarray:
     )
 
 
+def _arc_stats(angles, step=2.):
+    """Split in angle space before rounding. A glare gap may straddle 0°."""
+    a = np.sort(np.degrees(angles) % 360.)
+    if not a.size:
+        return (0., 0., 0.), (0., 0., 0)
+    gaps = np.diff(a, append=a[0]+360.)
+    cuts = np.flatnonzero(gaps > max(7., 1.5*step))
+    if not cuts.size:
+        return (360., 360., 360.), (360., 360., 1)
+    starts = a[cuts] + gaps[cuts] - step*.5
+    ends = np.append(a[cuts[1:]], a[cuts[0]]+360.) + step*.5
+    lengths = ends-starts
+    def coverage(minimum):
+        selected = lengths >= minimum
+        start, length = starts[selected], lengths[selected]
+        if not start.size:
+            return 0., 0., 0
+        gap = np.diff(start, append=start[0]+360.) - length
+        return float(length.sum()), float(360.-gap.max()), len(start)
+
+    # Keep the original 35° accounting independent of the fragmented-rim gate.
+    total, span, _ = coverage(35.)
+    return (float(lengths.max()), total, span), coverage(20.)
+
+
+def _arc_coverage(angles, step=2.):
+    return _arc_stats(angles, step)[0]
+
+
 def _longest_contiguous_arc_deg(angles: np.ndarray) -> float:
-    """返回圆周上最长的连续观测弧，而不是所有零散弧长之和。
+    return _arc_coverage(angles)[0]
 
-    角度按5度分档，并填补夹在两个有效档之间的单个空档。这样真实外圆
-    因反光或轻微遮挡漏掉不足5度时仍可连续，同时不会把分散在桌面、文字
-    和设备轮廓上的边缘累计成一条很长的假圆弧。
-    """
 
-    bins = np.zeros(72, dtype=bool)
-    indices = np.mod(
-        (np.mod(angles, 2.0 * math.pi) / (2.0 * math.pi) * 72.0).astype(int),
-        72,
-    )
-    bins[indices] = True
-    if not np.any(bins):
-        return 0.0
+@lru_cache(maxsize=16)
+def _rays(step):
+    theta = np.deg2rad(np.arange(0., 360., step, dtype=np.float32))[:, None]
+    return np.cos(theta), np.sin(theta)
 
-    # 只填补左右两侧都有观测的单个5度空档，不跨越成片缺失区域。
-    bins = bins | (np.roll(bins, 1) & np.roll(bins, -1))
-    longest = current = 0
-    # 扫描两圈以正确处理跨越0度的连续圆弧，并把结果限制为一整圈。
-    for occupied in np.concatenate((bins, bins)):
-        current = current + 1 if occupied else 0
-        longest = max(longest, current)
-    return float(min(longest, len(bins)) * 5.0)
+
+def _rim_contrast(frame, x, y, radius, threshold, step=2., rows=None, *, classify=False):
+    """Check a step or a bevel on five neighbouring native-pixel profiles."""
+    c, s = _rays(step)
+    probes = np.array([-12, -10, -7, -5, -2, 0, 2, 4, 5, 7, 10, 13], np.float32)
+    r = np.float32(radius) + probes
+    tangent = np.arange(-6., 7., 3., dtype=np.float32)[:, None]
+    xx = (np.float32(x) + c[:, None]*r - s[:, None]*tangent).reshape(len(c), -1)
+    yy = (np.float32(y) + s[:, None]*r + c[:, None]*tangent).reshape(len(c), -1)
+    h, w = frame.shape[:2]
+    samples = cv2.remap(frame, xx, yy, cv2.INTER_LINEAR)
+    # Retain the complete native ray grid. During peak selection only
+    # surviving rows need colour conversion and patch statistics.
+    if rows is not None:
+        samples, xx, yy = samples[rows], xx[rows], yy[rows]
+    valid = ((xx >= 0) & (xx < w-1) & (yy >= 0) & (yy < h-1)).all(axis=1)
+    hsv = cv2.cvtColor(samples, cv2.COLOR_BGR2HSV)
+    # The floor may be dark or saturated as close as 3 px beyond the rim.
+    sat = hsv[:, :, 1].reshape(len(samples), -1, probes.size)
+    valid &= (sat[:, :, :7] < threshold).all(axis=(1, 2))
+    gray = cv2.cvtColor(samples, cv2.COLOR_BGR2GRAY).reshape(len(samples), -1, probes.size)
+    profile = gray.mean(axis=1, dtype=np.float32)
+    inner, outer = profile[:, :4].mean(axis=1), profile[:, -4:].mean(axis=1)
+    usable = valid & (inner >= 140.)
+    # A 2-3 level step on a pale mat is useful when it repeats coherently.
+    delta = inner - outer
+    if not classify:
+        return delta, usable
+    valley = profile[:, 4:10].min(axis=1)
+    depth = inner - valley
+    recovery = profile[:, -2:].mean(axis=1) - valley
+    # A black printed stroke recovers from near-black to white. The shallow
+    # cast shadow of a white bevel can recover to *brighter* than the disc.
+    ink = (valley < .58*inner) & (recovery > .65*depth)
+    shadow = (depth >= 5.) & (recovery >= 3.) & (valley >= .58*inner)
+    return delta, usable, usable & ~ink & ((delta >= 1.75) | shadow)
+
+
+def _rim_support(frame, x, y, radius, threshold):
+    delta, usable, supported = _rim_contrast(frame, x, y, radius, threshold, classify=True)
+    bright = np.count_nonzero(supported)
+    reverse = np.count_nonzero(usable & ~supported & (delta <= -1.75))
+    return (bright - .5*reverse) / max(72, np.count_nonzero(usable))
+
+
+def _consensus(points, model, config):
+    """Three angularly separated samples propose circles when a wheel biases the first fit."""
+    if np.count_nonzero(np.abs(np.linalg.norm(points-model[:2], axis=1)-model[2]) < 4.) >= len(points)*.45:
+        return model
+    n = len(points)
+    i = np.arange(n)
+    a = points
+    b, c = points[(i+n//3) % n]-a, points[(i+2*n//3) % n]-a
+    det = 2.*(b[:, 0]*c[:, 1] - b[:, 1]*c[:, 0])
+    ok = np.abs(det) > 1.
+    if not np.any(ok):
+        return model
+    b, c, det = b[ok], c[ok], det[ok]
+    bb, cc = (b*b).sum(axis=1), (c*c).sum(axis=1)
+    dx, dy = (bb*c[:, 1]-cc*b[:, 1])/det, (cc*b[:, 0]-bb*c[:, 0])/det
+    radii = np.hypot(dx, dy)
+    ok_r = (radii >= config.minimum_radius_px) & (radii <= config.maximum_radius_px)
+    if not np.any(ok_r):
+        return model
+    centers = (a[ok] + np.column_stack((dx, dy)))[ok_r]
+    radii = radii[ok_r]
+    # Bounded native-pixel residual vote. Refit inliers below as usual.
+    votes = np.zeros(len(centers), dtype=int)
+    for j in range(0, len(centers), 64):
+        cx, cy = centers[j:j+64].T
+        rr = radii[j:j+64, None]
+        sq = (points[:, 0]-cx[:, None])**2 + (points[:, 1]-cy[:, None])**2
+        votes[j:j+64] = (np.abs(sq-rr**2) <= 4.*rr).sum(axis=1)
+    k = votes.argmax()
+    if votes[k] < 20:
+        return model
+    return np.array((*centers[k], radii[k]))
 
 
 def _robust_circle(points, strengths, config):
@@ -481,7 +554,7 @@ def _robust_circle(points, strengths, config):
     if len(points) < 20:
         raise TurntableDetectionError("有效圆弧点不足")
     keep = np.ones(len(points), dtype=bool)
-    model = _fit_circle(points, strengths)
+    model = _consensus(points, _fit_circle(points, strengths), config)
     for _ in range(6):
         distances = np.linalg.norm(points - model[:2], axis=1)
         residuals = np.abs(distances - model[2])
@@ -492,183 +565,383 @@ def _robust_circle(points, strengths, config):
         updated = residuals <= threshold
         if int(np.count_nonzero(updated)) < 20:
             break
+        if np.array_equal(keep, updated):
+            break
         keep = updated
         model = _fit_circle(points[keep], strengths[keep])
 
+    # On a slightly tilted, clipped disc the strongest side alone can have
+    # subpixel MAD. Keep a coherent opposite arc even if its gradual drift
+    # exceeds that MAD. An ellipse may only propose a centre for a nearly
+    # round, broadly supported rim. All gates still use circular residuals.
+    if keep.sum()*config.angular_step_deg >= 145.:
+        # Recompute after the final MAD iteration may have moved the model.
+        nearby = np.abs(np.linalg.norm(points-model[:2], axis=1)-model[2]) <= min(10., .02*model[2])
+        if np.count_nonzero(nearby & ~keep)*config.angular_step_deg >= 16.:
+            curve = points[nearby]
+            center, axes, _ = cv2.fitEllipse(curve.astype(np.float32))
+            if min(axes) > 0. and max(axes) <= 1.015*min(axes):
+                distances = np.linalg.norm(points-center, axis=1)
+                r = np.mean(distances[nearby])
+                extra = np.abs(distances-r) <= 4.5
+                if (np.count_nonzero(extra) > keep.sum() and
+                        np.sqrt(np.mean((distances[extra]-r)**2)) <= 2.25):
+                    keep = extra
+                    model = np.array((*center, r))
     inliers = points[keep]
     inlier_strengths = strengths[keep]
     residuals = np.linalg.norm(inliers - model[:2], axis=1) - model[2]
     rms = float(math.sqrt(float(np.mean(residuals**2))))
 
-    # 使用最长连续圆弧，而不是把圆周各处互不相连的边缘累计起来。
-    # 否则桌面接缝、文字和设备外框可能共同拼出一个不存在的大圆。
     angles = np.mod(
         np.arctan2(inliers[:, 1] - model[1], inliers[:, 0] - model[0]),
         2.0 * math.pi,
     )
-    visible_arc_deg = _longest_contiguous_arc_deg(angles)
+    coverage = _arc_stats(angles, config.angular_step_deg)
     edge_strength = float(np.median(inlier_strengths))
-    return model, visible_arc_deg, rms, edge_strength
+    return model, coverage, rms, edge_strength
 
 
 class TurntableDetector:
     """维护粗定位种子和多帧平滑状态的实时转盘检测器。"""
 
-    def __init__(self, config: TurntableDetectorConfig, material_seeder=None):
+    def __init__(self, config: TurntableDetectorConfig, material_seeder=None, prior=None):
         self.config = config
-        # 三物料粗定位器是可选依赖。调参工具不传入时仍保持原先纯外圆
-        # 行为；main.py 会加载它，在能看到三件物料时优先快速定位。
+        self.prior = prior
         self.material_seeder = material_seeder
         self.samples = deque(maxlen=config.window_frames)
-        self.seed = None
-        self.last_material_seed_result = None
-        self._material_seed_retry_countdown = 0
-        self._last_reacquire_tracking_mode = "reacquired"
-        # 初始设为可立即复核，便于外部测试或恢复种子时保持安全行为。
-        self._frames_since_global_recheck = (
-            config.local_recheck_interval_frames
-        )
+        self.reset()
 
-    def reset(self) -> None:
-        """清除局部跟踪种子以及上一模式留下的稳定帧。"""
-
-        self.seed = None
+    def _clear_track(self):
+        self.seed = self._pending = self._retry_config = None
+        self._retry_mode = ""
+        self.miss_streak = 0
         self.samples.clear()
+        self._primed = False
+        self._frames_since_global_recheck = self.config.local_recheck_interval_frames
+
+    def reset(self):
+        self._clear_track()
         self.last_material_seed_result = None
         self._material_seed_retry_countdown = 0
-        self._last_reacquire_tracking_mode = "reacquired"
+        self._last_reacquire_tracking_mode = "hough"
+        self._deadline = math.inf
+        self._debug = None
+        self._dense_skips = 0
         if self.material_seeder is not None:
             self.material_seeder.reset()
-        self._frames_since_global_recheck = (
-            self.config.local_recheck_interval_frames
-        )
 
-    def _coarse_candidates(self, frame) -> tuple:
-        """在缩小图上查找半径范围内的大圆，并恢复到原图坐标。"""
+    def _wide_bounds(self):
+        if self.prior:
+            r = self.prior[2]
+            return max(280., .72*r), min(720., 1.28*r)
+        return 320., 720.
 
-        scale = self.config.image_scale
-        small = cv2.resize(
-            frame,
-            None,
-            fx=scale,
-            fy=scale,
-            interpolation=cv2.INTER_AREA,
-        )
-        gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
-        gray = cv2.GaussianBlur(gray, (7, 7), 1.5)
+    @staticmethod
+    def _bounds(config):
+        return config.minimum_radius_px, min(config.maximum_radius_px, 720.)
+
+    @staticmethod
+    def _small_gray(frame, scale):
+        small = cv2.resize(frame, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+        return cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+
+    def _coarse_candidates(self, frame, *, gray=None, config=None, small=None) -> tuple:
+        """Hough only on thumbnails. Seeds and radial samples use native pixels."""
+        cfg = config or self.config
+        scale = cfg.image_scale
+        if gray is None:
+            scale = min(scale, 520./max(frame.shape[:2]), .25)
+            if small is None:
+                small = self._small_gray(frame, scale)
+            gray = cv2.GaussianBlur(small, (7, 7), 1.5)
+        low, high = self._bounds(cfg)
+        if low >= high or time.perf_counter() >= self._deadline:
+            return ()
+        canny = max(2, int(round(cfg.canny_threshold)))
+        count = cv2.countNonZero(cv2.Canny(gray, canny//2, canny))
+        # Test the same pixels and thresholds that the uninterruptible vote
+        # will use. Keep useful CLAHE edges even on a textured mat.
+        dense = count > 22000
+        for level in (30, 40, 50, 60):
+            if count <= _MAX_HOUGH_EDGES:
+                break
+            if level <= canny or (dense and level < 60):
+                continue
+            canny = level
+            count = cv2.countNonZero(cv2.Canny(gray, canny//2, canny))
+        # If heavy smoothing left too few points for one arc, recheck
+        # the high threshold on a lighter blur before risking a dense vote.
+        if dense and count < low * scale * math.radians(cfg.minimum_visible_arc_deg):
+            if small is None:
+                small = self._small_gray(frame, scale)
+            gray = cv2.GaussianBlur(small, (5, 5), 1.)
+            count = cv2.countNonZero(cv2.Canny(gray, canny//2, canny))
+        if count > _DENSE_HOUGH_EDGES:
+            self._dense_skips += 1
+            return ()
+        if time.perf_counter() >= self._deadline:
+            return ()
         circles = cv2.HoughCircles(
-            gray,
-            cv2.HOUGH_GRADIENT,
-            dp=self.config.hough_dp,
-            minDist=self.config.minimum_center_distance_px * scale,
-            param1=self.config.canny_threshold,
-            param2=self.config.accumulator_threshold,
-            minRadius=int(math.floor(self.config.minimum_radius_px * scale)),
-            maxRadius=int(math.ceil(self.config.maximum_radius_px * scale)),
+            gray, cv2.HOUGH_GRADIENT, dp=cfg.hough_dp,
+            minDist=cfg.minimum_center_distance_px * scale,
+            param1=canny, param2=cfg.accumulator_threshold,
+            minRadius=int(math.floor(low * scale)),
+            maxRadius=int(math.ceil(high * scale)),
         )
         if circles is None:
             return ()
-
         height, width = frame.shape[:2]
-        candidates = []
-        for center_x, center_y, radius in circles[0]:
-            candidate = (
-                float(center_x / scale),
-                float(center_y / scale),
-                float(radius / scale),
-            )
-            # 当前方案要求圆心仍在画面内部。圆周可以被画面边缘裁掉，
-            # 后续圆弧覆盖门槛会判断剩余边缘是否足够精修。
-            if not (
-                0.0 <= candidate[0] < width
-                and 0.0 <= candidate[1] < height
-            ):
+        seeds = []
+        for x, y, r in circles[0]:
+            seed = (float(x/scale), float(y/scale), float(r/scale))
+            if not low <= seed[2] <= high:
                 continue
-            candidates.append(candidate)
-            if len(candidates) >= self.config.maximum_candidates:
-                break
-        return tuple(candidates)
+            if 0. <= seed[0] < width and 0. <= seed[1] < height:
+                seeds.append(seed)
+                if len(seeds) >= cfg.maximum_candidates:
+                    break
+        return tuple(seeds)
+
+    @staticmethod
+    def _verify_plate(frame, fit, cfg, mode):
+        """Extra evidence required both at fallback acquisition and on its local track."""
+        if not fit.detected:
+            return fit
+        x, y, r = fit.center_x_px, fit.center_y_px, fit.radius_px
+        h, w = frame.shape[:2]
+        if not (0 <= x < w and 0 <= y < h) or (
+                min(x, w-x) < .16*w and fit.visible_arc_deg < 145.):
+            return replace(fit, detected=False, detail="边沿短弧")
+        if ((fit.visible_arc_deg < cfg.minimum_visible_arc_deg and not (fit.dual_arc or fit.multi_arc))
+                or fit.fit_rms_px > 4. or fit.confidence < .70):
+            return replace(fit, detected=False, detail="弧长/残差/置信度不足")
+        # About 2k evenly spaced, visible pixels. Black slots and coloured
+        # workpieces may obscure part of the white surface. Ignore cropped area.
+        step = max(1, round(r/30))
+        top, left = max(0, int(y-r)), max(0, int(x-r))
+        crop = frame[top:int(y+r)+1:step, left:int(x+r)+1:step]
+        yy, xx = np.ogrid[:crop.shape[0], :crop.shape[1]]
+        visible = (left+xx*step-x)**2 + (top+yy*step-y)**2 <= (.90*r)**2
+        hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+        white = visible & (hsv[:, :, 1] <= 70) & (hsv[:, :, 2] >= 145)
+        ratio = np.count_nonzero(white) / max(1, np.count_nonzero(visible))
+        # rim_ratio has already been measured independently across the
+        # fitted circle, including both steps and recovered shadow valleys.
+        if ratio < (.65 if fit.multi_arc else .58):
+            return replace(fit, detected=False, detail=f"亮色盘面仅{ratio:.0%}")
+        return replace(fit, retry_config=cfg if mode else None, retry_mode=mode,
+                       plate_ratio=float(ratio))
+
+    def _retry(self, frame, primary, material_detail="", *, small=None):
+        """Only after a primary miss. Return a debug candidate or the rejection trail."""
+        cfg = self.config
+        def reason(items):
+            if not items:
+                return "无候选"
+            best = max(items, key=self._candidate_key)
+            return best.detail
+
+        attempts = list(primary)
+        trail = ["主配置=" + reason(primary)]
+        scale = min(.25, 520./max(frame.shape[:2]))
+        if small is None:
+            small = self._small_gray(frame, scale)
+        enhanced = cv2.createCLAHE(clipLimit=2., tileGridSize=(6, 4)).apply(small)
+        enhanced = cv2.GaussianBlur(enhanced, (5, 5), 1.)
+        # JPEG blocks and floor texture can overwhelm only the weak-edge
+        # setting. Test the same thumbnail with Hough's higher thresholds
+        # before suppressing either CLAHE pass. Leave the raw pass independent.
+        density = cv2.countNonZero(cv2.Canny(enhanced, 7., 15.)) / enhanced.size
+        noisy = False
+        canny, votes = 15., 22.
+        if density > .12:
+            edges = cv2.Canny(enhanced, 15., 30.)
+            density_high = cv2.countNonZero(edges) / enhanced.size
+            if density_high > .14:
+                # Canny uses the L1 Sobel magnitude. Only suppress both
+                # CLAHE scales if even the strong seeds alone overflow at
+                # 60, or none can start hysteresis at the selected 40.
+                dx = cv2.Sobel(enhanced, cv2.CV_16S, 1, 0, borderType=cv2.BORDER_REPLICATE)
+                dy = cv2.Sobel(enhanced, cv2.CV_16S, 0, 1, borderType=cv2.BORDER_REPLICATE)
+                peaks = (np.abs(dx)+np.abs(dy))[edges != 0]
+                noisy = (np.count_nonzero(peaks > 60) > _DENSE_HOUGH_EDGES
+                         or not np.any(peaks > 40))
+            canny = 40. if density_high > .06 else 30.
+            votes = 26.
+        elif density > .04:
+            # Reduce isolated JPEG blocks without raising the weak-rim threshold.
+            enhanced = cv2.GaussianBlur(enhanced, (5, 5), 1.)
+
+        retry = replace(cfg, image_scale=scale, maximum_candidates=5,
+                        canny_threshold=canny, accumulator_threshold=votes,
+                        radial_search_half_width_px=min(53., cfg.radial_search_half_width_px),
+                        minimum_visible_arc_deg=max(75., cfg.minimum_visible_arc_deg),
+                        maximum_fit_rms_px=min(4., cfg.maximum_fit_rms_px))
+        lo, hi = self._wide_bounds()
+        wide = replace(retry, minimum_radius_px=lo, maximum_radius_px=hi)
+        for mode, search, image in (("CLAHE", retry, enhanced),
+                                    ("宽半径原图", wide, None),
+                                    ("宽半径CLAHE", wide, enhanced)):
+            if time.perf_counter() >= self._deadline:
+                trail.append(mode+"=帧预算用尽")
+                continue
+            if search.minimum_radius_px >= search.maximum_radius_px:
+                trail.append(mode+"=图像过小")
+                continue
+            if image is enhanced and noisy:
+                trail.append(mode+"=边缘过密")
+                continue
+            if image is None:
+                image = cv2.GaussianBlur(small, (7, 7), 1.5)
+                search = replace(search, canny_threshold=24., accumulator_threshold=26.)
+                if self._deadline - time.perf_counter() < .090:
+                    # Reserve time for an enhanced vote after a slow primary.
+                    image = cv2.resize(image, None, fx=.75, fy=.75, interpolation=cv2.INTER_AREA)
+                    search = replace(search, image_scale=scale*.75, accumulator_threshold=22.)
+            elif density <= .12:
+                # On smooth, very faint rims, keep bright fixtures outside
+                # the radial window. The raw and textured passes use up to 53.
+                search = replace(search, radial_search_half_width_px=min(
+                    42., search.radial_search_half_width_px))
+            short = self._deadline - time.perf_counter() < .070
+            if mode == "宽半径CLAHE" and (not self.prior or short):
+                # Last, broadest vote. Reduce the accumulator only, retaining
+                # the same 320–720 native pixel bounds and radial verification.
+                factor = .50 if short else .75
+                image = cv2.resize(image, None, fx=factor, fy=factor, interpolation=cv2.INTER_AREA)
+                search = replace(search, image_scale=scale*factor,
+                                 accumulator_threshold=18. if short else search.accumulator_threshold)
+            fits = []
+            best = None
+            for rank, seed in enumerate(self._coarse_candidates(frame, gray=image, config=search)):
+                # The vote is not interruptible. Finish its leading fit even
+                # if it crossed the deadline, but never launch another vote.
+                if rank and time.perf_counter() >= self._deadline:
+                    break
+                fit, points = self._refine_with_samples(frame, seed, search)
+                # A displaced seed may see only part of the rim. Re-centre
+                # once on that fit; never accept the short arc itself.
+                if (not fit.detected and fit.detail == "可见外圆弧不足"
+                        and time.perf_counter() < self._deadline
+                        and 50. <= fit.visible_arc_deg < search.minimum_visible_arc_deg
+                        and 0. <= fit.fit_rms_px <= 3.
+                        and search.minimum_radius_px <= fit.radius_px <= search.maximum_radius_px
+                        and 0. <= fit.center_x_px < frame.shape[1]
+                        and 0. <= fit.center_y_px < frame.shape[0]
+                        and math.hypot(fit.center_x_px-seed[0], fit.center_y_px-seed[1]) >= 4.):
+                    seed = (fit.center_x_px, fit.center_y_px, fit.radius_px)
+                    fit, points = self._refine_with_samples(frame, seed, search)
+                fit = self._verify_plate(frame, fit, search, mode)
+                fits.append(fit)
+                if fit.detected:
+                    if best is None or self._candidate_key(fit) > self._candidate_key(best.fit):
+                        best = DebugCircleCandidate(seed, fit, points)
+                    if ((fit.confidence >= .82 and fit.visible_arc_deg >= 125.)
+                            or (fit.confidence >= .74 and fit.visible_arc_deg >= 130.
+                                and fit.fit_rms_px <= 2.2)):
+                        break
+            if best is not None:
+                return best, self._retry_detail(best.fit)
+            attempts.extend(fits)
+            trail.append(mode+"="+reason(fits))
+        fitted = [p for p in attempts if p.radius_px > 0.]
+        if fitted:
+            p = max(fitted, key=self._candidate_key)
+            trail.append(f"最优({p.center_x_px:.1f},{p.center_y_px:.1f}) R={p.radius_px:.1f} "
+                         f"arc={p.visible_arc_deg:.0f}° rms={p.fit_rms_px:.2f} conf={p.confidence:.2f}")
+        else:
+            trail.append("无有效拟合")
+        if material_detail and self.material_seeder is not None:
+            trail.append("物料="+material_detail)
+        if self._dense_skips:
+            trail.insert(0, f"跳过密集边缘投票{self._dense_skips}次")
+        return None, "；".join(trail)
+
+    def _retry_detail(self, fit):
+        cfg = self.config
+        mode = "宽半径" if fit.retry_mode.startswith("宽") else "CLAHE"
+        return (f"{mode}兜底命中(R={fit.radius_px:.1f} px, "
+                f"配置[{cfg.minimum_radius_px:g},{cfg.maximum_radius_px:g}]) [{fit.retry_mode}]")
 
     def _sample_boundary_points(self, frame, seed, config=None):
         """沿180条径向射线批量提取最可能属于外圆的边缘点。"""
 
         config = self.config if config is None else config
         height, width = frame.shape[:2]
-        angles = np.deg2rad(
-            np.arange(0.0, 360.0, config.angular_step_deg)
-        )
-        radial = np.arange(
-            seed[2] - config.radial_search_half_width_px,
-            seed[2] + config.radial_search_half_width_px + 1.0,
-            1.0,
-        )
-        cosines = np.cos(angles)[:, None]
-        sines = np.sin(angles)[:, None]
-        map_x = (seed[0] + cosines * radial[None, :]).astype(np.float32)
-        map_y = (seed[1] + sines * radial[None, :]).astype(np.float32)
-        valid = (
-            (map_x >= 3.0)
-            & (map_x < width - 3.0)
-            & (map_y >= 3.0)
-            & (map_y < height - 3.0)
-        )
+        c, s = _rays(config.angular_step_deg)
+        half = config.radial_search_half_width_px
+        # Sample a halo for the two white-surface tests without extending
+        # the search interval. Never let a stronger printed slot win argmax.
+        pad = 13
+        offsets = np.arange(-half-pad, half+pad+1., 1., dtype=np.float32)
+        def band(a, shift=0):
+            return a[:, pad+shift:len(offsets)-pad+shift]
 
-        # 只从完整画面采样180x约111的小矩阵，再沿径向做平滑。旧实现
-        # 会先模糊、转换整张1280x720画面，额外消耗数毫秒；对检测而言
-        # 未被射线访问的像素没有处理价值。
-        colors = cv2.remap(
-            frame,
-            map_x,
-            map_y,
-            cv2.INTER_LINEAR,
-            borderMode=cv2.BORDER_CONSTANT,
-        )
-        colors = cv2.GaussianBlur(colors, (5, 1), 1.0).astype(np.float32)
-        # 在采样矩阵上直接按BGR最大/最小值计算HSV饱和度等价值，避免
-        # 对完整帧执行cvtColor。max=0时分母使用1，不影响黑色的S=0。
-        maximum = np.max(colors, axis=2)
-        minimum = np.min(colors, axis=2)
-        saturations = (
-            (maximum - minimum) * 255.0 / np.maximum(maximum, 1.0)
-        )
-        gradients = np.linalg.norm(
-            colors[:, 2:, :] - colors[:, :-2, :], axis=2
-        )
-        edge_valid = valid[:, 1:-1] & valid[:, :-2] & valid[:, 2:]
-        edge_radii = radial[1:-1]
-
-        # 在粗半径附近加高斯先验，避免同一射线上较远的桌面纹理抢占
-        # 外圆边缘。55px搜索宽度仍足以吸收Hough粗定位误差。
-        prior = np.exp(-0.5 * ((edge_radii - seed[2]) / 24.0) ** 2)
-        scores = gradients * prior[None, :]
-        scores[
-            (~edge_valid)
-            | (
-                saturations[:, 1:-1]
-                >= config.saturated_pixel_threshold
-            )
-        ] = -np.inf
-
-        indices = np.argmax(scores, axis=1)
-        rows = np.arange(len(angles))
-        strengths = gradients[rows, indices]
-        eligible = (
-            (np.count_nonzero(valid, axis=1) >= 10)
-            & np.isfinite(scores[rows, indices])
-            & (strengths >= config.minimum_edge_strength)
-        )
-        selected_angles = angles[eligible]
-        selected_radii = edge_radii[indices[eligible]]
-        points = np.column_stack(
-            (
-                seed[0] + selected_radii * np.cos(selected_angles),
-                seed[1] + selected_radii * np.sin(selected_angles),
-            )
-        )
-        return (
-            points.astype(np.float64),
-            np.minimum(strengths[eligible], 20.0).astype(np.float64),
-        )
+        radii = np.float32(seed[2]) + offsets
+        xx = np.float32(seed[0]) + c*radii
+        yy = np.float32(seed[1]) + s*radii
+        valid = (xx >= 0.) & (xx < width-1.) & (yy >= 0.) & (yy < height-1.)
+        colors = cv2.remap(frame, xx, yy, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        # Mask native saturation from -10 through +2 only. Blurring first
+        # would smear blue tape back onto an otherwise neutral edge.
+        sat = cv2.cvtColor(colors, cv2.COLOR_BGR2HSV)[:, :, 1]
+        sat = cv2.dilate(sat, np.ones((1, 13), np.uint8), anchor=(10, 0))
+        usable = (band(valid, -12) & band(valid, 2)
+                  & (band(sat) < config.saturated_pixel_threshold))
+        colors = cv2.GaussianBlur(colors, (5, 1), 1.)
+        diff = cv2.absdiff(colors[:, 2:], colors[:, :-2])
+        b, g, r = cv2.split(diff.astype(np.float32))
+        gradient = cv2.sqrt(b*b + g*g + r*r)
+        strengths = gradient[:, pad-1:1-pad]
+        # Rejecting a peak must also reject its blurred shoulders.
+        usable &= strengths >= cv2.dilate(gradient, np.ones((1, 3), np.uint8))[:, pad-1:1-pad]
+        # A wider fallback may need displaced samples. Prefer the central
+        # band unless expanding a station or material prior on purpose.
+        sigma = half * .46
+        if half <= 65.:
+            sigma = min(sigma, .65*_RIM_BAND_PX)
+        # Cap a high-contrast table edge before weighting by distance.
+        scores = np.minimum(strengths, 20.) * np.exp(-.5 * (offsets[pad:-pad]/sigma)**2)
+        gray = cv2.cvtColor(colors, cv2.COLOR_BGR2GRAY)
+        smooth = cv2.blur(gray, (7, 1)).astype(np.float32)
+        inner, outer = band(smooth, -9), band(smooth, 9)
+        # Use the outward falling edge for both the step and the shadow.
+        # The far side of a shadow can be white, including brighter cloth.
+        drop = inner-outer
+        trough = inner - band(cv2.erode(gray, np.ones((1, 7), np.uint8), anchor=(0, 0)))
+        far = band(cv2.blur(gray, (5, 1)), 11).astype(np.float32)
+        falling = band(gray, -1).astype(np.float32) - band(gray, 1)
+        ink = (trough > .42*inner) & (inner-far < .35*trough)
+        shadow = (trough >= 6.) & (falling >= 2.) & (trough <= .42*inner)
+        usable &= (inner >= 140.) & (falling > 0.) & ~ink & ((drop > 0.) | shadow)
+        scores *= np.clip(1.+(band(smooth, -4)-band(smooth, 4))*.055, .55, 1.45)
+        scores[~usable] = -np.inf
+        peaks = scores.argmax(axis=1)
+        rows = np.arange(len(c))
+        weights = strengths[rows, peaks]
+        keep = ((band(valid).sum(axis=1) >= 10) & np.isfinite(scores[rows, peaks])
+                & (weights >= config.minimum_edge_strength))
+        if np.count_nonzero(keep) < 20:
+            raise TurntableDetectionError("有效圆弧点不足")
+        # A single noise spike must not bridge a gap or let a bright rod
+        # displace a one-sided fit. Check the actual selected radius per ray.
+        # The final support test always checks all directions independently.
+        k = peaks+pad
+        rows = rows[keep]
+        _, _, supported = _rim_contrast(frame, float(seed[0]), float(seed[1]),
+                                         radii[k, None, None], config.saturated_pixel_threshold,
+                                         config.angular_step_deg, rows=rows, classify=True)
+        k = k[rows]
+        # A cropped rim may lack the full tangent patch. Require both
+        # native ±2 samples, the white-side tests above and a local step.
+        cropped = ((xx[rows, k] < 16.) | (xx[rows, k] >= width-16.)
+                   | (yy[rows, k] < 16.) | (yy[rows, k] >= height-16.))
+        local_step = gray[rows, k-2].astype(np.int16) - gray[rows, k+2]
+        keep = supported | (cropped & (local_step >= 4))
+        ij = (rows[keep], k[keep])
+        return (np.column_stack((xx[ij], yy[ij])).astype(np.float64),
+                np.minimum(weights[rows[keep]], 20.).astype(np.float64))
 
     def _refine_with_samples(self, frame, seed, config=None):
         """执行精修并同时返回调试界面可绘制的径向边缘点。"""
@@ -679,7 +952,7 @@ class TurntableDetector:
             points, strengths = self._sample_boundary_points(
                 frame, seed, config
             )
-            model, visible_arc, rms, edge_strength = _robust_circle(
+            model, coverage, rms, edge_strength = _robust_circle(
                 points, strengths, config
             )
         except (
@@ -690,9 +963,8 @@ class TurntableDetector:
             return CircleFit(False, detail=str(error)), points
 
         center_x, center_y, radius = (float(value) for value in model)
-        if not config.minimum_radius_px <= radius <= (
-            config.maximum_radius_px
-        ):
+        (visible_arc, total, span), fragments = coverage
+        if not config.minimum_radius_px <= radius <= min(config.maximum_radius_px, 720.):
             return CircleFit(
                 False,
                 center_x,
@@ -702,7 +974,43 @@ class TurntableDetector:
                 rms,
                 detail="拟合半径超出配置范围",
             ), points
-        if visible_arc < config.minimum_visible_arc_deg:
+        # A short stand arc against the image edge can pass a permissive old JSON.
+        width = frame.shape[1]
+        if min(center_x, width-center_x) < .16*width and visible_arc < 145.:
+            return CircleFit(False, center_x, center_y, radius, visible_arc, rms,
+                             detail="边沿短弧"), points
+        # A one-sided fit poorly constrains the radius. Resample once on
+        # the fitted centre to recover the far rim, with no recursive retry.
+        if (config.radial_search_half_width_px > 24. and visible_arc >= 45.
+                and (span < 135. or total < 125. or visible_arc < 55.) and rms <= 3.2
+                and time.perf_counter() < self._deadline):
+            narrow = replace(config, radial_search_half_width_px=24.)
+            try:
+                second, weights = self._sample_boundary_points(frame, model, narrow)
+                refined, (arcs, pieces), error, strength = _robust_circle(second, weights, narrow)
+                if ((arcs[2] > span+10. or arcs[0] > visible_arc+10.) and arcs[1] >= max(total, 125.)
+                        and (arcs[0] >= config.minimum_visible_arc_deg or
+                             (arcs[0] >= 55. and arcs[2] >= 135. and arcs[1] > arcs[0]))
+                        # A tiny one-sided residual is a poor reference for
+                        # a full, slightly foreshortened rim.
+                        and error <= min(3.2, config.maximum_fit_rms_px,
+                                         max(2.25 if arcs[1] >= 180. else 1.5, rms+.5))
+                        and config.minimum_radius_px <= refined[2] <= min(config.maximum_radius_px, 720.)):
+                    center_x, center_y, radius = map(float, refined)
+                    visible_arc, total, span = arcs
+                    fragments = pieces
+                    points, rms, edge_strength = second, error, strength
+            except (TurntableDetectionError, cv2.error, np.linalg.LinAlgError):
+                pass
+        dual = (visible_arc >= 55. and total >= 125. and span >= 135.
+                and total > visible_arc and rms <= 3.2)
+        multi_total, multi_span, seg_count = fragments
+        multi = (not dual and 30. <= visible_arc < config.minimum_visible_arc_deg
+                 and seg_count >= 3 and multi_total >= 130. and multi_span >= 180.
+                 and rms <= 2.5)
+        if multi:
+            total, span = multi_total, multi_span
+        if visible_arc < config.minimum_visible_arc_deg and not (dual or multi):
             return CircleFit(
                 False,
                 center_x,
@@ -724,8 +1032,12 @@ class TurntableDetector:
             ), points
 
         # 置信度只表达本帧质量，不把圆心位置或某个固定半径作为先验。
-        # 因此转盘在250~450px范围内移动或缩放时不会被目标基准压低分数。
-        arc_score = min(1.0, visible_arc / 180.0)
+        # 因此转盘在配置范围内移动或缩放时不会被目标基准压低分数。
+        support = _rim_support(frame, center_x, center_y, radius, config.saturated_pixel_threshold)
+        if support < (.45 if multi else .30):
+            return CircleFit(False, center_x, center_y, radius, visible_arc, rms,
+                             detail="原图盘沿对比不足"), points
+        arc_score = min(1.0, (total if dual or multi else visible_arc) / 180.0)
         rms_score = max(
             0.0,
             1.0 - rms / (config.maximum_fit_rms_px * 1.5),
@@ -743,20 +1055,23 @@ class TurntableDetector:
             rms,
             confidence,
             "外圆鲁棒拟合成功",
+            arc_total_deg=total, arc_span_deg=span, rim_ratio=float(support),
+            dual_arc=dual and visible_arc < config.minimum_visible_arc_deg,
+            multi_arc=multi,
         ), points
 
     def _refine(self, frame, seed, config=None) -> CircleFit:
         """对一个粗圆种子执行全分辨率圆弧采样和质量筛选。"""
 
         fit, _points = self._refine_with_samples(frame, seed, config)
-        return fit
+        return self._verify_plate(frame, fit, config or self.config, "")
 
-    def _material_seed_fit(self, frame, *, force=False):
+    def _material_seed_fit(self, frame):
         """用三物料产生搜索种子，并要求真实外圆完成最终确认。"""
 
         if self.material_seeder is None:
             return CircleFit(False, detail="未配置三物料粗定位"), None
-        if not force and self._material_seed_retry_countdown > 0:
+        if self._material_seed_retry_countdown > 0:
             self._material_seed_retry_countdown -= 1
             return CircleFit(False, detail="等待下一次三物料重试"), None
 
@@ -802,300 +1117,194 @@ class TurntableDetector:
         )
 
     def _reacquire(self, frame):
-        self._last_reacquire_tracking_mode = "reacquired"
-        material_fit, _material_result = self._material_seed_fit(frame)
-        if material_fit.detected:
+        self.last_material_seed_result = None
+        self._last_reacquire_tracking_mode = "prior" if self.prior else "hough"
+        if self.prior:
+            guess = self._refine(frame, self.prior, self.config)
+            if guess.detected:
+                return guess
+            if (self.config.radial_search_half_width_px < 120.
+                    and time.perf_counter() < self._deadline):
+                wide = replace(self.config, radial_search_half_width_px=120.)
+                guess = self._refine(frame, self.prior, wide)
+                shift = math.hypot(guess.center_x_px-self.prior[0],
+                                   guess.center_y_px-self.prior[1])
+                # A large translation can leave only off-centre samples in
+                # the wide band. Confirm it at the configured width even
+                # when those samples already cleared the arc threshold.
+                if guess.detected and shift < self.config.radial_search_half_width_px:
+                    return guess
+                if ((guess.detected or (guess.detail == "可见外圆弧不足"
+                        and guess.visible_arc_deg >= 30. and guess.fit_rms_px <= 3.))
+                        and time.perf_counter() < self._deadline and shift >= 4.):
+                    seed = (guess.center_x_px, guess.center_y_px, guess.radius_px)
+                    guess = self._refine(frame, seed, self.config)
+                    if guess.detected:
+                        return guess
+        material, _ = self._material_seed_fit(frame)
+        if material.detected:
             self._last_reacquire_tracking_mode = "three_material"
-            return material_fit
-        candidates = self._coarse_candidates(frame)
-        if not candidates:
-            material_detail = material_fit.detail
-            return CircleFit(
-                False,
-                detail=(
-                    f"三物料粗定位未通过：{material_detail}；"
-                    "全图未找到大圆候选"
-                ),
-            )
-        refined = tuple(self._refine(frame, seed) for seed in candidates)
-        valid = tuple(item for item in refined if item.detected)
-        if not valid:
-            details = "; ".join(item.detail for item in refined[:3])
-            return CircleFit(
-                False,
-                detail=f"大圆候选均未通过精修：{details}",
-            )
-        return max(valid, key=self._candidate_key)
+            return material
+        self._last_reacquire_tracking_mode = "hough"
+        candidates = []
+        valid = []
+        # Reuse only within this frame. A custom smaller primary thumbnail
+        # cannot be passed to the standard CLAHE scale.
+        scale = min(.25, 520./max(frame.shape[:2]))
+        small = self._small_gray(frame, scale) if self.config.image_scale >= scale else None
+        if small is not None:
+            low, high = cv2.minMaxLoc(small)[:2]
+            if high == low:
+                return CircleFit(False, detail="缩略图无对比，保留搜索预算；主配置=无候选；"
+                                 "CLAHE=无候选；宽半径原图=无候选；宽半径CLAHE=无候选；无有效拟合")
+        narrow = replace(self.config, radial_search_half_width_px=min(
+            _RIM_BAND_PX, self.config.radial_search_half_width_px))
+        for seed in self._coarse_candidates(frame, small=small)[:4]:
+            if time.perf_counter() >= self._deadline:
+                break
+            fit, points = self._refine_with_samples(frame, seed, narrow)
+            fit = self._verify_plate(frame, fit, self.config, "")
+            candidates.append(fit)
+            if self._debug is not None:
+                self._debug.append(DebugCircleCandidate(seed, fit, points))
+            if fit.detected:
+                valid.append(fit)
+                if fit.confidence >= .82 and max(fit.visible_arc_deg, fit.arc_total_deg) >= 125.:
+                    break
+        if valid:
+            return max(valid, key=self._candidate_key)
+        best, detail = self._retry(frame, candidates, material.detail, small=small)
+        if best is None:
+            return CircleFit(False, detail=detail)
+        if self._debug is not None:
+            self._debug.append(best)
+        self._last_reacquire_tracking_mode = {
+            "CLAHE": "retry_clahe", "宽半径原图": "retry_wide", "宽半径CLAHE": "retry_wide_clahe"
+        }[best.fit.retry_mode]
+        return best.fit
 
-    def inspect_frame(self, frame) -> TurntableDebugResult:
-        """返回一帧完整粗搜/精修过程，且不污染正式检测状态。"""
+    def inspect_frame(self, frame):
+        """Inspect with a fresh history, leaving the live acquisition untouched."""
+        probe = TurntableDetector(self.config, self.material_seeder, self.prior)
+        return probe.detect_with_debug(frame)[1]
 
-        started_s = time.perf_counter()
-        if frame is None or frame.ndim != 3 or frame.shape[2] != 3:
-            raise TurntableDetectionError("转盘调试要求BGR彩色图像")
-        seeds = self._coarse_candidates(frame)
-        candidates = tuple(
-            DebugCircleCandidate(seed, *self._refine_with_samples(frame, seed))
-            for seed in seeds
-        )
-        valid_indices = tuple(
-            index for index, candidate in enumerate(candidates)
-            if candidate.fit.detected
-        )
-        selected_index = None
-        if valid_indices:
-            selected_index = max(
-                valid_indices,
-                key=lambda index: self._candidate_key(candidates[index].fit),
-            )
-            detail = "已找到通过当前参数的精修圆"
-        elif not candidates:
-            detail = "当前参数下没有Hough大圆候选"
+    def detect_with_debug(self, frame):
+        candidates = []
+        result = self.detect(frame, _debug=candidates)
+        valid = [i for i, x in enumerate(candidates) if x.fit.detected]
+        selected = max(valid, key=lambda i: self._candidate_key(candidates[i].fit)) if valid else None
+        return result, TurntableDebugResult(tuple(candidates), selected, result.processing_ms, result.detail)
+
+    def _failed(self, started_s, reason):
+        cfg = self._retry_config or self.config
+        mode = "local" if self.seed is not None else self._last_reacquire_tracking_mode
+        if self.seed is not None and not self.miss_streak:
+            self.miss_streak = 1
+            # An uncalibrated wide hit lies outside the operator's interval.
+            # Withdraw it from the active track on a miss, but hold its entire
+            # history privately for one strictly local, verified recovery.
+            if self.prior is None and not self.config.minimum_radius_px <= self.seed[2] <= self.config.maximum_radius_px:
+                self._pending = self.seed, tuple(self.samples)
+                self.seed = None
+                self.samples.clear()
         else:
-            reasons = "; ".join(
-                candidate.fit.detail for candidate in candidates[:3]
-            )
-            detail = f"所有候选均被精修拒绝：{reasons}"
-        return TurntableDebugResult(
-            candidates=candidates,
-            selected_index=selected_index,
-            processing_ms=(time.perf_counter() - started_s) * 1000.0,
-            detail=detail,
-        )
+            self._clear_track()
+        ms = (time.perf_counter()-started_s)*1000.
+        lo, hi = self._bounds(cfg)
+        return TurntableDetection(False, False, 0., 0., 0., 0., math.inf, 0., ms, mode,
+            f"{mode} R[{lo:g},{hi:g}] arc=0° rms=-- conf=0 {ms:.1f}ms {reason}",
+            effective_radius_px=(lo, hi))
 
-    def _failed(self, started_s, detail) -> TurntableDetection:
-        """失败时清除时间平滑结果，避免画面继续显示旧圆。"""
+    @staticmethod
+    def _high_quality(fit):
+        return (fit.confidence >= .80 and fit.fit_rms_px <= 1.8
+                and max(fit.visible_arc_deg, fit.arc_total_deg) >= 125.
+                and fit.plate_ratio >= .70 and fit.rim_ratio >= .40)
 
-        self.seed = None
-        self.samples.clear()
-        return TurntableDetection(
-            detected=False,
-            stable=False,
-            center_x_px=0.0,
-            center_y_px=0.0,
-            radius_px=0.0,
-            visible_arc_deg=0.0,
-            fit_rms_px=math.inf,
-            confidence=0.0,
-            processing_ms=(time.perf_counter() - started_s) * 1000.0,
-            tracking_mode="searching",
-            detail=str(detail),
-        )
-
-    def _accepted(
-        self,
-        started_s: float,
-        fit: CircleFit,
-        tracking_mode: str,
-        material_centers_px=(),
-        prime_stability=False,
-    ) -> TurntableDetection:
-        """把一帧已通过精修的圆加入稳定窗口并生成公开结果。"""
-
-        # 只有真实外圆通过质量检查才会进入这里，因此保存的局部种子
-        # 始终来自外圆，而不是三个物料底端的轨迹圆。
-        self.seed = (fit.center_x_px, fit.center_y_px, fit.radius_px)
-        if tracking_mode in ("hough", "reacquired", "three_material"):
+    def _accepted(self, started_s, fit, mode):
+        self.seed = fit.center_x_px, fit.center_y_px, fit.radius_px
+        self._retry_config, self._retry_mode = fit.retry_config, fit.retry_mode
+        self.miss_streak = 0
+        centers = ()
+        if mode != "local":
             self._frames_since_global_recheck = 0
-        if prime_stability:
-            # 完整 ROS 代码认为“三物料几何 + 同帧真实外圆”已完成交叉
-            # 验证，会直接预置稳定窗口，避免下一帧退回等待稳定状态。
-            self.samples.clear()
-            self.samples.extend(fit for _ in range(self.samples.maxlen))
-        else:
-            self.samples.append(fit)
-        center_x = median(item.center_x_px for item in self.samples)
-        center_y = median(item.center_y_px for item in self.samples)
+        if mode == "three_material" and self.last_material_seed_result:
+            centers = self.last_material_seed_result.material_centers_px
+            # Never clone one sample into a full window. Require a second
+            # real measurement even with two independent sources of evidence.
+            self._primed = self.samples.maxlen == 3 and self._high_quality(fit)
+        self.samples.append(fit)
+        cx = median(item.center_x_px for item in self.samples)
+        cy = median(item.center_y_px for item in self.samples)
         radius = median(item.radius_px for item in self.samples)
-        center_jitter = max(
-            math.hypot(
-                item.center_x_px - center_x,
-                item.center_y_px - center_y,
-            )
-            for item in self.samples
-        )
-        radius_jitter = max(
-            abs(item.radius_px - radius) for item in self.samples
-        )
-        stable = bool(
-            len(self.samples) == self.samples.maxlen
-            and center_jitter <= self.config.maximum_center_jitter_px
-            and radius_jitter <= self.config.maximum_radius_jitter_px
-        )
-        if stable and tracking_mode == "three_material":
-            detail = "三物料种子与真实外圆交叉确认完成"
-        elif stable:
-            detail = "连续圆盘观测稳定"
-        else:
-            detail = f"累计稳定帧 {len(self.samples)}/{self.samples.maxlen}"
-        return TurntableDetection(
-            detected=True,
-            stable=stable,
-            center_x_px=float(center_x),
-            center_y_px=float(center_y),
-            radius_px=float(radius),
-            visible_arc_deg=float(
-                median(item.visible_arc_deg for item in self.samples)
-            ),
-            fit_rms_px=float(median(item.fit_rms_px for item in self.samples)),
-            confidence=float(
-                median(item.confidence for item in self.samples)
-            ),
-            processing_ms=(time.perf_counter() - started_s) * 1000.0,
-            tracking_mode=tracking_mode,
-            detail=detail,
-            material_centers_px=tuple(material_centers_px),
-        )
+        early = (self._primed and len(self.samples) == 2 and mode == "local"
+                 and self._high_quality(fit))
+        stable = bool((len(self.samples) == self.samples.maxlen or early) and all(
+            math.hypot(item.center_x_px-cx, item.center_y_px-cy) <= self.config.maximum_center_jitter_px
+            and abs(item.radius_px-radius) <= self.config.maximum_radius_jitter_px
+            for item in self.samples))
+        label = "观测稳定" if stable else f"累计 {len(self.samples)}/{self.samples.maxlen}"
+        if fit.multi_arc:
+            label += " 多段弧"
+        if fit.retry_mode:
+            label += " " + self._retry_detail(fit)
+        lo, hi = self._bounds(fit.retry_config or self.config)
+        ms = (time.perf_counter()-started_s)*1000.
+        detail = (f"{mode} R[{lo:g},{hi:g}] arc={fit.visible_arc_deg:.0f}° "
+                  f"sum={fit.arc_total_deg:.0f}° span={fit.arc_span_deg:.0f}° "
+                  f"rms={fit.fit_rms_px:.2f} conf={fit.confidence:.2f} {ms:.1f}ms {label}")
+        return TurntableDetection(True, stable, float(cx), float(cy), float(radius),
+            float(fit.visible_arc_deg), float(fit.fit_rms_px), float(fit.confidence),
+            ms, mode, detail, tuple(centers), (lo, hi), fit.arc_total_deg, fit.arc_span_deg,
+            fit.dual_arc, fit.plate_ratio, fit.rim_ratio)
 
-    def detect_with_debug(
-        self, frame
-    ) -> tuple[TurntableDetection, TurntableDebugResult]:
-        """用一次 Hough/精修同时生成检测结果和调试候选。
-
-        该接口专供参数设置页面使用：页面需要每帧看见 Hough 粗圆，若再
-        分别调用 ``detect()`` 和 ``inspect_frame()``，未锁定时会重复执行
-        Hough 和候选精修。这里直接采用调试结果中的最佳精修圆更新稳定
-        窗口，使画圆、失败原因和正式结果来自完全相同的一次计算。
-        """
-
-        started_s = time.perf_counter()
-        # main.py 在尚未稳定时会调用本接口。三物料已经给出并由外圆
-        # 确认过种子后，后续帧直接局部跟踪，避免为了调试候选重复运行
-        # 端面 Hough 或全图大圆 Hough。独立调参工具未配置 seeder，仍
-        # 保持每帧展示完整 Hough 候选的原行为。
-        if (
-            self.material_seeder is not None
-            and self.seed is not None
-        ):
-            result = self.detect(frame)
-            return result, TurntableDebugResult(
-                candidates=(),
-                selected_index=None,
-                processing_ms=result.processing_ms,
-                detail="三物料种子已锁定，使用局部外圆跟踪",
-            )
-
-        material_fit, material_result = self._material_seed_fit(
-            frame, force=True
-        )
-        if material_fit.detected:
-            centers = (
-                () if material_result is None
-                else material_result.material_centers_px
-            )
-            result = self._accepted(
-                started_s,
-                material_fit,
-                "three_material",
-                material_centers_px=centers,
-                prime_stability=True,
-            )
-            return result, TurntableDebugResult(
-                candidates=(),
-                selected_index=None,
-                processing_ms=result.processing_ms,
-                detail=material_fit.detail,
-            )
-
-        debug = self.inspect_frame(frame)
-        if debug.selected_index is None:
-            detail = debug.detail
-            if material_result is not None:
-                detail = (
-                    f"三物料粗定位未通过：{material_fit.detail}；{detail}"
-                )
-                debug = replace(debug, detail=detail)
-            return self._failed(started_s, detail), debug
-        fit = debug.candidates[debug.selected_index].fit
-        return self._accepted(started_s, fit, "hough"), debug
-
-    def detect(self, frame) -> TurntableDetection:
-        """检测一帧转盘，并返回平滑后的圆心、半径和质量指标。"""
-
-        started_s = time.perf_counter()
+    def detect(self, frame, *, _debug=None):
+        """Use one pipeline for the camera, HTTP single frame and debug views."""
+        started = time.perf_counter()
         if frame is None or frame.ndim != 3 or frame.shape[2] != 3:
             raise TurntableDetectionError("转盘检测要求BGR彩色图像")
+        self._debug = _debug
+        self._deadline = started + _SEARCH_BUDGET_S
+        self._dense_skips = 0
+        if self._pending:
+            self.seed, items = self._pending
+            self.samples.extend(items)
+            self._pending = None
+        if self.seed is None:
+            fit = self._reacquire(frame)
+            if not fit.detected:
+                return self._failed(started, fit.detail)
+            return self._accepted(started, fit, self._last_reacquire_tracking_mode)
 
-        # 1. 已有圆心种子时先沿径向找外圆边缘，避免逐帧做全图Hough。
-        tracking_mode = "local"
-        fit = CircleFit(False, detail="尚未建立局部种子")
-        had_local_seed = self.seed is not None
-        if had_local_seed:
-            fit = self._refine(frame, self.seed)
-            self._frames_since_global_recheck = min(
-                self.config.local_recheck_interval_frames,
-                self._frames_since_global_recheck + 1,
-            )
+        cfg = self._retry_config or self.config
+        narrow = replace(cfg, radial_search_half_width_px=min(_RIM_BAND_PX, cfg.radial_search_half_width_px))
+        local, _ = self._refine_with_samples(frame, self.seed, narrow)
+        local = self._verify_plate(frame, local, cfg, self._retry_mode)
+        if not local.detected:
+            return self._failed(started, local.detail)
 
-        # 局部射线偶尔可能在旧位置附近把桌面纹理拟合成低质量大圆。
-        # 只对低置信或高RMS结果追加一次全图复核，正常稳定帧不付出
-        # Hough开销。若全局结果质量更高且明显位于别处，则接受新圆。
-        # 2. 低质量局部结果按既定间隔全图复核，防止跟踪到桌面纹理。
-        local_quality_needs_recheck = bool(
-            fit.detected
-            and (
-                fit.confidence
-                < self.config.local_recheck_confidence_below
-                or fit.fit_rms_px
-                > self.config.local_recheck_rms_above_px
-            )
-        )
-        if (
-            local_quality_needs_recheck
-            and self._frames_since_global_recheck
-            >= self.config.local_recheck_interval_frames
-        ):
+        def jump(fit):
+            return max(math.hypot(fit.center_x_px-self.seed[0], fit.center_y_px-self.seed[1]),
+                       abs(fit.radius_px-self.seed[2]))
+
+        if (jump(local) >= cfg.reacquisition_jump_px or
+                (self.miss_streak and abs(local.radius_px-self.seed[2]) > cfg.maximum_radius_jitter_px)):
+            self._clear_track()
+            return self._failed(started, "局部圆跳变，重新定位")
+        self._frames_since_global_recheck += 1
+        if ((local.confidence < cfg.local_recheck_confidence_below
+                or local.fit_rms_px > cfg.local_recheck_rms_above_px)
+                and self._frames_since_global_recheck >= cfg.local_recheck_interval_frames):
             self._frames_since_global_recheck = 0
             global_fit = self._reacquire(frame)
             if not global_fit.detected:
-                return self._failed(
-                    started_s,
-                    "局部圆质量不足，且全图复核失败："
-                    f"{global_fit.detail}",
-                )
-            center_jump = math.hypot(
-                global_fit.center_x_px - fit.center_x_px,
-                global_fit.center_y_px - fit.center_y_px,
-            )
-            radius_jump = abs(global_fit.radius_px - fit.radius_px)
-            jump = max(center_jump, radius_jump)
-            if jump >= self.config.reacquisition_jump_px:
-                if global_fit.confidence < fit.confidence:
-                    return self._failed(
-                        started_s,
-                        "低质量局部圆未被全图复核确认",
-                    )
-                fit = global_fit
-                tracking_mode = self._last_reacquire_tracking_mode
-                self.samples.clear()
-
-        # 3. 没有种子或局部精修失败，立即重定位；新位置清除旧稳定窗口。
-        if not fit.detected:
-            tracking_mode = "reacquired"
-            if had_local_seed:
-                # 新位置不能与旧位置的平滑窗口求中值，否则大幅跳变后的
-                # 第一帧会显示在新旧圆心之间，形成实际上不存在的圆。
-                self.samples.clear()
-            fit = self._reacquire(frame)
-            tracking_mode = self._last_reacquire_tracking_mode
-        if not fit.detected:
-            return self._failed(started_s, fit.detail)
-
-        # 4. 精修结果进入稳定窗口，输出中值圆心、半径和质量指标。
-        material_centers = ()
-        if (
-            tracking_mode == "three_material"
-            and self.last_material_seed_result is not None
-        ):
-            material_centers = (
-                self.last_material_seed_result.material_centers_px
-            )
-        return self._accepted(
-            started_s,
-            fit,
-            tracking_mode,
-            material_centers_px=material_centers,
-        )
+                return self._failed(started, "全图复核失败：" + global_fit.detail)
+            if (jump(global_fit) >= cfg.reacquisition_jump_px or
+                    math.hypot(global_fit.center_x_px-local.center_x_px,
+                               global_fit.center_y_px-local.center_y_px) >= cfg.reacquisition_jump_px):
+                self._clear_track()
+                return self._failed(started, "全图复核跳变，重新定位")
+        return self._accepted(started, local, "local")
 
 
 def draw_turntable_detection(frame, result: TurntableDetection):
@@ -1191,39 +1400,83 @@ def _mask_from_hsv(hsv, ranges):
     return mask
 
 
-def validate_color_config(document):
+def _colors(document):
+    """Normalize R1 hue bands or Qiming HSV ranges once, ignoring invalid entries."""
     if not isinstance(document, dict):
-        raise ValueError("颜色配置根节点必须是对象")
-    colors = document.get("colors")
-    if not isinstance(colors, list) or not colors:
-        raise ValueError("颜色配置缺少 colors 列表")
-    for item in colors:
-        if "color_id" not in item or "ranges" not in item:
-            raise ValueError("颜色配置项缺少 color_id 或 ranges")
-    return document
-
-
-def _find_color(document, color):
-    for item in document.get("colors", ()):
-        if isinstance(color, str) and item.get("name") == color:
-            return item
-        try:
-            if not isinstance(color, str) and int(item.get("color_id")) == int(color):
-                return item
-        except (TypeError, ValueError):
+        return None
+    bands = document.get("hue_bands")
+    if isinstance(bands, list):
+        clean = []
+        for item in bands:
+            try:
+                cid, lo, hi = item
+                cid, lo, hi = int(cid), float(lo), float(hi)
+                if cid in (1, 2, 3, 4, 6) and -180 <= lo <= 180 and -180 <= hi <= 180 and lo != hi:
+                    clean.append((cid, lo, hi))
+            except (TypeError, ValueError, OverflowError):
+                continue
+        if clean:
+            thresholds = document.get("thresholds")
+            thresholds = thresholds if isinstance(thresholds, dict) else {}
+            limits = {}
+            for k, default in (("chroma_min", 23.5), ("sat_blue_min", 130.), ("chroma_black_max", 45.)):
+                number = _safe_float(thresholds.get(k), default)
+                limits[k] = number if 0. <= number <= 255. else default
+            return dict(hue_bands=clean, thresholds=limits)
+    colors = []
+    entries = document.get("colors")
+    for item in entries if isinstance(entries, list) else ():
+        if not isinstance(item, dict) or not isinstance(item.get("ranges"), list):
             continue
-    return None
+        try:
+            cid = int(item["color_id"])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+        ranges = []
+        for band in item["ranges"]:
+            try:
+                lo, hi = (list(map(int, band[k])) for k in ("lower", "upper"))
+                if len(lo) == len(hi) == 3 and all(0 <= a <= b <= 255 for a, b in zip(lo, hi)):
+                    ranges.append(dict(lower=lo, upper=hi))
+            except (KeyError, TypeError, ValueError, OverflowError):
+                continue
+        if ranges and 1 <= cid <= 6:
+            colors.append(dict(color_id=cid, ranges=ranges))
+    return dict(colors=colors) if colors else None
+
+
+def validate_color_config(document):
+    normalized = _colors(document)
+    if normalized is None:
+        raise ValueError("颜色配置缺少有效色相区间")
+    return normalized
 
 
 def make_all_color_masks(frame, document):
-    validate_color_config(document)
+    document = _colors(document) or default_color_document()
     hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
     masks = {}
-    for item in document["colors"]:
-        try:
-            masks[int(item["color_id"])] = _mask_from_hsv(hsv, item.get("ranges"))
-        except (KeyError, TypeError, ValueError):
-            continue
+    if "colors" in document:
+        for item in document["colors"]:
+            cid = item["color_id"]
+            mask = _mask_from_hsv(hsv, item["ranges"])
+            masks[cid] = mask if cid not in masks else cv2.bitwise_or(masks[cid], mask)
+        return masks
+    # R1 uses half-degrees in OpenCV units, with red unwrapped across zero.
+    h, sat, value = cv2.split(hsv)
+    limits = document["thresholds"]
+    chroma = cv2.multiply(sat, value, scale=1./255., dtype=cv2.CV_32F)
+    colored = (chroma >= limits["chroma_min"]) & (value >= 45)
+    masks = {cid: np.zeros_like(h) for cid in range(1, 7)}
+    masks[5][(chroma <= limits["chroma_black_max"]) & (value < 95)] = 255
+    for cid, lo, hi in document["hue_bands"]:
+        lo, hi = lo % 180, (hi % 180 if hi != 180 else 179)
+        band = ((h >= lo) & (h <= hi)) if lo <= hi else ((h >= lo) | (h <= hi))
+        ok = band & colored
+        if cid == 3:
+            masks[6][ok & (sat < limits["sat_blue_min"])] = 255
+            ok &= sat >= limits["sat_blue_min"]
+        masks[cid][ok] = 255
     return masks
 
 
@@ -1281,6 +1534,15 @@ def load_three_material_seed_config(
     resolved = Path(path).expanduser().resolve()
     try:
         document = json.loads(resolved.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ThreeMaterialSeedError(f"无法读取三物料转盘配置 {resolved}：{exc}") from exc
+    return seed_config_from_document(document)
+
+
+def seed_config_from_document(document=None):
+    if document is None:
+        document = default_seed_document()
+    try:
         _require_seed(int(document["format_version"]) == 1, "不支持的配置版本")
         reference = document["reference"]
         detection = document["detection"]
@@ -1331,10 +1593,10 @@ def load_three_material_seed_config(
         raise
     except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError) as error:
         raise ThreeMaterialSeedError(
-            f"无法读取三物料转盘配置 {resolved}：{error}"
+            f"三物料转盘配置无效：{error}"
         ) from error
 
-    values = (*config.reference_center_px, config.reference_radius_px)
+    values = (*config.reference_center_px, *(v for v in vars(config).values() if isinstance(v, float)))
     _require_seed(all(math.isfinite(value) for value in values), "参考圆参数无效")
     _require_seed(config.reference_radius_px > 0.0, "参考转盘半径必须大于0")
     _require_seed(config.roi_margin_px >= 0.0, "搜索区域余量不能为负数")
@@ -1526,93 +1788,39 @@ class ThreeMaterialTurntableSeeder:
             )
         else:
             working = roi
-        gray = cv2.cvtColor(working, cv2.COLOR_BGR2GRAY)
-        gray = cv2.GaussianBlur(gray, (5, 5), 1.1)
-        color_masks = (
-            None
-            if self.color_config is None
-            else make_all_color_masks(working, self.color_config)
-        )
-        try:
-            circles = cv2.HoughCircles(
-                gray,
-                cv2.HOUGH_GRADIENT,
-                dp=config.hough_dp,
-                minDist=max(
-                    5.0, config.hough_minimum_distance_px * scale
-                ),
-                param1=config.hough_edge_threshold,
-                param2=config.hough_accumulator_threshold,
-                minRadius=max(2, int(math.floor(
-                    config.minimum_end_radius_px * scale
-                ))),
-                maxRadius=max(3, int(math.ceil(
-                    config.maximum_end_radius_px * scale
-                ))),
-            )
-        except cv2.error as error:
-            return self._failed(started_s, f"物料端面Hough失败：{error}")
-        if circles is None:
-            return self._failed(started_s, "搜索区内未找到物料端面小圆")
-
+        # The orbit needs three separate coloured end faces. Reject rings,
+        # thin tape and the wheel before attempting any large-circle search.
         candidates = []
-        for order, (local_x, local_y, radius) in enumerate(circles[0]):
-            if color_masks is not None:
-                center_x_work = int(round(float(local_x)))
-                center_y_work = int(round(float(local_y)))
-                sample_radius = max(3, int(round(float(radius) * 0.85)))
-                mask_y, mask_x = np.ogrid[
-                    -sample_radius:sample_radius + 1,
-                    -sample_radius:sample_radius + 1,
-                ]
-                disk = mask_x * mask_x + mask_y * mask_y <= (
-                    sample_radius * sample_radius
-                )
-                sx0 = max(0, center_x_work - sample_radius)
-                sx1 = min(working.shape[1], center_x_work + sample_radius + 1)
-                sy0 = max(0, center_y_work - sample_radius)
-                sy1 = min(working.shape[0], center_y_work + sample_radius + 1)
-                dx0 = sx0 - (center_x_work - sample_radius)
-                dx1 = dx0 + (sx1 - sx0)
-                dy0 = sy0 - (center_y_work - sample_radius)
-                dy1 = dy0 + (sy1 - sy0)
-                local_disk = disk[dy0:dy1, dx0:dx1]
-                pixel_count = max(1, int(np.count_nonzero(local_disk)))
-                ranked_colors = []
-                for color_id, mask in color_masks.items():
-                    colored_pixels = np.count_nonzero(mask[sy0:sy1, sx0:sx1][local_disk])
-                    support = int(colored_pixels) / pixel_count
-                    ranked_colors.append((support, int(color_id)))
-                # 支持率相同仍按颜色编号排序，保持原来的候选选择规则。
-                ranked_colors.sort()
-                color_support, color_id = ranked_colors[-1]
-                if color_support < config.minimum_color_support_ratio:
-                    continue
-            else:
-                color_support, color_id = 1.0, 0
-            # Hough使用缩小后的ROI坐标；先除缩放倍数，再加ROI左上角。
-            center_x = float(local_x / scale + x0)
-            center_y = float(local_y / scale + y0)
-            if math.hypot(
-                center_x - reference_x, center_y - reference_y
-            ) > search_radius:
+        masks = make_all_color_masks(working, self.color_config)
+        min_r = config.minimum_end_radius_px * scale
+        max_r = config.maximum_end_radius_px * scale
+        min_area = math.pi * min_r**2 * .55
+        for cid, mask in masks.items():
+            if cv2.countNonZero(mask) < min_area:
                 continue
-            candidates.append((
-                center_x,
-                center_y,
-                float(radius / scale),
-                int(order),
-                int(color_id),
-                float(color_support),
-            ))
-            if len(candidates) >= config.maximum_candidates:
-                break
+            contours = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[-2]
+            for contour in sorted(contours, key=cv2.contourArea, reverse=True)[:config.maximum_candidates]:
+                area = cv2.contourArea(contour)
+                if area < min_area:
+                    break
+                (cx, cy), radius = cv2.minEnclosingCircle(contour)
+                if not min_r <= radius <= max_r or area < .60 * math.pi * radius**2:
+                    continue
+                left, top, w, h = cv2.boundingRect(contour)
+                disk = np.zeros((h, w), np.uint8)
+                cv2.circle(disk, (round(cx-left), round(cy-top)), round(radius*.83), 255, -1)
+                patch = mask[top:top+h, left:left+w]
+                support = cv2.mean(patch, mask=disk)[0] / 255.
+                if support < max(.5, config.minimum_color_support_ratio):
+                    continue
+                px = (cx+.5)/scale-.5 + x0
+                py = (cy+.5)/scale-.5 + y0
+                if math.hypot(px-reference_x, py-reference_y) <= search_radius:
+                    candidates.append((px, py, radius/scale, 1.-support, cid, support))
+        candidates = sorted(candidates, key=lambda p: p[3])[:config.maximum_candidates]
         if len(candidates) < 3:
-            return self._failed(
-                started_s,
-                f"只找到{len(candidates)}个物料端面候选，需要至少3个",
-                len(candidates),
-            )
+            return self._failed(started_s, f"只找到{len(candidates)}个物料端面候选，需要至少3个",
+                                len(candidates))
 
         clusters = _cluster_circle_candidates(
             candidates, config.endpoint_cluster_distance_px
@@ -1649,39 +1857,34 @@ class ThreeMaterialTurntableSeeder:
 
 
 # ============================================================================
-# v3 板端集成层（由移植脚本追加；上面的算法本体保持参考工程原样）
-#
-# 只做三件事，不改算法：
-#   1. 配置读写：~/.config/r1_vision/turntable_detector.json（文件不存在用内置默认）
-#   2. 给 framework feature 用的统一状态/参数/自检入口
-#   3. --selftest：合成图跑一遍，不依赖相机与 ROS
-# ============================================================================
+# v3 板端集成。只在创建或显式重载时读取辅助文件。
 import sys
 
 NAME = "turntable"
 LABEL = "转盘检测"
-CONFIG_DIR = Path(os.path.expanduser("~/.config/r1_vision"))
+CONFIG_DIR = Path(os.environ.get("R1_CONFIG_HOME") or Path.home()/".config") / "r1_vision"
 DEFAULT_CONFIG_PATH = CONFIG_DIR / "turntable_detector.json"
 DEFAULT_SEED_PATH = CONFIG_DIR / "turntable_material_seed.json"
-DEFAULT_COLOR_PATH = CONFIG_DIR / "material_color_thresholds.json"
+DEFAULT_COLOR_PATH = CONFIG_DIR / "color_calib.json"
+DEFAULT_STATION_PATH = CONFIG_DIR.parent / "r1_mission" / "station_align.json"
 
 _DEFAULT_TURNTABLE_JSON = r"""{
   "format_version": 1,
   "coarse_search": {
-    "image_scale": 0.29000000000000004,
-    "minimum_radius_px": 241.0,
-    "maximum_radius_px": 362.0,
+    "image_scale": 0.25,
+    "minimum_radius_px": 420.0,
+    "maximum_radius_px": 680.0,
     "hough_dp": 1.2,
     "minimum_center_distance_px": 160.0,
     "canny_threshold": 24.0,
     "accumulator_threshold": 26.0,
-    "maximum_candidates": 5
+    "maximum_candidates": 8
   },
   "refinement": {
-    "radial_search_half_width_px": 53.0,
+    "radial_search_half_width_px": 65.0,
     "angular_step_deg": 2.0,
-    "minimum_visible_arc_deg": 90.0,
-    "maximum_fit_rms_px": 6.6000000000000005,
+    "minimum_visible_arc_deg": 75.0,
+    "maximum_fit_rms_px": 4.0,
     "minimum_edge_strength": 2.0,
     "saturated_pixel_threshold": 90,
     "local_recheck_confidence_below": 0.72,
@@ -1690,9 +1893,9 @@ _DEFAULT_TURNTABLE_JSON = r"""{
     "reacquisition_jump_px": 30.0
   },
   "stability": {
-    "window_frames": 5,
-    "maximum_center_jitter_px": 10.0,
-    "maximum_radius_jitter_px": 5.0
+    "window_frames": 3,
+    "maximum_center_jitter_px": 12.0,
+    "maximum_radius_jitter_px": 8.0
   }
 }
 """
@@ -1700,70 +1903,66 @@ _DEFAULT_SEED_JSON = r"""{
   "format_version": 1,
   "enabled": true,
   "reference": {
-    "center_px": [640.0, 360.0],
-    "radius_px": 371.0
+    "center_px": [
+      960.0,
+      540.0
+    ],
+    "radius_px": 540.0
   },
   "detection": {
-    "roi_margin_px": 180.0,
-    "processing_scale": 0.5,
-    "minimum_end_radius_px": 18,
-    "maximum_end_radius_px": 70,
+    "roi_margin_px": 300.0,
+    "processing_scale": 0.25,
+    "minimum_end_radius_px": 51,
+    "maximum_end_radius_px": 130,
     "hough_dp": 1.2,
     "hough_edge_threshold": 100.0,
     "hough_accumulator_threshold": 26.0,
-    "hough_minimum_distance_px": 20.0,
-    "maximum_candidates": 40,
-    "minimum_color_support_ratio": 0.18,
-    "endpoint_cluster_distance_px": 115.0,
-    "maximum_clusters": 8,
-    "minimum_material_spacing_px": 80.0,
-    "minimum_orbit_radius_px": 90.0,
-    "maximum_orbit_radius_px": 340.0,
-    "maximum_center_reference_distance_px": 260.0,
-    "outer_radial_search_half_width_px": 120.0,
-    "retry_interval_frames": 5
+    "hough_minimum_distance_px": 45.0,
+    "maximum_candidates": 18,
+    "minimum_color_support_ratio": 0.58,
+    "endpoint_cluster_distance_px": 155.0,
+    "maximum_clusters": 6,
+    "minimum_material_spacing_px": 235.0,
+    "minimum_orbit_radius_px": 195.0,
+    "maximum_orbit_radius_px": 427.0,
+    "maximum_center_reference_distance_px": 510.0,
+    "outer_radial_search_half_width_px": 95.0,
+    "retry_interval_frames": 4
   }
 }
 """
 _DEFAULT_COLOR_JSON = r"""{
   "format_version": 1,
   "color_space": "OpenCV_HSV",
-  "camera_device": "/dev/video0",
-  "image_width": 1280,
-  "image_height": 720,
-  "calibration_file": "/home/orangepi/Desktop/cyqm_gx_wlby/code/config/realtek_rgb_camera.yaml",
+  "image_width": 1920,
+  "image_height": 1080,
   "colors": [
     {
       "color_id": 1,
       "name": "red",
-      "display_bgr": [
-        0,
-        0,
-        255
-      ],
       "ranges": [
         {
           "lower": [
             0,
-            123,
-            112
+            65,
+            48
           ],
           "upper": [
-            5,
-            232,
-            229
+            12,
+            255,
+            255
           ]
         },
         {
           "lower": [
-            174,
-            123,
-            112
+            165,
+            65,
+            48
           ],
           "upper": [
             179,
-            232,
-            229
+            255,
+            255
           ]
         }
       ]
@@ -1771,22 +1970,17 @@ _DEFAULT_COLOR_JSON = r"""{
     {
       "color_id": 2,
       "name": "yellow",
-      "display_bgr": [
-        0,
-        255,
-        255
-      ],
       "ranges": [
         {
           "lower": [
-            19,
-            118,
-            120
+            14,
+            65,
+            60
           ],
           "upper": [
-            31,
-            226,
-            246
+            36,
+            255,
+            255
           ]
         }
       ]
@@ -1794,22 +1988,17 @@ _DEFAULT_COLOR_JSON = r"""{
     {
       "color_id": 3,
       "name": "blue",
-      "display_bgr": [
-        255,
-        0,
-        0
-      ],
       "ranges": [
         {
           "lower": [
-            102,
-            129,
+            85,
+            130,
             48
           ],
           "upper": [
-            118,
-            229,
-            205
+            140,
+            255,
+            255
           ]
         }
       ]
@@ -1817,22 +2006,17 @@ _DEFAULT_COLOR_JSON = r"""{
     {
       "color_id": 4,
       "name": "green",
-      "display_bgr": [
-        0,
-        255,
-        0
-      ],
       "ranges": [
         {
           "lower": [
-            63,
-            110,
-            80
+            37,
+            58,
+            48
           ],
           "upper": [
-            78,
+            84,
             255,
-            220
+            255
           ]
         }
       ]
@@ -1840,11 +2024,6 @@ _DEFAULT_COLOR_JSON = r"""{
     {
       "color_id": 5,
       "name": "black",
-      "display_bgr": [
-        80,
-        80,
-        80
-      ],
       "ranges": [
         {
           "lower": [
@@ -1854,8 +2033,8 @@ _DEFAULT_COLOR_JSON = r"""{
           ],
           "upper": [
             179,
-            130,
-            60
+            105,
+            85
           ]
         }
       ]
@@ -1863,47 +2042,35 @@ _DEFAULT_COLOR_JSON = r"""{
     {
       "color_id": 6,
       "name": "light_blue",
-      "display_bgr": [
-        255,
-        255,
-        0
-      ],
       "ranges": [
         {
           "lower": [
-            94,
-            130,
-            100
+            85,
+            32,
+            70
           ],
           "upper": [
-            104,
-            255,
+            140,
+            129,
             255
           ]
         }
       ]
     }
-  ],
-  "saved_at_utc": "2026-09-28T02:18:38.680779+00:00"
+  ]
 }
 """
 
 
-# ------------------------------- 配置读写 -------------------------------
 def default_document():
-    """参考工程随包配置（内置，文件缺失时使用）。"""
     return json.loads(_DEFAULT_TURNTABLE_JSON)
 
 
 def default_seed_document():
-    """三物料粗定位默认关闭，避免默认行为依赖物料颜色。"""
-    document = json.loads(_DEFAULT_SEED_JSON)
-    document["enabled"] = False
-    return document
+    return json.loads(_DEFAULT_SEED_JSON)
 
 
 def default_color_document():
-    """三物料粗定位用到的六色 HSV 阈值（参考工程同款）。"""
     return json.loads(_DEFAULT_COLOR_JSON)
 
 
@@ -1929,37 +2096,64 @@ def save_document(document, path=None):
     return str(path)
 
 
-def seed_config_from_document(document=None):
-    document = dict(document or default_seed_document())
-    temporary = tempfile.NamedTemporaryFile(
-        "w", suffix=".json", delete=False, encoding="utf-8"
-    )
+def _optional_json(path):
     try:
-        json.dump(document, temporary, ensure_ascii=False)
-        temporary.close()
-        return load_three_material_seed_config(Path(temporary.name))
-    finally:
-        try:
-            os.unlink(temporary.name)
-        except OSError:
-            pass
+        doc = json.loads(Path(path).read_text(encoding="utf-8"))
+        return doc if isinstance(doc, dict) else {}
+    except (OSError, ValueError, TypeError):
+        return {}
 
 
-def make_detector(document=None, seed_document=None, color_document=None):
-    """建检测器；返回 (detector, seed_error)。seed_error 非空时只是粗定位没开成。"""
-    document = document or default_document()
-    config = config_from_document(document)
-    material_seeder = None
-    seed_error = None
-    seed_document = seed_document or default_seed_document()
-    if bool(seed_document.get("enabled", False)):
-        try:
-            seed_config = seed_config_from_document(seed_document)
-            color_config = color_document or default_color_document()
-            material_seeder = ThreeMaterialTurntableSeeder(seed_config, color_config)
-        except Exception as error:            # noqa: BLE001 - 粗定位坏了不该拖垮外圆
-            seed_error = "%s: %s" % (type(error).__name__, error)
-    return TurntableDetector(config, material_seeder=material_seeder), seed_error
+def _station_circle(document):
+    try:
+        raw = document["turntable"]
+        keys = "ref_x_px", "ref_y_px", "reference_radius_px"
+        if any(isinstance(raw[k], bool) for k in keys):
+            return None
+        x, y, r = (float(raw[k]) for k in keys)
+        if 0 <= x < 1920 and 0 <= y < 1080 and 320 <= r <= 720:
+            return x, y, r
+    except (TypeError, KeyError, ValueError, OverflowError):
+        pass
+    return None
+
+
+def make_detector(document=None, seed_document=None, color_document=None, *,
+                  station_document=None, warn=None):
+    """Only adapt a runtime copy. Save/reset still operate on the caller's document."""
+    cfg = config_from_document(document or default_document())
+    if station_document is None:
+        station_document = _optional_json(DEFAULT_STATION_PATH)
+    prior = _station_circle(station_document)
+    if prior and not cfg.minimum_radius_px <= prior[2] <= cfg.maximum_radius_px:
+        low, high = .78*prior[2], 1.22*prior[2]
+        (warn or logging.getLogger(__name__).warning)(
+            f"转盘配置半径 [{cfg.minimum_radius_px:g},{cfg.maximum_radius_px:g}] px 未包含标定 "
+            f"R={prior[2]:.2f} px，本次按 [{low:.2f},{high:.2f}] px 搜索，未修改用户文件")
+        cfg = replace(cfg, minimum_radius_px=low, maximum_radius_px=high)
+    if seed_document is None:
+        seed_document = _optional_json(DEFAULT_SEED_PATH) or default_seed_document()
+    if color_document is None:
+        color_document = (_colors(_optional_json(DEFAULT_COLOR_PATH)) or
+                          _optional_json(CONFIG_DIR / "material_color_thresholds.json"))
+    seeder = seed_error = None
+    try:
+        if not isinstance(seed_document, dict):
+            raise ThreeMaterialSeedError("种子配置根节点必须是对象")
+        defaults = default_seed_document()
+        patched = {**defaults, **seed_document}
+        for section in ("reference", "detection"):
+            patched[section] = {**defaults[section], **patched[section]}
+        seed = seed_config_from_document(patched)
+        if prior:
+            seed = replace(seed, reference_center_px=prior[:2], reference_radius_px=prior[2])
+        if seed.enabled:
+            seeder = ThreeMaterialTurntableSeeder(seed, _colors(color_document) or default_color_document())
+    except (ThreeMaterialSeedError, TypeError, ValueError, OverflowError) as exc:
+        seed_error = str(exc)
+        if warn:
+            warn(f"三物料粗定位停用，保留外圆检测。{exc}")
+    return TurntableDetector(cfg, material_seeder=seeder, prior=prior), seed_error
 
 
 # ------------------------------- 状态转换 -------------------------------
@@ -1978,6 +2172,8 @@ def empty_state(detail, available=True):
         "tracking_mode": "idle",
         "detail": str(detail),
         "material_centers": [],
+        "effective_radius_px": [], "arc_total_deg": 0., "arc_span_deg": 0.,
+        "dual_arc": False, "plate_ratio": 0., "rim_ratio": 0.,
     }
 
 
@@ -2017,6 +2213,12 @@ def result_to_state(result):
         "tracking_mode": str(getattr(result, "tracking_mode", "unknown")),
         "detail": str(getattr(result, "detail", "")),
         "material_centers": centers,
+        "effective_radius_px": [round(float(v), 3) for v in getattr(result, "effective_radius_px", ())],
+        "arc_total_deg": _safe_float(getattr(result, "arc_total_deg", 0.)),
+        "arc_span_deg": _safe_float(getattr(result, "arc_span_deg", 0.)),
+        "dual_arc": bool(getattr(result, "dual_arc", False)),
+        "plate_ratio": round(_safe_float(getattr(result, "plate_ratio", 0.)), 4),
+        "rim_ratio": round(_safe_float(getattr(result, "rim_ratio", 0.)), 4),
     }
 
 
@@ -2081,7 +2283,7 @@ _PARAM_LABELS = {
 _PARAM_NOTES = {
     "coarse_search.image_scale": "缩得越小越快，但半径接近最小圆的小转盘会漏检",
     "refinement.maximum_fit_rms_px": "残差超过它就不认这次拟合，宁可返回未检测",
-    "stability.window_frames": "窗口内每帧都参与中值，满窗才可能判稳",
+    "stability.window_frames": "窗口内按实测帧取中值。三帧设置下，高质量三物料与外圆交叉验证后可在第二帧判稳",
     "refinement.saturated_pixel_threshold": "亮度饱和（反光）的点权重置零，避免被高光带偏",
 }
 
@@ -2208,8 +2410,8 @@ def selftest(verbose=True):
     except Exception as error:                  # noqa: BLE001
         _check(checks, "参数越界会夹取", False, "%s" % error)
 
-    frame = np.full((720, 1280, 3), 90, dtype=np.uint8)
-    cv2.circle(frame, (640, 360), 300, (200, 200, 200), 3, cv2.LINE_AA)
+    frame = np.full((1080, 1920, 3), 90, dtype=np.uint8)
+    cv2.circle(frame, (764, 469), 537, (218, 218, 218), -1, cv2.LINE_AA)
     detector = None
     try:
         detector, seed_error = make_detector()
@@ -2218,12 +2420,12 @@ def selftest(verbose=True):
         _check(checks, "合成转盘帧不抛异常", result is not None)
         if bool(getattr(result, "detected", False)):
             error_px = math.hypot(
-                float(result.center_x_px) - 640.0, float(result.center_y_px) - 360.0
+                float(result.center_x_px) - 764.0, float(result.center_y_px) - 469.0
             )
             _check(checks, "合成转盘圆心误差 < 25px", error_px < 25.0,
                    "%.2fpx" % error_px)
             _check(checks, "合成转盘半径误差 < 25px",
-                   abs(float(result.radius_px) - 300.0) < 25.0,
+                   abs(float(result.radius_px) - 537.0) < 25.0,
                    "%.2fpx" % float(result.radius_px))
         else:
             # 参考实现的粗定位阈值偏严，合成图未必检出；真实场景以实测为准。
@@ -2235,7 +2437,7 @@ def selftest(verbose=True):
                "%s: %s" % (type(error).__name__, error))
 
     try:
-        blank = np.full((720, 1280, 3), 90, dtype=np.uint8)
+        blank = np.full((1080, 1920, 3), 90, dtype=np.uint8)
         blank_detector, _ = make_detector()
         blank_result = detect_frame(blank_detector, blank)
         _check(checks, "纯灰图不假报 detected", not bool(blank_result.detected))
@@ -2252,8 +2454,8 @@ def selftest(verbose=True):
         _check(checks, "纯灰图不假报 detected", False,
                "%s: %s" % (type(error).__name__, error))
 
-    _check(checks, "三物料粗定位默认关闭",
-           default_seed_document().get("enabled") is False)
+    _check(checks, "三物料粗定位默认启用",
+           default_seed_document().get("enabled") is True)
     if verbose:
         failed = [item for item in checks if not item[0]]
         for ok, name, detail in checks:

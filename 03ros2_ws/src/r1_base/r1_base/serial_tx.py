@@ -2,7 +2,8 @@
 
 from collections import deque
 
-from .rk_protocol import CRC_LEN, HEADER_LEN, NAV_CMD_ALIGN, NAV_CMD_START, build_frame
+from .rk_protocol import (CRC_LEN, HEADER_LEN, NAV_CMD_ALIGN, NAV_CMD_START,
+                          SEG_BEGIN, SEG_PULSE, build_frame)
 
 
 class SerialTx:
@@ -22,6 +23,7 @@ class SerialTx:
         self.started_at = 0.0
         self.sequence = 0
         self.last_sent: int | None = None
+        self.last_frame = None
         self.drops = 0
         self.short_writes = 0
         self.would_block = 0
@@ -31,6 +33,7 @@ class SerialTx:
         self.velocity = self.stop = self.active = None
         self.offset = 0
         self.last_sent = None
+        self.last_frame = None
 
     def put_request(self, frame: bytes) -> bool:
         if len(self.requests) >= self.capacity:
@@ -50,6 +53,7 @@ class SerialTx:
             self.requests = deque(
                 frame for frame in self.requests
                 if not NAV_CMD_ALIGN <= frame[3] <= NAV_CMD_START
+                and not SEG_BEGIN <= frame[3] <= SEG_PULSE
             )
         if self.stop is None or emergency or not self.stop[1]:
             self.stop = (frame, emergency)
@@ -102,5 +106,6 @@ class SerialTx:
         self.active = None
         self.offset = 0
         self.last_sent = self.sequence
+        self.last_frame = frame
         self.sequence = (self.sequence + 1) & 0xFFFF
         return True

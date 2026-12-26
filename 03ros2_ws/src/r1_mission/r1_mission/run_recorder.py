@@ -6,6 +6,7 @@ import csv
 from datetime import datetime
 import json
 import math
+import numbers
 import os
 from pathlib import Path
 import time
@@ -16,6 +17,35 @@ except ImportError:  # pragma: no cover - optional on minimal Windows test Pytho
     yaml = None
 
 from .drive_plan import in_body, wrap
+
+
+BASE_CONTROL_PARAMETERS = (
+    "twist_filter_alpha",
+    "max_vx_m_s",
+    "max_vy_m_s",
+    "max_wz_rad_s",
+    "command_y_sign",
+    "command_yaw_sign",
+    "ops_x_sign",
+    "ops_y_sign",
+    "ops_yaw_sign",
+    "ops_yaw_offset_deg",
+    "odom_x_offset_m",
+    "odom_y_offset_m",
+    "status_timeout_s",
+    "cmd_timeout_s",
+    "pose_timeout_s",
+    "maximum_pose_dt_s",
+    "ops_text_timeout_s",
+    "require_ops_ready",
+    "motion_enabled",
+)
+
+
+SMOOTHER_CONTROL_PARAMETERS = (
+    "max_velocity", "min_velocity", "max_accel", "max_decel",
+    "smoothing_frequency", "deadband_velocity", "feedback", "velocity_timeout",
+)
 
 
 SUMMARY_COLUMNS = (
@@ -199,7 +229,7 @@ def load_config_snapshot(
             },
             "velocity_smoother": {
                 k: smoother.get(k)
-                for k in ("max_velocity", "min_velocity", "max_accel", "max_decel")
+                for k in SMOOTHER_CONTROL_PARAMETERS
                 if k in smoother
             },
         }
@@ -208,13 +238,7 @@ def load_config_snapshot(
         base = base_doc.get("r1_base", {}).get("ros__parameters", {})
         snapshot["r1_base"] = {
             k: base.get(k)
-            for k in (
-                "twist_filter_alpha",
-                "max_vx_m_s",
-                "max_vy_m_s",
-                "max_wz_rad_s",
-                "command_y_sign",
-            )
+            for k in BASE_CONTROL_PARAMETERS
             if k in base
         }
 
@@ -262,6 +286,15 @@ def _append_summary_csv(csv_path: Path, summary: dict) -> None:
         writer.writerow(row)
 
 
+def _json_scalar(value):
+    """ROS fixed-size arrays can yield NumPy scalars even in error frames."""
+    if isinstance(value, numbers.Integral):
+        return int(value)
+    if isinstance(value, numbers.Real):
+        return float(value) if math.isfinite(value) else None
+    raise TypeError(f"unsupported telemetry value {type(value).__name__}")
+
+
 class RunRecorder:
     """Buffer per-run telemetry in memory and flush it once the robot stops."""
 
@@ -286,10 +319,12 @@ class RunRecorder:
         self._controller_mode = "mppi"
         self._total_checkpoints = 0
         self._planned_route_length_m = 0.0
+        self._navigation_setup_duration_s = 0.0
         self._task_code = ""
         self._config_snapshot: dict = {}
         self._start_diag: dict | None = None
         self._diag_events: list[dict] = []
+        self._station_events: list[dict] = []
         self._legs: list[dict] = []
         self._trajectory: list[dict] = []
 
@@ -312,10 +347,12 @@ class RunRecorder:
         self._controller_mode = str(controller_mode)
         self._total_checkpoints = int(total_checkpoints)
         self._planned_route_length_m = round(float(planned_route_length_m), 3)
+        self._navigation_setup_duration_s = 0.0
         self._task_code = ""
         self._config_snapshot = dict(config_snapshot or {})
         self._start_diag = dict(start_diag) if start_diag else None
         self._diag_events = []
+        self._station_events = []
         self._legs = []
         self._trajectory = []
         self.active = True
@@ -323,6 +360,15 @@ class RunRecorder:
     def set_planned_route_length(self, length_m: float) -> None:
         if self.active and math.isfinite(length_m):
             self._planned_route_length_m = round(float(length_m), 3)
+
+    def set_config_snapshot(self, snapshot: dict) -> None:
+        if self.active:
+            self._config_snapshot = dict(snapshot)
+
+    def record_navigation_setup_duration(self, seconds: float) -> None:
+        """Accumulate preparation, planning and startup motion outside leg runs."""
+        if self.active and math.isfinite(seconds) and seconds >= 0.0:
+            self._navigation_setup_duration_s += seconds
 
     def set_task_code(self, task_code: str) -> None:
         if self.active and task_code:
@@ -334,6 +380,13 @@ class RunRecorder:
         entry = dict(event)
         entry.setdefault("t_s", round(max(0.0, time.monotonic() - self._start_mono), 3))
         self._diag_events.append(entry)
+
+    def record_station_event(self, event: dict) -> None:
+        """Keep the complete bounded station sequence, independent of diagnostic bursts."""
+        if self.active:
+            entry = dict(event)
+            entry.setdefault("t_s", round(max(0., time.monotonic()-self._start_mono), 3))
+            self._station_events.append(entry)
 
     def record_sample(
         self,
@@ -423,11 +476,14 @@ class RunRecorder:
                 "error": str(error or ""),
                 "target_pose": _pose_dict(target_pose),
                 "final_pose": m.get("final_pose"),
+                "braking_frames": m.get("braking_frames", []),
+                "executor": m.get("executor"),
+                "max_poll_gap_ms": _finite_round(m.get("max_poll_gap_ms"), 2),
                 "duration_s": round(float(m.get("duration_s", 0.0)), 3),
                 "dwell_s": round(float(dwell_s), 3),
                 "phase_s": {
                     key: round(float(phase_s.get(key, 0.0)), 3)
-                    for key in ("departure", "pivot", "mppi", "dock")
+                    for key in dict.fromkeys(("departure", "pivot", "mppi", "dock", *phase_s))
                 },
                 "xy_err_mm": _finite_round(m.get("xy_err_mm"), 2),
                 "yaw_err_deg": _finite_round(m.get("yaw_err_deg"), 2),
@@ -461,8 +517,11 @@ class RunRecorder:
         self.active = False
 
         finished_now = datetime.now().astimezone()
-        total_duration_s = round(max(0.0, time.monotonic() - self._start_mono), 3)
+        wall_s = max(0.0, time.monotonic() - self._start_mono)
+        total_duration_s = round(wall_s, 3)
         driving_duration_s = round(sum(leg["duration_s"] for leg in self._legs), 3)
+        navigation_setup_duration_s = round(self._navigation_setup_duration_s, 3)
+        navigation_duration_s = round(driving_duration_s + navigation_setup_duration_s, 3)
         dwell_duration_s = round(sum(leg["dwell_s"] for leg in self._legs), 3)
         actual_travel_m = round(sum(leg["actual_travel_m"] for leg in self._legs), 3)
         completed_checkpoints = sum(1 for leg in self._legs if leg["ok"])
@@ -522,7 +581,25 @@ class RunRecorder:
             "completed_checkpoints": completed_checkpoints,
             "total_checkpoints": self._total_checkpoints,
             "total_duration_s": total_duration_s,
+            # Keep the existing navigation-only metric for historic reports.
+            # The eight-stop result includes preparation, dwell and cleanup.
+            "eight_stop_wall_60s_met": (
+                status == "COMPLETED" and len(self._legs) == 8
+                and completed_checkpoints == self._total_checkpoints == 8
+                and return_leg is self._legs[-1]
+                and all(leg["dwell_s"] >= 1.0 for leg in self._legs)
+                and wall_s <= 60.0
+            ),
+            "route_time_target_s": 60.0,
+            "route_time_target_basis": "navigation_duration_s",
+            "route_time_target_met": (
+                status == "COMPLETED"
+                and completed_checkpoints == self._total_checkpoints
+                and navigation_duration_s <= 60.0
+            ),
             "driving_duration_s": driving_duration_s,
+            "navigation_setup_duration_s": navigation_setup_duration_s,
+            "navigation_duration_s": navigation_duration_s,
             "dwell_duration_s": dwell_duration_s,
             "planned_route_length_m": self._planned_route_length_m,
             "actual_travel_m": actual_travel_m,
@@ -549,6 +626,7 @@ class RunRecorder:
                 "end": dict(end_diag) if end_diag else None,
                 "events": list(self._diag_events),
             },
+            "station_events": list(self._station_events),
             "legs": list(self._legs),
             "trajectory": list(self._trajectory),
         }
@@ -561,13 +639,13 @@ class RunRecorder:
             suffix = target.suffix.lower()
             if suffix == ".jsonl":
                 with target.open("a", encoding="utf-8") as handle:
-                    handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
+                    handle.write(json.dumps(payload, default=_json_scalar, ensure_ascii=False) + "\n")
             elif suffix == ".csv":
                 _append_summary_csv(target, summary)
                 summary_csv_path = str(target)
             else:
                 target.write_text(
-                    json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+                    json.dumps(payload, default=_json_scalar, ensure_ascii=False, indent=2) + "\n",
                     encoding="utf-8",
                 )
                 csv_target = target.parent / "runs_summary.csv"
@@ -579,7 +657,7 @@ class RunRecorder:
             directory.mkdir(parents=True, exist_ok=True)
             safe_status = str(status).lower()
             report = directory / f"run_{self._run_id}_zone{self._start_zone}_{safe_status}.json"
-            text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+            text = json.dumps(payload, default=_json_scalar, ensure_ascii=False, indent=2) + "\n"
             report.write_text(text, encoding="utf-8")
             latest = directory / "latest_run.json"
             latest.write_text(text, encoding="utf-8")

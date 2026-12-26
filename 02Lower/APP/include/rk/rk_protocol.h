@@ -56,6 +56,7 @@
 #define RK_ARM_OP_GRIPPER_CAL_SET_POINTS 24U  /* [1]=mask [4..5]夹紧 [6..7]中位 [8..9]打开 */
 #define RK_ARM_OP_GRIPPER_CAL_CLEAR      25U
 #define RK_ARM_OP_GRIPPER_TORQUE         26U  /* [1]=0释放力矩/1保持力矩 */
+#define RK_ARM_OP_TRAY_SERVO             28U  /* [1]=舵机ID(0用默认SERVO_TRAY_ID) [4..7]=位置0~4095 [8..9]=速度 */
 #define RK_ARM_MULTI_PAYLOAD_SIZE         34U  /* 4 + 3*10（最多 3 轴） */
 #define RK_ARM_MULTI_ENTRY_SIZE           10U
 #define RK_ARM_CMD_PAYLOAD_SIZE           16U  /* 臂动作命令 payload */

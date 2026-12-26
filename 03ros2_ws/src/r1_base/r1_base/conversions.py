@@ -2,6 +2,31 @@
 
 from dataclasses import dataclass
 import math
+from typing import Optional
+
+
+# OPS9 robot_com.c counts elapsed transmit periods, including skipped slots.
+OPS_SAMPLE_PERIOD_S = 0.020
+
+
+def ops_velocity_dt(
+    receipt_dt: float, previous: Optional[int], current: Optional[int]
+) -> float:
+    """Differentiate successive OPS9 poses by N, never by UART burst timing.
+
+    Zero means no new usable pair. Handle the receipt timeout separately,
+    even when N looks continuous. A legacy 0x81 sample has no OPS counter.
+    """
+    if not math.isfinite(receipt_dt) or receipt_dt <= 0.:
+        return 0.
+    if previous is None or current is None:
+        return max(receipt_dt, OPS_SAMPLE_PERIOD_S)
+    if not (0 <= previous <= 0xFFFFFFFF and 0 <= current <= 0xFFFFFFFF):
+        return 0.
+    steps = (current - previous) & 0xFFFFFFFF
+    if steps >= 0x80000000:
+        return 0.
+    return steps * OPS_SAMPLE_PERIOD_S
 
 
 @dataclass(frozen=True)

@@ -33,6 +33,14 @@ void motor_bus_chassis_set_velocity(const int16_t rpm_x10[CHASSIS_MOTOR_COUNT])
     memcpy(last_velocity, rpm_x10, sizeof(last_velocity));
     stopped_state = 0U;
 }
+void motor_bus_chassis_set_travel(const int16_t rpm_x10[CHASSIS_MOTOR_COUNT])
+{
+    motor_bus_chassis_set_velocity(rpm_x10);
+}
+void motor_bus_chassis_sent(int16_t rpm_x10[CHASSIS_MOTOR_COUNT])
+{
+    memcpy(rpm_x10, last_velocity, sizeof(last_velocity));
+}
 void motor_bus_chassis_stop(void)
 {
     ++stop_calls;
@@ -159,11 +167,167 @@ static void test_explicit_stop(void)
     assert(stop_posted);
 }
 
+static void test_wheel_zero_and_reversal(void)
+{
+    for (int sign = -1; sign <= 1; sign += 2) {
+        reset_controller();
+        for (unsigned i = 0; i < CHASSIS_MOTOR_COUNT; ++i) {
+            target_rpm_x10[i] = (int16_t)(sign * 10);
+            actual_rpm_x10[i] = (int16_t)(feedback_sign[i] * sign * 600);
+            rpm_valid[i] = 1U;
+            rpm_stamp[i] = now_ms;
+        }
+        update_wheel_commands(now_ms, 1U);
+        assert(all_zero(command_rpm_x10));
+        for (unsigned i = 0; i < CHASSIS_MOTOR_COUNT; ++i) {
+            /* All other wheels can be active. The feedback is repeated. */
+            target_rpm_x10[i] = 0;
+            update_wheel_commands(now_ms + 20U, 1U);
+            assert(command_rpm_x10[i] == 0 && correction_rpm[i] == 0.0f);
+            assert(!wheel_pid[i].have_previous);
+            target_rpm_x10[i] = (int16_t)(-sign * 10);
+            update_wheel_commands(now_ms + 40U, 1U);
+            assert(command_rpm_x10[i] == target_rpm_x10[i]);
+        }
+        reset_controller();
+        set_body_velocity(sign * 15.0f, 0.0f, 0.0f);
+        int16_t previous[CHASSIS_MOTOR_COUNT];
+        memcpy(previous, target_rpm_x10, sizeof(previous));
+        set_body_velocity(-sign * 15.0f, 0.0f, 0.0f);
+        assert(all_zero(target_rpm_x10));
+        set_body_velocity(-sign * 15.0f, 0.0f, 0.0f);
+        for (unsigned i = 0; i < CHASSIS_MOTOR_COUNT; ++i)
+            assert(target_rpm_x10[i] == -previous[i] && previous[i] != 0);
+    }
+}
+
+static void test_filtered_trim(void)
+{
+    wheel_pid_t p;
+    wheel_pid_init(&p,.20f,.06f,.002f,20.f,12.f);
+    assert(fabsf(wheel_pid_update(&p,12.f,12.f,100U)-12.f)<1e-5f);
+    float u=wheel_pid_update(&p,12.f,8.f,150U);
+    assert(fabsf(u-12.406f)<1e-4f);
+    assert(p.previous_measurement==8.f);
+    wheel_pid_reset(&p);
+    assert(!p.have_previous && p.filtered_error==0.f);
+    wheel_pid_update(&p,60.f,60.f,200U);
+    assert(fabsf(wheel_pid_update(&p,60.f,56.f,250U)-60.972f)<1e-4f);
+}
+
+static void test_segment_synchronization(void)
+{
+    const int sign[4]={1,-1,1,1};
+    for (int dir=-1;dir<=1;dir+=2) {
+        reset_controller();
+        uint32_t start=UINT32_MAX-45U;
+        int16_t group[4][4];
+        /* Identical physical ramps sampled at four different times, including
+         * a wrap of the MCU clock. A perfect follower needs zero trim. */
+        for (unsigned j=0;j<4;j++) {
+            set_segment_velocity(dir*400.f,0.f,0.f,0.f,0.f);
+            memcpy(group[j],target_rpm_x10,sizeof(group[j]));
+            if (j==3) {
+                for (unsigned i=0;i<4;i++) {
+                    rpm_valid[i]=1U;
+                    rpm_stamp[i]=start+20U*i;
+                    actual_rpm_x10[i]=group[i][i]*feedback_sign[i];
+                }
+            }
+            update_wheel_commands(start+20U*j,1U);
+        }
+        assert(memcmp(command_rpm_x10,target_rpm_x10,sizeof(command_rpm_x10))==0);
+        assert(sample_target(0,start+13U,0.f)==group[0][0]*.1f);
+        assert(sample_target(0,start-1U,5.f)==5.f);
+        /* Independent trim still acts on a loaded wheel. Equal common
+         * corrections must not erase an intentional kinematic difference. */
+        reset_controller();
+        for (int j=0;j<14;j++) set_segment_velocity(dir*400.f,12.f,3.f,0.f,0.f);
+        for (unsigned i=0;i<4;i++) {
+            rpm_valid[i]=1U;
+            rpm_stamp[i]=now_ms;
+            actual_rpm_x10[i]=(target_rpm_x10[i]-(i==1?dir*sign[i]*200:0))*feedback_sign[i];
+        }
+        update_wheel_commands(now_ms,1U);
+        int trim[4];
+        for (unsigned i=0;i<4;i++) trim[i]=dir*sign[i]*(command_rpm_x10[i]-target_rpm_x10[i]);
+        assert(trim[0]>0 && trim[0]==trim[2] && trim[2]==trim[3]);
+        assert(trim[1]>trim[0] && trim[1]-trim[0]<=11);
+        assert(target_rpm_x10[0]!=target_rpm_x10[2]);
+        rpm_valid[1]=0U;
+        set_segment_velocity(dir*400.f,12.f,3.f,0.f,0.f);
+        update_wheel_commands(now_ms+20U,1U);
+        assert(memcmp(command_rpm_x10,target_rpm_x10,sizeof(command_rpm_x10))==0);
+        stop_all();
+        assert(history_count==0U && all_zero(command_rpm_x10));
+    }
+}
+
+static void test_release_braking_trim(void)
+{
+    const int sign[]={1,-1,1,1};
+    for (int d=-1;d<=1;d+=2) {
+        reset_controller();
+        for (unsigned i=0;i<4;i++) {
+            rpm_valid[i]=1;
+            rpm_stamp[i]=1000U;
+            target_rpm_x10[i]=(int16_t)(sign[i]*d*1000);
+            actual_rpm_x10[i]=target_rpm_x10[i]*feedback_sign[i];
+        }
+        update_wheel_commands(1000U,1U);
+        for (unsigned i=0;i<4;i++) {
+            int s=d*sign[i];
+            wheel_pid[i].integral=s*(i==3?-4.f:8.f);
+            correction_rpm[i]=s*(i==3?-4.f:6.f);
+            target_rpm_x10[i]=(int16_t)(s*800);
+        }
+        /* No new feedback: both the stored integral and the cached trim matter. */
+        update_wheel_commands(1020U,1U);
+        for (unsigned i=0;i<4;i++) {
+            int s=d*sign[i];
+            assert(wheel_pid[i].integral*s==(i==3?-4.f:0.f));
+            assert(command_rpm_x10[i]*s<=800 && command_rpm_x10[i]*s>=736);
+            rpm_stamp[i]=1040U;
+            target_rpm_x10[i]=(int16_t)(s*700);
+        }
+        update_wheel_commands(1040U,1U);
+        for (unsigned i=0;i<4;i++)
+            assert(command_rpm_x10[i]*d*sign[i]<=700);
+    }
+}
+
 int main(void)
 {
+    test_release_braking_trim();
+    test_segment_synchronization();
+    for (int sign=-1;sign<=1;sign+=2) {
+        reset_controller();
+        for (int i=0;i<12;i++) set_segment_velocity(0.f,0.f,sign*60.f,0.f,0.f);
+        int16_t yaw[4];
+        memcpy(yaw,target_rpm_x10,sizeof(yaw));
+        set_body_velocity(0.f,0.f,sign*60.f);
+        for (int i=0;i<4;i++) {
+            float ratio=(float)yaw[i]/target_rpm_x10[i];
+            assert(ratio>=.928f && ratio<=1.072f);
+            assert(i<2 ? ratio<1.f : ratio>1.f);
+        }
+        for (int i=0;i<12;i++) set_segment_velocity(0.f,0.f,sign*60.f,.075f,-.075f);
+        for (int i=0;i<2;i++) {
+            float before=fabsf((float)yaw[i])+fabsf((float)yaw[i+2]);
+            float after=fabsf((float)target_rpm_x10[i])+fabsf((float)target_rpm_x10[i+2]);
+            assert(fabsf(before-after)<=2.f);
+            assert((fabsf((float)target_rpm_x10[i])>fabsf((float)yaw[i]))==(i==0));
+        }
+        for (int i=0;i<12;i++) set_segment_velocity(80.f,0.f,sign*20.f,.075f,-.075f);
+        memcpy(yaw,target_rpm_x10,sizeof(yaw));
+        set_body_velocity(80.f,0.f,sign*20.f);
+        assert(!memcmp(yaw,target_rpm_x10,sizeof(yaw)));
+    }
+    test_filtered_trim();
+    test_wheel_zero_and_reversal();
     test_target_ramp_and_pid();
     test_zero_target_ramps_down();
     test_explicit_stop();
-    puts("PASS chassis target ramp, PID correction, stale-feedback hold and explicit stop");
+    puts("PASS chassis ramp, PID, zero crossing, repeated feedback and explicit stop");
     return 0;
 }

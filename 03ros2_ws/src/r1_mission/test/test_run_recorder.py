@@ -1,4 +1,5 @@
 import csv
+import pytest
 import json
 import math
 from pathlib import Path
@@ -225,3 +226,115 @@ def test_cte_and_downsample_helpers():
 
     snap = load_config_snapshot(mission_file="", nav2_file="", base_file="")
     assert snap == {}
+
+
+def test_error_run_keeps_ros_scalar_frames(tmp_path):
+    import pytest
+    np = pytest.importorskip('numpy')
+    rec = RunRecorder(log_dir=str(tmp_path))
+    rec.start_run(start_zone=1, controller_mode='ops', total_checkpoints=1)
+    metrics = _sample_metrics()
+    metrics['braking_frames'] = [dict(board_velocity=[np.float32(.125), np.float32(-.0625), np.float32(1)],
+                                      tick_ms=np.uint32(456), predicted_mm=[np.float32(19.7)])]
+    rec.record_leg(index=0, stage='RAW_PICK_1', name='arc', target_pose=Pose(0., 0., 0.),
+                   metrics=metrics, ok=False)
+    rec.finish_run(status='ERROR', error_message='insufficient clearance')
+    data = json.loads((tmp_path / 'latest_run.json').read_text(encoding='utf-8'))
+    frame = data['legs'][0]['braking_frames'][0]
+    assert frame['board_velocity'] == [.125, -.0625, 1.]
+    assert frame['tick_ms'] == 456
+    assert frame['predicted_mm'] == pytest.approx([19.7])
+
+
+def test_ops_phase_and_full_runtime_snapshot_survive_recording(tmp_path):
+    rec = RunRecorder(log_dir=str(tmp_path))
+    config = {"mission_node": {"corridor_controller": "ops"},
+              "r1_base": {"command_yaw_sign": 0.78, "ops_yaw_offset_deg": 90.0}}
+    rec.start_run(start_zone=1, controller_mode="ops", total_checkpoints=1)
+    rec.set_config_snapshot(config)
+    metrics = _sample_metrics()
+    metrics["phase_s"] = {"pivot": 0.25, "ops": 1.23456, "dock": 0.5}
+    rec.record_leg(index=0, stage="RETURN_TO_START", name="return",
+                   target_pose=Pose(0.0, 0.0, 0.0), metrics=metrics, ok=True)
+    rec.finish_run(status="COMPLETED")
+    data = json.loads((tmp_path / "latest_run.json").read_text(encoding="utf-8"))
+    assert data["summary"]["controller_mode"] == "ops"
+    assert data["config_snapshot"] == config
+    assert data["legs"][0]["phase_s"]["ops"] == 1.235
+    assert data["legs"][0]["phase_s"]["mppi"] == 0.0
+
+
+def test_config_snapshot_records_command_yaw_and_ops_axes(tmp_path):
+    base_file = tmp_path / "base.yaml"
+    values = {"command_y_sign": -1.45, "command_yaw_sign": 0.78,
+              "ops_x_sign": -1.0, "ops_y_sign": -1.0,
+              "ops_yaw_sign": 1.0, "ops_yaw_offset_deg": 90.0,
+              "odom_x_offset_m": 0.01, "odom_y_offset_m": 0.02}
+    base_file.write_text(json.dumps({"r1_base": {"ros__parameters": values}}),
+                         encoding="utf-8")
+    snapshot = load_config_snapshot(base_file=str(base_file))
+    assert snapshot["r1_base"] == values
+
+
+def test_config_snapshot_keeps_smoother_timing_and_feedback_fallback(tmp_path):
+    nav2_file = tmp_path / "nav2.yaml"
+    values = {
+        "max_velocity": [0.52, 0.10, 1.15], "min_velocity": [-0.30, -0.10, -1.15],
+        "max_accel": [0.50, 0.25, 1.75], "max_decel": [-0.65, -0.25, -2.0],
+        "smoothing_frequency": 20.0, "deadband_velocity": [0.005, 0.005, 0.01],
+        "feedback": "OPEN_LOOP", "velocity_timeout": 0.25,
+    }
+    nav2_file.write_text(json.dumps({"velocity_smoother": {"ros__parameters": values}}), encoding="utf-8")
+    snapshot = load_config_snapshot(nav2_file=str(nav2_file))
+    assert snapshot["nav2"]["velocity_smoother"] == values
+
+
+@pytest.mark.parametrize("wall, expected", [(59.5, True), (60.0001, False)])
+def test_full_map_includes_dwell_setup_and_recorded_poll_gap(tmp_path, monkeypatch, wall, expected):
+    now = [100.0]
+    monkeypatch.setattr("r1_mission.run_recorder.time.monotonic", lambda: now[0])
+    rec = RunRecorder(log_dir=str(tmp_path))
+    rec.start_run(start_zone=2, controller_mode="ops", total_checkpoints=8)
+    for i in range(8):
+        rec.record_leg(index=i, stage="RETURN_TO_START" if i == 7 else "checkpoint",
+                       name=str(i), target_pose=Pose(0., 0., 0.),
+                       metrics=dict(_sample_metrics(duration_s=6.), executor="f429", max_poll_gap_ms=22.1),
+                       ok=True, dwell_s=1.)
+    now[0] += wall
+    rec.finish_run(status="COMPLETED")
+    data = json.loads((tmp_path / "latest_run.json").read_text(encoding="utf-8"))
+    assert data["summary"]["eight_stop_wall_60s_met"] is expected
+    assert data["legs"][-1]["max_poll_gap_ms"] == 22.1
+    assert data["legs"][-1]["executor"] == "f429"
+
+
+def test_route_time_target_excludes_workcell_wait_and_counts_setup(tmp_path, monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr("r1_mission.run_recorder.time.monotonic", lambda: now[0])
+    rec = RunRecorder(log_dir=str(tmp_path))
+    for status, drive_s, setup_s, ok, expected in (
+        ("COMPLETED", 55.0, 4.0, True, True),
+        ("COMPLETED", 55.0, 6.0, True, False),
+        ("ERROR", 15.0, 5.0, False, False),
+        ("COMPLETED", 15.0, 5.0, False, False),
+    ):
+        rec.start_run(start_zone=1, controller_mode="ops", total_checkpoints=1)
+        rec.record_navigation_setup_duration(setup_s)
+        for invalid in (-1.0, math.inf, math.nan):
+            rec.record_navigation_setup_duration(invalid)
+        rec.record_leg(index=0, stage="RETURN_TO_START", name="return",
+                       target_pose=Pose(0.0, 0.0, 0.0),
+                       metrics=_sample_metrics(duration_s=drive_s), ok=ok,
+                       dwell_s=10.0)
+        now[0] += drive_s + setup_s + 100.0
+        rec.finish_run(status=status)
+        summary = json.loads((tmp_path / "latest_run.json").read_text(encoding="utf-8"))["summary"]
+        assert summary["route_time_target_s"] == 60.0
+        assert summary["route_time_target_basis"] == "navigation_duration_s"
+        assert summary["navigation_duration_s"] == drive_s + setup_s
+        assert summary["navigation_setup_duration_s"] == setup_s
+        assert summary["driving_duration_s"] == drive_s
+        assert summary["total_duration_s"] > 100.0
+        assert summary["route_time_target_met"] is expected
+        rec.record_navigation_setup_duration(1000.0)
+        assert rec._navigation_setup_duration_s == setup_s

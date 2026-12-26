@@ -73,7 +73,13 @@ function drawCompetitionField(canvas, field, plan, status, selectedZone) {
     }
   }
   box(stations.qr.rect, "#30455d", "#26384e");
-  const qrLabel = point(middle,0);
+  for (const o of field.obstacles || []) {
+    if (!o.enabled) continue;
+    const {x_mm:x, y_mm:y, width_mm:w, height_mm:h} = o;
+    if (o.shape === "circle") circle(...point(x,y), o.diameter_mm*scale/2,"#bd313e","#53131b");
+    else box([x-w/2,y-h/2,x+w/2,y+h/2],"#bd313e","#53131b");
+  }
+  const qrLabel = point((stations.qr.rect[0]+stations.qr.rect[2])/2,0);
   label("二维码板", qrLabel[0], qrLabel[1] + 13);
   const storageLabel = point(middle,fieldSize);
   label("暂存区", storageLabel[0], storageLabel[1] - 12);

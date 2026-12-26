@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 #include "nav/nav_track.h"
+#include "nav/segment_route.h"
 
 /* UART4 is the competition controller; USART1 is the PC debug port. */
 enum {
@@ -12,7 +13,7 @@ enum {
     RK_LINK_SOURCE_COUNT = 2
 };
 
-/* Manual commissioning velocity only. Automatic motion uses nav_track. */
+/* Velocity mode for manual, visual and conventional OPS motion. */
 typedef struct {
     int32_t vx_mm_s, vy_mm_s, yaw_mdeg_s;
     uint32_t stream_generation;
@@ -49,6 +50,7 @@ typedef struct
     int16_t odom_dbg_vy_mm;
     int16_t odom_dbg_dyaw_cdeg;
     nav_snapshot_t route;
+    route_report_t segments;
 } rk_chassis_status_t;
 
 /* 链路统计（诊断用，部分字段随状态帧上报） */
@@ -72,6 +74,8 @@ void rk_link_poll(void);
 /* ChassisTask owns navigation; RX only validates frames and queues messages. */
 void rk_link_service_nav(uint8_t stationary, uint8_t allow_start, uint32_t now);
 void rk_link_set_nav_active(uint8_t active);
+void rk_link_service_segments(uint8_t stationary, uint8_t allowed);
+uint8_t rk_link_segments_current(void);
 void rk_link_set_chassis_motion_allowed(uint8_t allowed);
 uint8_t rk_link_get_command(rk_velocity_command_t *command, uint32_t now_ms);
 /* A stop or a new motion invalidates the lease, even if a heartbeat follows it. */
@@ -91,5 +95,6 @@ void rk_link_uart_rx_event(uint16_t size);
 void rk_link_uart_error(void);       /* 串口错误：置恢复标志，由 poll 兜底恢复 */
 void rk_link_debug_uart_rx_event(uint16_t size);
 void rk_link_debug_uart_error(void);
+void rk_link_rx_aborted(uint8_t source);
 
 #endif /* RK_LINK_H */

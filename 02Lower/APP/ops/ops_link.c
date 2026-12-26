@@ -1,4 +1,5 @@
 #include "ops/ops_link.h"
+#include "system/uart_abort.h"
 #include "config/config_app.h"
 #include "usart.h"
 #include <math.h>
@@ -93,6 +94,7 @@ static volatile uint8_t reset_request;
 static volatile float ops_pos_scale = 1.0f;  /* OPS 距离比例（实测标定：真实/OPS），运行时可调 */   /* 握手失败后的重试时刻（自动恢复用） */
 static uint32_t recover_attempt_ms;
 static uint8_t recover_attempted;
+static uart_abort_t ops_rx_abort, ops_tx_abort;
 static uint8_t tx_buffer[48];
 static volatile uint8_t tx_active, tx_done, tx_recover_pending;
 static uint8_t tx_kind, tx_waiting;
@@ -238,6 +240,8 @@ static void parse_pose(uint32_t received_ms)
     /* 距离比例：把 OPS 读数换算成真实 mm */
     scaled_x = x * ops_pos_scale;
     scaled_y = y * ops_pos_scale;
+    latest.raw_x_mm = x;
+    latest.raw_y_mm = y;
 #if OPS_COORD_USE_DISPLAY
     latest.x_mm = scaled_y;
     latest.y_mm = scaled_x;
@@ -435,10 +439,14 @@ static void recover_rx(uint32_t now)
     uint32_t irq;
     HAL_StatusTypeDef result;
     if (rx_recover_pending == 0U) return;
-    if (recover_attempted != 0U && (uint32_t)(now - recover_attempt_ms) < OPS_BOOT_RETRY_MS) return;
-    recover_attempted = 1U;
-    recover_attempt_ms = now;
-    if (HAL_UART_AbortReceive(&huart2) != HAL_OK) return;
+    if (!ops_rx_abort.pending) {
+        if (recover_attempted != 0U &&
+            (uint32_t)(now - recover_attempt_ms) < OPS_BOOT_RETRY_MS) return;
+        recover_attempted = 1U;
+        recover_attempt_ms = now;
+    }
+    if (uart_abort_step(&ops_rx_abort, &huart2, HAL_UART_AbortReceive_IT,
+                        now, OPS_TX_TIMEOUT_MS) != HAL_OK) return;
     irq = __get_PRIMASK();
     __disable_irq();
     rx_head = rx_tail = dma_position = 0U;
@@ -476,7 +484,8 @@ static void service_tx(uint32_t now)
     uint8_t recover_start = 0U;
     if (tx_recover_pending != 0U)
     {
-        if (HAL_UART_AbortTransmit(&huart2) != HAL_OK) return;
+        if (uart_abort_step(&ops_tx_abort, &huart2, HAL_UART_AbortTransmit_IT,
+                            now, OPS_TX_TIMEOUT_MS) != HAL_OK) return;
         tx_active = tx_done = tx_waiting = tx_recover_pending = 0U;
         tx_kind = TX_NONE;
     }
@@ -575,6 +584,7 @@ void ops_link_init(void)
     start_sent = 0U;
     boot_started_ms = status_attempt_ms = now;
     recover_attempted = 0U;
+    ops_rx_abort = ops_tx_abort = (uart_abort_t){0};
     reset_request = 0U;
     tx_active = tx_done = tx_recover_pending = tx_waiting = 0U;
     tx_kind = TX_NONE;
@@ -624,6 +634,9 @@ void ops_link_tx_complete(void)
 {
     if (tx_active != 0U) tx_done = 1U;
 }
+
+void ops_link_tx_aborted(void) { ops_tx_abort.completed = 1U; }
+void ops_link_rx_aborted(void) { ops_rx_abort.completed = 1U; }
 
 void ops_link_poll(void)
 {

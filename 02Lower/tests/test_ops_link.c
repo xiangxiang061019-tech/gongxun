@@ -34,10 +34,20 @@ HAL_StatusTypeDef HAL_UART_Transmit_DMA(UART_HandleTypeDef *u, uint8_t *b, uint1
     }
     return tx_result;
 }
-HAL_StatusTypeDef HAL_UART_AbortReceive(UART_HandleTypeDef *u)
-{ CHECK(u == &huart2); abort_rx_count++; return abort_rx_result; }
-HAL_StatusTypeDef HAL_UART_AbortTransmit(UART_HandleTypeDef *u)
-{ CHECK(u == &huart2); abort_tx_count++; return abort_tx_result; }
+HAL_StatusTypeDef HAL_UART_AbortReceive_IT(UART_HandleTypeDef *u)
+{
+    CHECK(u == &huart2);
+    abort_rx_count++;
+    if (abort_rx_result == HAL_OK) ops_link_rx_aborted();
+    return abort_rx_result;
+}
+HAL_StatusTypeDef HAL_UART_AbortTransmit_IT(UART_HandleTypeDef *u)
+{
+    CHECK(u == &huart2);
+    abort_tx_count++;
+    if (abort_tx_result == HAL_OK) ops_link_tx_aborted();
+    return abort_tx_result;
+}
 
 static uint8_t checksum(const char *s)
 {
@@ -350,8 +360,34 @@ static void test_ops_forwarding(void)
     puts("PASS OPS forwarding preserves consecutive pose sequences and command pass-through");
 }
 
+static void test_dma_arrival_time(void)
+{
+    boot_at(1000U);
+    fresh(1U);
+    tick=1016U;
+    pose(2U);
+    tick=1022U;
+    ops_link_rx_event(rx_write); /* duplicate IDLE after HT */
+    ops_link_poll();
+    CHECK(snapshot().last_pose_ms==1016U && snapshot().sequence==2U);
+    char buf[150];
+    const char *one="X=1.0,Y=0.0,A=0.0,N=3", *two="X=2.0,Y=0.0,A=0.0,N=4";
+    snprintf(buf,sizeof(buf),"%s,C=%03u\r\n%s,C=%03u\r\n",one,
+             (unsigned)checksum(one),two,(unsigned)checksum(two));
+    tick=1060U;
+    feed(buf); /* one idle event may cover more than one completed line */
+    tick=1069U;
+    ops_link_poll();
+    CHECK(snapshot().sequence==4U && snapshot().last_pose_ms==1060U);
+    tick=1073U;
+    pose(4U);
+    ops_link_poll();
+    CHECK(snapshot().last_pose_ms==1060U);
+}
+
 int main(void)
 {
+    test_dma_arrival_time();
     test_boot_and_health(); test_parser(); test_dma_and_recovery(); test_tx_and_time_wrap(); test_brief_health_loss();
     test_start_gate_and_snapshot_clock(); test_aligned_ops_pose_fault(); test_ops_forwarding();
     printf("PASS ops_link: %lu checks\n", (unsigned long)checks); return 0;

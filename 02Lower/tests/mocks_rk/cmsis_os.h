@@ -26,9 +26,11 @@ static inline uint32_t osThreadFlagsClear(uint32_t flags) { return flags; }
 #define osFlagsErrorTimeout 0xFFFFFFFEU
 static inline uint32_t osThreadFlagsWait(uint32_t flags, uint32_t options, uint32_t timeout)
 { (void)options; (void)timeout; return flags; }
-#ifdef TEST_RK_DMA_QUEUE
+#if defined(TEST_RK_DMA_QUEUE) || defined(TEST_BUS_DMA)
 osMessageQueueId_t osMessageQueueNew(uint32_t count, uint32_t size, const void *attr);
 uint32_t osMessageQueueGetSpace(osMessageQueueId_t id);
+uint32_t osMessageQueueGetCount(osMessageQueueId_t id);
+int osMessageQueueReset(osMessageQueueId_t id);
 int osMessageQueueGet(osMessageQueueId_t id, void *item, uint8_t *priority, uint32_t timeout);
 #else
 static inline osMessageQueueId_t osMessageQueueNew(uint32_t count, uint32_t size, const void *attr)
@@ -37,6 +39,7 @@ static inline uint32_t osMessageQueueGetSpace(osMessageQueueId_t id) { (void)id;
 static inline uint32_t osMessageQueueGetCount(osMessageQueueId_t id) { (void)id; return 0U; }
 static inline int osMessageQueueGet(osMessageQueueId_t id, void *item, uint8_t *priority, uint32_t timeout)
 { (void)id; (void)item; (void)priority; (void)timeout; return osError; }
+static inline int osMessageQueueReset(osMessageQueueId_t id) { (void)id; return osOK; }
 #endif
 int osMessageQueuePut(osMessageQueueId_t id, const void *item, uint8_t priority, uint32_t timeout);
 

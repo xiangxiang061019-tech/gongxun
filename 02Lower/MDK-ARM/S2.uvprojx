@@ -762,6 +762,11 @@
               <FileType>1</FileType>
               <FilePath>..\APP\arm\arm_control.c</FilePath>
             </File>
+            <File>
+              <FileName>arm_scurve.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\APP\arm\arm_scurve.c</FilePath>
+            </File>
           </Files>
         </Group>
         <Group>
@@ -797,6 +802,16 @@
         <Group>
           <GroupName>APP/nav</GroupName>
           <Files>
+            <File>
+              <FileName>ops_segment.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>../APP/nav/ops_segment.c</FilePath>
+            </File>
+            <File>
+              <FileName>segment_route.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>../APP/nav/segment_route.c</FilePath>
+            </File>
             <File>
               <FileName>nav_track.c</FileName>
               <FileType>1</FileType>

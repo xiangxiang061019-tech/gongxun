@@ -16,6 +16,8 @@ typedef struct
     uint8_t valid;
     uint8_t ready;
     uint8_t yaw_rate_valid;
+    /* Same unscaled samples as the text stream used by r1_base. */
+    float raw_x_mm, raw_y_mm;
 } ops_pose_t;
 
 /* Call init once after USART2 + its circular RX/normal TX DMA are configured.
@@ -29,6 +31,8 @@ void ops_link_request_reset(void);
 void ops_link_rx_event(uint16_t size);
 void ops_link_uart_error(void);
 void ops_link_tx_complete(void);
+void ops_link_tx_aborted(void);
+void ops_link_rx_aborted(void);
 /* Safe task-to-task copy. now is re-sampled under PRIMASK to avoid a caller's
  * older tick preceding a newer snapshot. valid requires pose + RUNNING/IMU=1 STATUS freshness.
  * Display coordinates default to X=OPS raw Y, Y=OPS raw X. Yaw stays raw. */

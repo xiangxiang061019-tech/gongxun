@@ -30,6 +30,8 @@ def main():
     lib.test_board_debug_tx.restype = C.c_uint16
     lib.test_board_command_vx.argtypes = [C.c_uint32]
     lib.test_board_command_vx.restype = C.c_int32
+    lib.test_board_uart_error.argtypes = []
+    lib.test_board_tx_regression.argtypes = []
     lib.test_board_send_ops_text.argtypes = [C.c_char_p, C.c_uint8]
     lib.test_board_gripper_cal_state.argtypes = []
     lib.test_board_gripper_cal_state.restype = C.c_uint32
@@ -122,8 +124,27 @@ def main():
     send(R.build_velocity_frame(1, 120, 0, 0, True, False), debug=False)
     assert lib.test_board_command_vx(1000) == 80
 
-    send(R.build_velocity_frame(2, 0, 0, 0, False, False), debug=True)
+    # A rejected request from the other port cannot latch the owner off.
+    send(R.build_velocity_frame(2, 90, 0, 0, True, False), debug=True)
+    assert lib.test_board_command_vx(1000) == 90
+    send(R.build_velocity_frame(2, 0, 0, 0, True, False), debug=False)
+    assert lib.test_board_command_vx(1000) == 90
+    send(R.build_velocity_frame(3, 0, 0, 0, False, False), debug=True)
     assert lib.test_board_command_vx(1000) == 0x7FFFFFFF
+
+    send(R.build_velocity_frame(3, 120, 0, 0, True, False))
+    lib.test_board_uart_error()
+    assert lib.test_board_command_vx(1020) == 120
+    lib.test_board_poll()
+    assert lib.test_board_command_vx(1120) == 120
+    assert lib.test_board_command_vx(1201) == 0x7FFFFFFF
+    send(R.build_velocity_frame(4, 140, 0, 0, True, False))
+    assert lib.test_board_command_vx(1201) == 140
+    lib.test_board_tx_regression()
+    lib.test_board_init()
+    send(R.build_frame(R.MSG_ARM_CMD, 1, struct.pack('<BBxxiHHI', 29, 2, 5000, 0, 0, 0)))
+    assert lib.test_last_gate() == 5000
+    print("PASS UART ARM_CMD op=29 axis=2 target_cmm=5000 and 0x86 Z/R CRC + gate echo")
 
     print(
         'PASS dual UART receive, independent sequence, ACK demux, '

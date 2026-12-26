@@ -31,7 +31,7 @@
 ════════════════════════════════════════════════════════════════════
 算法步骤（与原实现一一对应）
 ════════════════════════════════════════════════════════════════════
- 1. 灰度 → GaussianBlur(5,5,1.2) → Canny(60,160)
+ 1. 灰度 → GaussianBlur(5,5,1.2) → 配置 Canny（默认 60/160），缺环或低置信时先尝试 CLAHE 35/100，再按需尝试原灰度 20/60
  2. findContours(RETR_LIST, CHAIN_APPROX_NONE)，点数 < 40 丢掉
  3. 每条轮廓 fitEllipse → 短轴 < 25px / 长轴 > 320px / 短长比 < 0.25 丢掉
  4. 圆心距离 ≤ 22px 的椭圆并查集聚类（同靶的多圈落进同一类）
@@ -287,6 +287,20 @@ def _validate_cfg(cfg: RingCfg) -> None:
         raise ValueError('透视比例范围无效')
     if len(cfg.image_to_station_affine) not in (0, 2):
         raise ValueError('image_to_station_affine 必须是 2x2 或空')
+    if cfg.reference_centers_px and not np.isfinite(cfg.reference_centers_px).all():
+        raise ValueError("圆环基准像素非有限数，请重标")
+    if cfg.image_to_station_affine:
+        a = np.asarray(cfg.image_to_station_affine, dtype=float)
+        matrices = [a]
+        if cfg.chassis_image_to_motion is not None:
+            m = np.asarray(cfg.chassis_image_to_motion)
+            if not np.isfinite(m).all() or not abs(np.linalg.det(m)) > 1e-8:
+                raise ValueError("三环底盘矩阵奇异，请重标")
+            matrices.append(m[:2, :2] @ a)
+        for matrix in matrices:
+            if not np.isfinite(matrix).all() or not all(
+                    .10-1e-7 <= x <= .80+1e-7 for x in np.linalg.svd(matrix, compute_uv=False)):
+                raise ValueError("三环尺度超出 0.10–0.80 mm/px，请重标")
     if cfg.roi_margin_px < 0 or cfg.roi_fallback_after_failures < 1:
         raise ValueError('ROI 跟踪配置无效')
 
@@ -365,11 +379,24 @@ def _union_find(parent, index):
     return index
 
 
-def _extract_observations(image, cfg: RingCfg, k: float):
-    """Canny + 全部轮廓的椭圆拟合（带几何过滤）。"""
+def _blur(image):
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-    blurred = cv2.GaussianBlur(gray, (5, 5), 1.2)
+    return cv2.GaussianBlur(gray, (5, 5), 1.2)
+
+
+def _extract_observations(image, cfg: RingCfg, k: float, *, weak=False):
+    """Canny + 全部轮廓的椭圆拟合（带几何过滤）。"""
+    blurred = _blur(image) if image.ndim == 3 else image
     edges = cv2.Canny(blurred, cfg.canny_low, cfg.canny_high)
+    # Uniform sensor noise can produce 15k+ contours before any ellipse
+    # test. Preserve locally busy fields with quiet paper/background tiles.
+    density = cv2.countNonZero(edges) / edges.size
+    if weak and density > .12:
+        return []
+    if density > .08:
+        tiles = cv2.resize(edges, (16, 9), interpolation=cv2.INTER_AREA)
+        if np.count_nonzero(tiles > 15) >= .95 * tiles.size:
+            return []
     contours, _ = cv2.findContours(edges, cv2.RETR_LIST,
                                    cv2.CHAIN_APPROX_NONE)
     min_minor = cfg.min_minor_axis_px * k
@@ -394,10 +421,13 @@ def _cluster_observations(observations, cfg: RingCfg, k: float):
     """圆心相近的椭圆并成一类 → 同心靶候选。"""
     parent = list(range(len(observations)))
     radius = cfg.center_cluster_radius_px * k
-    for first in range(len(observations)):
+    # Same pair order and Euclidean radius. Avoid creating one numpy array
+    # and dispatching linalg.norm for each possible pair of ellipse centres.
+    xy = [(float(o.center[0]), float(o.center[1])) for o in observations]
+    for first, (x, y) in enumerate(xy):
         for second in range(first):
-            if np.linalg.norm(observations[first].center
-                              - observations[second].center) <= radius:
+            u, v = xy[second]
+            if abs(x - u) <= radius and math.hypot(x - u, y - v) <= radius:
                 a = _union_find(parent, first)
                 b = _union_find(parent, second)
                 if a != b:
@@ -447,7 +477,7 @@ def _select_triple(candidates, image_width, cfg: RingCfg):
         line = points[third] - points[first]
         offset = points[middle] - points[first]
         fraction = float(np.dot(offset, line) / (span * span))
-        perpendicular = abs(float(np.cross(line, offset))) / span
+        perpendicular = abs(float(line[0]*offset[1]-line[1]*offset[0])) / span
         collinearity = perpendicular / span
         if not 0.2 < fraction < 0.8:
             continue
@@ -455,7 +485,8 @@ def _select_triple(candidates, image_width, cfg: RingCfg):
             continue
 
         ends = [triple[first], triple[third]]
-        ring1, ring3 = sorted(ends, key=lambda i: i.center[0],
+        axis = 1 if abs(line[0]) < .05*abs(line[1]) else 0
+        ring1, ring3 = sorted(ends, key=lambda i: i.center[axis],
                               reverse=cfg.ring1_side == 'right')
         ordered = (ring1, triple[middle], ring3)
         s12 = float(np.linalg.norm(ordered[1].center - ordered[0].center))
@@ -478,13 +509,38 @@ def _select_triple(candidates, image_width, cfg: RingCfg):
     return best
 
 
-def _raw_detection(image, cfg: RingCfg, k: float):
+def _partial_middle(candidates, cfg):
+    # Never label a side ring as the centre. A single qualified concentric
+    # cluster must lie strictly inside half of the calibrated pitch.
+    if not cfg.calibrated or not 1 <= len(candidates) <= 2:
+        return None
+    left, mid, right = cfg.reference_centers_px
+    pitch = math.dist(left, right)/2.
+    near = [c for c in candidates if math.dist(c.center, mid) < .46*pitch
+            and .32*pitch < c.diameter_px < .85*pitch
+            and c.bands >= 4 and c.support >= 5]
+    if len(near) != 1:
+        return None
+    item = near[0]
+    return RingObs(float(item.center[0]), float(item.center[1]),
+                   float(item.ellipse.axes[0]), float(item.ellipse.axes[1]),
+                   float(item.ellipse.angle_deg), float(item.diameter_px),
+                   int(item.support), int(item.bands))
+
+
+def _raw_detection(image, cfg: RingCfg, k: float, partial=None, *, weak=False):
     """一张图 → 原始几何观测（未做稳定判定）。返回 None 表示没找到三环。"""
-    observations = _extract_observations(image, cfg, k)
+    observations = _extract_observations(image, cfg, k, weak=weak)
+    if weak and len(observations) > 192:  # bound the quadratic clustering pass
+        return None
     if not observations:
         return None
     candidates = _cluster_observations(observations, cfg, k)
     if len(candidates) < 3:
+        if partial is not None:
+            item = _partial_middle(candidates, cfg)
+            if item is not None:
+                partial.append(item)
         return None
     selection = _select_triple(candidates, image.shape[1], cfg)
     if selection is None:
@@ -535,6 +591,37 @@ def _raw_detection(image, cfg: RingCfg, k: float):
     }
 
 
+def _adaptive_detection(image, cfg: RingCfg, k: float, partial=None):
+    """At most one triple per exposure, with independent contour support."""
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    blurred = cv2.GaussianBlur(gray, (5, 5), 1.2)
+    if cfg.canny_high <= 60:
+        # An explicitly weak first pass must not authorize partial motion either.
+        return _raw_detection(blurred, cfg, k, weak=True)
+    primary = _raw_detection(blurred, cfg, k, partial)
+    if primary is not None and primary['confidence'] >= cfg.minimum_confidence:
+        return primary
+
+    # Use the same 6 x 4 layout on the full station and its tracking crop.
+    # Keep this object local: an HTTP preview may run concurrently.
+    # A constant frame has no edge information for either retry.
+    lo, hi, _, _ = cv2.minMaxLoc(gray)
+    if lo == hi:
+        return primary
+    equalized = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(6, 4)).apply(gray)
+    enhanced = cv2.GaussianBlur(equalized, (5, 5), 1.2)
+    for source, low, high in ((enhanced, 35, 100), (blurred, min(20, cfg.canny_low), 60)):
+        # Weak passes never supply partial movement cues. Reuse all the
+        # clutter limits and check the full quality gate before selection.
+        trial = replace(cfg, canny_low=low, canny_high=high)
+        hit = _raw_detection(source, trial, k, weak=True)
+        if (hit is not None and hit['confidence'] >= cfg.minimum_confidence
+                and hit['residual'] <= cfg.maximum_affine_residual
+                and cfg.perspective_ratio_range[0] <= hit['perspective'] <= cfg.perspective_ratio_range[1]):
+            return hit
+    return primary
+
+
 def _normalize_angle(angle):
     return (float(angle) + 180.0) % 360.0 - 180.0
 
@@ -555,7 +642,11 @@ class RingStationDetector:
     """
 
     def __init__(self, cfg: RingCfg):
-        self.cfg = cfg
+        # Respect tighter on-site limits. A loose JSON override cannot relax
+        # the hard acceptance gates for either the main pass or a recovery.
+        self.cfg = replace(cfg, minimum_confidence=max(.90, cfg.minimum_confidence),
+                           maximum_center_jitter_px=min(1.5, cfg.maximum_center_jitter_px),
+                           maximum_affine_residual=min(.35, cfg.maximum_affine_residual))
         self._samples = deque(maxlen=max(2, cfg.stable_frame_count))
         self._roi = None
         self._roi_failures = 0
@@ -589,9 +680,9 @@ class RingStationDetector:
 
     def _find(self, frame):
         if self._roi is None:
-            return _raw_detection(frame, self.cfg, self._k), 'full'
+            return _adaptive_detection(frame, self.cfg, self._k, self._partial), 'full'
         x0, y0, x1, y1 = self._roi
-        raw = _raw_detection(frame[y0:y1, x0:x1], self.cfg, self._k)
+        raw = _adaptive_detection(frame[y0:y1, x0:x1], self.cfg, self._k)
         raw = self._offset(raw, x0, y0)
         if raw is not None:
             self._roi_failures = 0
@@ -600,7 +691,7 @@ class RingStationDetector:
         if self._roi_failures < self.cfg.roi_fallback_after_failures:
             return None, 'roi'
         self._roi_failures = 0
-        return _raw_detection(frame, self.cfg, self._k), 'full_fallback'
+        return _adaptive_detection(frame, self.cfg, self._k, self._partial), 'full_fallback'
 
     def detect(self, frame) -> RingResult:
         """检测一帧。frame 为 BGR 原图（原图像素）。"""
@@ -611,10 +702,16 @@ class RingStationDetector:
         k = float(frame.shape[1]) / float(self.cfg.ref_width)
         self._k = k if k > 0 else 1.0
 
+        self._partial = []
         raw, scope = self._find(frame)
         elapsed = (time.perf_counter() - started) * 1000.0
         if raw is None:
             self._samples.clear()
+            if self._partial:
+                self._roi = None
+                return RingResult(process_ms=elapsed, scope="partial", detected=False,
+                                  calibrated=True, rings=tuple(self._partial),
+                                  detail="仅有中环候选，只允许一次沿车道恢复视野")
             return RingResult(process_ms=elapsed, scope=scope,
                               calibrated=self.cfg.calibrated,
                               detail='没有找到满足几何约束的三个圆环')

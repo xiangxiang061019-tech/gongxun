@@ -19,6 +19,7 @@ class LatticeLeg:
     approach: Pose
     goal: Pose
     alignment: tuple[Pose, ...]
+    center_axes: tuple[float, float] | None = None
 
     def poses(self):
         points = [self.start]
@@ -49,7 +50,7 @@ def _station_alignment(field, approach, goal):
 
 def checked_leg(
     field, start, departure, approach, goal, points, *, radius=0.0, lattice_departure=None,
-    round_start=False
+    round_start=False, center_axes=None,
 ):
     if not points or any(not all(map(math.isfinite, point)) for point in points):
         raise ValueError("Lattice returned no valid poses")
@@ -71,13 +72,36 @@ def checked_leg(
         else:
             moves.append((a, b))
 
+    if center_axes is not None:
+        # Smac centers are displaced by half a cell; move the shared corner
+        # on both legs together so the fillet remains tangent to both lines.
+        def center(pose):
+            x, y, yaw = pose
+            cx, cy = center_axes
+            return Pose(cx if abs(x - cx) <= LATTICE_RESOLUTION else x,
+                        cy if abs(y - cy) <= LATTICE_RESOLUTION else y, yaw)
+
+        moved = [(center(a), center(b)) for a, b in moves]
+        moves = []
+        for a, b in moved:
+            forward, side = in_body(b.x - a.x, b.y - a.y, a.yaw)
+            if abs(side) > 1e-6 or forward < -1e-6:
+                raise ValueError("Centering does not preserve straight lattice geometry")
+            if forward > 1e-6:
+                moves.append((a, b))
+
     tracks = round_tracks(field, moves, radius)
     if round_start and tracks and radius:
         rounded = round_departure(field, start, tracks[0], radius)
         if rounded is not None:
             tracks = (rounded, *tracks[1:])
     leg = LatticeLeg(start, departure, tracks, approach, goal,
-                     _station_alignment(field, approach, goal))
+                     _station_alignment(field, approach, goal), center_axes)
     if any(not field.permits(a, b) for a, b in pairwise(leg.poses())):
         raise ValueError("Lattice path does not leave enough clearance for the chassis")
+    if center_axes is not None:
+        # A rejected fillet leaves two tracks separated by a stopped pivot.
+        for a, b in pairwise(tracks):
+            if not field.permits(a.poses[-1], b.poses[0], 0.025):
+                raise ValueError("No safe circular arc or stopped turn at corridor junction")
     return leg

@@ -6,10 +6,15 @@
 /* ZDT X42S, X firmware, TTL/RS485 with fixed 0x6B checksum. */
 enum {
     X42S_FRAME_END            = 0x6B,
+    X42S_READ_PHASE_CURRENT    = 0x27,
     X42S_READ_RPM             = 0x35,
     X42S_READ_POSITION        = 0x36,
     X42S_READ_STATUS          = 0x3A,
+    X42S_READ_HOMING_STATUS   = 0x3B,
     X42S_SET_MODE             = 0x46,
+    X42S_SET_HOMING_PARAMS    = 0x4C,
+    X42S_START_HOMING         = 0x9A,
+    X42S_ABORT_HOMING         = 0x9C,
     X42S_ENABLE               = 0xF3,
     X42S_VELOCITY             = 0xF6,
     X42S_TRAJECTORY_POSITION  = 0xFD,
@@ -21,6 +26,9 @@ enum {
     X42S_STOP_SIZE            = 5,
     X42S_VELOCITY_SIZE        = 9,
     X42S_POSITION_SIZE        = 16,
+    X42S_HOMING_PARAMS_SIZE   = 20,
+    X42S_START_HOMING_SIZE    = 5,
+    X42S_ABORT_HOMING_SIZE    = 4,
     X42S_SYNC_SIZE            = 4,
     X42S_POSITION_REPLY_SIZE  = 8
 };
@@ -29,6 +37,14 @@ static inline void motor_bus_put_u16(uint8_t *out, uint16_t value)
 {
     out[0] = (uint8_t)(value >> 8U);
     out[1] = (uint8_t)value;
+}
+
+static inline void motor_bus_put_u32(uint8_t *out, uint32_t value)
+{
+    out[0] = (uint8_t)(value >> 24U);
+    out[1] = (uint8_t)(value >> 16U);
+    out[2] = (uint8_t)(value >> 8U);
+    out[3] = (uint8_t)value;
 }
 
 static inline void motor_bus_velocity_frame(uint8_t frame[X42S_VELOCITY_SIZE],
@@ -73,6 +89,47 @@ static inline void motor_bus_stop_frame(uint8_t frame[X42S_STOP_SIZE], uint8_t a
     frame[4] = X42S_FRAME_END;
 }
 
+static inline void motor_bus_homing_params_frame(uint8_t frame[X42S_HOMING_PARAMS_SIZE],
+                                                 uint8_t address, uint8_t save,
+                                                 uint8_t mode, uint8_t dir,
+                                                 uint16_t vel_rpm, uint32_t timeout_ms,
+                                                 uint16_t stall_vel_rpm, uint16_t stall_ma,
+                                                 uint16_t stall_ms, uint8_t power_on_home)
+{
+    frame[0] = address;
+    frame[1] = X42S_SET_HOMING_PARAMS;
+    frame[2] = 0xAEU;
+    frame[3] = save ? 1U : 0U;
+    frame[4] = mode;
+    frame[5] = dir ? 1U : 0U;
+    motor_bus_put_u16(&frame[6], vel_rpm);
+    motor_bus_put_u32(&frame[8], timeout_ms);
+    motor_bus_put_u16(&frame[12], stall_vel_rpm);
+    motor_bus_put_u16(&frame[14], stall_ma);
+    motor_bus_put_u16(&frame[16], stall_ms);
+    frame[18] = power_on_home ? 1U : 0U;
+    frame[19] = X42S_FRAME_END;
+}
+
+static inline void motor_bus_start_homing_frame(uint8_t frame[X42S_START_HOMING_SIZE],
+                                                uint8_t address, uint8_t mode, uint8_t sync)
+{
+    frame[0] = address;
+    frame[1] = X42S_START_HOMING;
+    frame[2] = mode;
+    frame[3] = sync ? 1U : 0U;
+    frame[4] = X42S_FRAME_END;
+}
+
+static inline void motor_bus_abort_homing_frame(uint8_t frame[X42S_ABORT_HOMING_SIZE],
+                                                uint8_t address)
+{
+    frame[0] = address;
+    frame[1] = X42S_ABORT_HOMING;
+    frame[2] = 0x48U;
+    frame[3] = X42S_FRAME_END;
+}
+
 /* 0x36 is a sign byte followed by a big-endian magnitude in tenths of a degree. */
 static inline uint8_t motor_bus_decode_position(const uint8_t frame[X42S_POSITION_REPLY_SIZE],
                                                int32_t *angle_tenths)
@@ -95,13 +152,14 @@ static inline uint8_t motor_bus_reply_length(uint8_t command)
 {
     switch (command) {
     case X42S_READ_POSITION: return X42S_POSITION_REPLY_SIZE;
+    case X42S_READ_PHASE_CURRENT: return 5U;
     case X42S_READ_RPM: return 6U;
     case 0x42U: return 37U;
     case 0x1FU: return 7U;
-    case X42S_READ_STATUS: case 0x3BU:
+    case X42S_READ_STATUS: case X42S_READ_HOMING_STATUS:
     case X42S_TRAJECTORY_POSITION: case X42S_VELOCITY:
-    case X42S_SET_MODE: case X42S_ENABLE: case X42S_STOP: case X42S_SYNC:
-    case 0x0AU: case 0x0EU: case 0x9AU: case 0x9CU: case 0x84U: case 0xAEU:
+    case X42S_SET_MODE: case X42S_SET_HOMING_PARAMS: case X42S_ENABLE: case X42S_STOP: case X42S_SYNC:
+    case 0x0AU: case 0x0EU: case X42S_START_HOMING: case X42S_ABORT_HOMING: case 0x84U: case 0xAEU:
     case 0x4FU: case 0xD5U: case 0x00U:
         return 4U;
     default:

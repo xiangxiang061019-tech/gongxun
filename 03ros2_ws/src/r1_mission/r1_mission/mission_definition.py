@@ -1,12 +1,13 @@
 """Mission configuration and checkpoint sequencing without ROS dependencies."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 from pathlib import Path
 
 import yaml
 
 from .corridor_plan import CorridorNetwork
+from .ops_settings import mount_deg
 
 
 @dataclass(frozen=True)
@@ -37,12 +38,27 @@ class StartupScanPose:
     yaw_deg: float
 
 
+def ops_start(start, ops_mount_yaw_deg=0.):
+    """Only start-zone marks describe the shell. All station poses describe OPS."""
+    alpha = mount_deg(ops_mount_yaw_deg)
+    return replace(start, yaw_deg=start.yaw_deg + alpha) if alpha else start
+
+
+def ops_sequence(sequence, ops_mount_yaw_deg=0.):
+    if not ops_mount_yaw_deg:
+        return sequence
+    return tuple(ops_start(cp, ops_mount_yaw_deg) if cp.stage == "RETURN_TO_START"
+                 else cp for cp in sequence)
+
+
 def map_to_odom_yaw(
     start: StartZone,
     ops_reset_ros_yaw_deg: float,
+    ops_mount_yaw_deg: float = 0.,
 ) -> float:
     """Return the ROS map->odom yaw for a reset OPS at the start zone."""
 
+    start = ops_start(start, ops_mount_yaw_deg)
     return math.atan2(
         math.sin(
             math.radians(start.yaw_deg - ops_reset_ros_yaw_deg)

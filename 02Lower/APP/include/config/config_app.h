@@ -22,10 +22,13 @@
 /* 异步查询节拍：总线任务每隔这么久发一条查询（读请求优先于底盘反馈轮询）。
  * 512000 下一条查询+回帧约 0.4ms，10ms 节拍对总线几乎无占用。 */
 #define MOTOR_BUS_QUERY_PERIOD_MS        10U
+/* During a four-wheel stream the preload/sync train blocks queries
+ * for 20..25 ms. Leave a second slot for position and status polls. */
+#define MOTOR_BUS_DRIVE_QUERY_MS          3U
 #define MOTOR_BUS_RPM_POLL_MS            20U
 /* 发完查询后等回帧的最长时间：这期间不下发其它命令，避免回帧与命令在总线\r
  * 上撞车（驱动器从收到查询到回帧有几毫秒处理延迟，固定小窗口不够）。 */
-#define MOTOR_BUS_REPLY_TIMEOUT_MS        2U  /* 实测最大回帧延迟约 0.72ms，留 2.7 倍余量 */
+#define MOTOR_BUS_REPLY_TIMEOUT_MS        5U  /* Include the 1 ms HAL tick quantization. */
 /* 连续多少次查询无响应就判定该地址离线，转入低频探测 */
 #define MOTOR_BUS_OFFLINE_MISS_LIMIT       3U
 #define MOTOR_BUS_OFFLINE_BACKOFF_MS    1000U
@@ -73,9 +76,16 @@
 
 /* Mechanical values are intentionally centralized for calibration. */
 /* 机械参数：轮半径、半轴距(L/2)、半轮距(W/2)，单位 mm（用于麦轮逆解） */
-#define CHASSIS_WHEEL_RADIUS_MM       40.0f  /* 实测：驱动轮直径 80mm */
-#define CHASSIS_HALF_LENGTH_MM       144.0f  /* 实测自转速率标定（R=40 时 L+W≈288mm） */
-#define CHASSIS_HALF_WIDTH_MM        144.0f  /* 实测自转速率标定（R=40 时 L+W≈288mm） */
+#define CHASSIS_WHEEL_RADIUS_MM       37.5f  /* 75 mm drive wheels */
+#define CHASSIS_HALF_LENGTH_MM       144.0f
+#define CHASSIS_HALF_WIDTH_MM        144.0f
+/* Tangential m/s per 0.1 RPM. The scheduler and wheel allocator share
+ * the same travel scale and slide limits. */
+#define CHASSIS_WHEEL_MPS_PER_X10 (6.28318531f*CHASSIS_WHEEL_RADIUS_MM/600000.f)
+#define SLIDE_NOMINAL 1.45f
+#define SLIDE_WIRE_MAX .0845f
+#define SLIDE_EXIT_MAX .095f
+#define SLIDE_WHEEL_ACCEL_MPS2 .63f
 
 /* X layout: forward mm/s, left mm/s, CCW deg/s, signed wheel 0.1 RPM. */
 #define CHASSIS_GAIN_FORWARD  1.0f
@@ -85,14 +95,14 @@
 #define CHASSIS_GAIN_FR       1.0f
 #define CHASSIS_GAIN_RR       1.0f
 #define CHASSIS_GAIN_RL       1.0f
-#define CHASSIS_WHEEL_LIMIT_RPM        180U
+#define CHASSIS_WHEEL_LIMIT_RPM        280U
 /* X42S receives a compact wheel-speed command every 50 ms.  The drive keeps
  * its native velocity loop; F429 adds only a light outer speed PID. */
-#define CHASSIS_WHEEL_RAMP_RPM_S       300U
-#define CHASSIS_WHEEL_COMMAND_RAMP_RPM_S 600U
+#define CHASSIS_WHEEL_RAMP_RPM_S       540U
+#define CHASSIS_WHEEL_COMMAND_RAMP_RPM_S 1000U
 #define CHASSIS_WHEEL_COMMAND_STEP_X10 \
     ((CHASSIS_WHEEL_COMMAND_RAMP_RPM_S * CHASSIS_TASK_PERIOD_MS * 10U + 999U) / 1000U)
-#define CHASSIS_WHEEL_UPDATE_MS        50U
+#define CHASSIS_WHEEL_UPDATE_MS        30U
 #define CHASSIS_STATUS_POLL_MS        100U
 #define CHASSIS_PID_KP                 0.20f
 #define CHASSIS_PID_KI                 0.06f
@@ -143,7 +153,7 @@
 #define NAV_MAX_YAW_DEG_S              130.0f
 
 /* 轮式里程计仅用作遥测诊断 */
-#define ODOM_WHEEL_DIAMETER_MM        80.0f   /* 实测驱动轮直径 */
+#define ODOM_WHEEL_DIAMETER_MM        75.0f   /* 实测驱动轮直径 */
 #define ODOM_POS_UNITS_PER_REV      3600.0f   /* X 固件 0x36 单位 0.1° */
 #define ODOM_HALF_LW_MM              216.0f   /* 实测标定：轮式 dθ 与 OPS 90° 对齐（L+W 等效） */
 #define ODOM_YAW_SIGN                  -1.0f  /* 车体 yaw 正方向与 OPS 航向相反 */
@@ -186,6 +196,7 @@
  * 注意：串口3 与闭环步进接口是同一路 USART3，不能接舵机 */
 #define SERVO_ENABLE                      1U
 #define SERVO_ID                          1U
+#define SERVO_TRAY_ID                     2U /* 车载储料转盘总线舵机默认 ID（与夹爪共用 USART6 总线） */
 #define SERVO_BAUDRATE                1000000U /* 官方例程值；先测 1M */
 #define SERVO_POLL_PERIOD_MS              20U  /* 指令下发/解析周期 */
 #define SERVO_POSITION_POLL_MS           100U
@@ -197,13 +208,18 @@
 #define SERVO_CAL_POSITION_MAX_AGE_MS     500U
 /* ==================== 机械臂（ZDT X 固件，0.1° 位置模式） ====================
  * 轴映射（用户确认）：
- *   axis0 = 升降轴（Z），电机地址 5
- *   axis1 = X 轴（伸缩），电机地址 6
- *   （转台轴预留 axis2，地址 7）
- * 位置单位：驱动器 0.1°，换算 mm 需要 mm_per_rev（每电机转一圈的直线位移），待标定。
+ *   axis0 = 升降轴（Z），电机地址 5，20T GT2 (40.0 mm/rev)，无硬件限位 -> 碰撞回零
+ *   axis1 = X 轴（伸缩），电机地址 6，20T GT2 (40.0 mm/rev)，无硬件限位 -> 碰撞回零
+ *   axis2 = R 轴（旋转底座），电机地址 7，1:3 2GT 减速 (120.0 deg/rev)，360° 无硬限位 -> 软原点回零
+ * 位置单位：驱动器 0.1°，axis0/1 单位 mm，axis2 单位 deg（协议层统一为 0.01 mm 或 0.01 deg）。
  * 标定法：发 MOVE_ABS 10.00mm，卡尺量实际位移 L，新值 = 40.0 × L / 10.0。
  */
-#define ARM_AXIS_COUNT                    2U
+#define ARM_AXIS_COUNT                    3U
+
+#define ARM_HOME_MODE_Z_SEEK              3U /* F429 feedback, no driver homing */
+#define ARM_HOME_MODE_SOFT                0U /* 当前位置直接记为零点（不运动） */
+#define ARM_HOME_MODE_SWITCH              1U /* 实体光电/微动原点开关回零 */
+#define ARM_HOME_MODE_COLLISION           2U /* X42S 原生 0x9A mode=2 无限位碰撞/堵转回零 */
 
 /* --- axis0：升降轴（Z）--- */
 #define ARM_Z_MOTOR_ADDR                  5U
@@ -212,7 +228,7 @@
 #define ARM_Z_MIN_MM                      0.0f
 #define ARM_Z_MAX_MM                    144.7f  /* 实测行程（20T GT2：40mm/rev × 3.617 圈） */
 #define ARM_Z_SPEED_MM_S                120.0f
-#define ARM_Z_ACCEL_MM_S2               800.0f
+#define ARM_Z_ACCEL_MM_S2               320.0f
 
 /* --- axis1：X 轴（伸缩）--- */
 #define ARM_X_MOTOR_ADDR                  6U
@@ -221,7 +237,17 @@
 #define ARM_X_MIN_MM                      0.0f
 #define ARM_X_MAX_MM                    77.4f  /* 实测行程（20T GT2：40mm/rev × 1.934 圈 ≈ 77.36mm） */
 #define ARM_X_SPEED_MM_S                120.0f
-#define ARM_X_ACCEL_MM_S2               800.0f
+#define ARM_X_ACCEL_MM_S2               160.0f
+
+/* --- axis2：R 轴（旋转底座，1:3 2GT 同步带 20T:60T -> 120°/电机圈）--- */
+#define ARM_R_MOTOR_ADDR                  7U
+#define ARM_R_DIR_SIGN                      1
+#define ARM_R_DEG_PER_REV               120.0f /* 360° / 3 = 120.0°/rev */
+#define ARM_R_MIN_DEG                  -180.0f
+#define ARM_R_MAX_DEG                   360.0f
+#define ARM_R_SPEED_DEG_S               120.0f
+#define ARM_R_ACCEL_DEG_S2              100.0f
+#define ARM_R_SAFE_Z_MIN_MM              75.0f /* R 轴旋转安全联锁：Z 轴须已回零且 >= 75mm（高于行程中点 72.35mm），避开下方底板 */
 
 #define ARM_JOG_SPEED_MM_S                2.0f  /* 手动点动速度（慢） */
 #define ARM_JOG_MAX_MM                    2.0f  /* 单次点动最大行程 */
@@ -229,43 +255,71 @@
 #define ARM_POSITION_POLL_MS              200U
 #define ARM_ARRIVE_POLL_MS                 50U
 #define ARM_ARRIVE_TOL_MM                 0.20f /* 到位判定：位置与目标允许偏差 */
-/* ---- 原点开关 ----
- * Z 轴（升降）：限位开关接 PA12，高电平触发（未触发=低电平，配置内部下拉）。
- *   arm_init() 配置 PA12 数字输入和内部下拉。
- * X 轴：尚未接开关，回零 = 当前位置设为零（软原点）。 */
-#define ARM_Z_HOME_SWITCH_ENABLE           1U
+/* Z: F429 seeker. X: native collision. R: soft zero. */
+#define ARM_Z_HOME_MODE                   ARM_HOME_MODE_Z_SEEK
+#define ARM_Z_SEEK_RPM                    30
+#define ARM_Z_SEEK_ACCEL_RPM_S           120U
+#define ARM_Z_SEEK_SAMPLE_MS              30U
+#define ARM_Z_SEEK_TIMEOUT_MS          15000U
+#define ARM_Z_SEEK_RAMP_MS               250U
+#define ARM_Z_SEEK_CONTACT_MS            120U
+#define ARM_Z_SEEK_SETTLE_MS             150U
+#define ARM_Z_SEEK_BACKOFF_MS           2000U
+#define ARM_Z_HOME_SWITCH_ENABLE           0U
 #define ARM_Z_HOME_PORT                 GPIOA
 #define ARM_Z_HOME_PIN            GPIO_PIN_12
-#define ARM_Z_HOME_ACTIVE_HIGH             1U /* 实测：按下=高电平，内部下拉 */
-#define ARM_Z_HOMING_SPEED_MM_S           8.0f  /* 快速搜索速度（须 >5.4mm/s，否则低于堵转转速阈值会被误判堵转） */
-#define ARM_Z_HOMING_SLOW_MM_S            3.0f  /* 二次逼近速度（行程 <=2mm，2 秒内完成，不会触发堵转保护） */
-#define ARM_Z_HOMING_DIR_SIGN              -1    /* 朝开关方向（负=往下） */
-#define ARM_Z_HOME_BACKOFF_MM             2.0f  /* 快速碰到后先退开再慢速逼近 */
-#define ARM_Z_ZERO_OFFSET_MM              0.5f  /* 最终清零前再向上退这么多，零点离开关 0.5mm（避开弹簧回顶） */
-#define ARM_Z_HOMING_MAX_MM            200.0f  /* 搜索行程上限（超过 Z 轴总行程，实际由 60s 超时兜底） */
+#define ARM_Z_HOME_ACTIVE_HIGH             1U
+#define ARM_Z_HOMING_SPEED_MM_S          (ARM_Z_SEEK_RPM * ARM_Z_MM_PER_REV / 60.0f)
+#define ARM_Z_HOMING_SLOW_MM_S            3.0f
+#define ARM_Z_HOMING_DIR_SIGN               1    /* seek the upper stop */
+#define ARM_Z_HOME_BACKOFF_MM             2.0f
+#define ARM_Z_ZERO_OFFSET_MM              1.5f  /* 碰撞回零完成后从硬限位退开 1.5mm 再设零，释放皮带张力 */
+#define ARM_Z_HOMING_MAX_MM            200.0f
 
-/* X 轴（伸缩，电机 6）：限位开关接 PA11，高电平触发 */
-#define ARM_X_HOME_SWITCH_ENABLE           1U
+#define ARM_Z_TRAVEL_COLLISION_SL_MA    1100U   /* 向上抗重力测程阈值高于向下回零，防止悬空误判 */
+#define ARM_Z_TRAVEL_COLLISION_SL_MS     100U
+
+/* X 轴（伸缩，电机 6）：无开关 -> 无限位碰撞回零 */
+#define ARM_X_HOME_MODE                   ARM_HOME_MODE_COLLISION
+#define ARM_X_HOME_SWITCH_ENABLE           0U
 #define ARM_X_HOME_PORT                 GPIOA
 #define ARM_X_HOME_PIN            GPIO_PIN_11
 #define ARM_X_HOME_ACTIVE_HIGH             1U
-#define ARM_X_HOMING_SPEED_MM_S           8.0f  /* 快速搜索（须 >5.4mm/s，避开堵转转速阈值） */
-#define ARM_X_HOMING_SLOW_MM_S            3.0f  /* 二次逼近 */
-#define ARM_X_HOMING_DIR_SIGN              -1    /* 朝开关方向（开关改到另一侧，回零方向翻转） */
+#define ARM_X_HOMING_SPEED_MM_S           8.0f
+#define ARM_X_HOMING_SLOW_MM_S            3.0f
+#define ARM_X_HOMING_DIR_SIGN              -1    /* 朝硬限位原点方向（缩回端） */
 #define ARM_X_HOME_BACKOFF_MM             2.0f
-#define ARM_X_HOMING_MAX_MM             100.0f  /* X 轴行程 80mm，留余量 */
-#define ARM_X_ZERO_OFFSET_MM              0.5f  /* 触发后退 0.5mm 再清零 */
+#define ARM_X_HOMING_MAX_MM             100.0f
+#define ARM_X_ZERO_OFFSET_MM              1.5f  /* 碰撞后退开 1.5mm 再清零 */
+#define ARM_X_HOME_COLLISION_RPM          30U   /* 30 RPM = 20 mm/s */
+#define ARM_X_HOME_COLLISION_TIMEOUT_MS 10000U
+#define ARM_X_HOME_COLLISION_SL_RPM      300U
+#define ARM_X_HOME_COLLISION_SL_MA       450U   /* X 轴水平负载轻：450 mA */
+#define ARM_X_HOME_COLLISION_SL_MS        60U
+#define ARM_X_TRAVEL_COLLISION_SL_MA     500U
+#define ARM_X_TRAVEL_COLLISION_SL_MS     100U
 
-/* X 轴第二个限位（另一侧，作反向限位保护）：PC4，高电平触发 */
-#define ARM_X_LIMIT_SWITCH_ENABLE          1U
+/* X 轴第二个限位（已拆除） */
+#define ARM_X_LIMIT_SWITCH_ENABLE          0U
 #define ARM_X_LIMIT_PORT                GPIOC
 #define ARM_X_LIMIT_PIN            GPIO_PIN_4
 #define ARM_X_LIMIT_ACTIVE_HIGH            1U
 
-/* Z 轴反向限位（PC5，高电平触发，内部下拉）——2026-11-14 接入 */
-#define ARM_Z_LIMIT_SWITCH_ENABLE          1U
+/* Z 轴反向限位（已拆除） */
+#define ARM_Z_LIMIT_SWITCH_ENABLE          0U
 #define ARM_Z_LIMIT_PORT                GPIOC
 #define ARM_Z_LIMIT_PIN            GPIO_PIN_5
 #define ARM_Z_LIMIT_ACTIVE_HIGH            1U
+
+/* R 轴（旋转底座，电机 7）：无硬限位、带线束，禁止碰撞回零，仅用软原点 + ±180° 软限位 */
+#define ARM_R_HOME_MODE                   ARM_HOME_MODE_SOFT
+#define ARM_R_HOME_SWITCH_ENABLE           0U
+#define ARM_R_LIMIT_SWITCH_ENABLE          0U
+#define ARM_R_HOMING_DIR_SIGN              -1
+#define ARM_R_HOMING_SPEED_DEG_S         30.0f
+#define ARM_R_HOMING_SLOW_DEG_S          10.0f
+#define ARM_R_HOME_BACKOFF_DEG            0.0f
+#define ARM_R_HOMING_MAX_DEG            180.0f
+#define ARM_R_ZERO_OFFSET_DEG             0.0f
 
 #endif /* APP_CONFIG_H */

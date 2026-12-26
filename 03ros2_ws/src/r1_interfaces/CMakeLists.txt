@@ -13,6 +13,9 @@ find_package(builtin_interfaces REQUIRED)
 find_package(action_msgs REQUIRED)
 
 rosidl_generate_interfaces(${PROJECT_NAME}
+  "msg/MotionSegment.msg"
+  "msg/SegmentCommand.msg"
+  "msg/SegmentStatus.msg"
   "msg/CameraStatus.msg"
   "msg/TaskCode.msg"
   "msg/TaskProgress.msg"

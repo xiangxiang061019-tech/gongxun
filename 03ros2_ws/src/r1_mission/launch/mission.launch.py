@@ -32,9 +32,20 @@ def generate_launch_description():
                 description="Use the experimental profile tracker instead of Nav2 MPPI.",
             ),
             DeclareLaunchArgument(
+                "corridor_controller", default_value="mppi", choices=["ops", "mppi"],
+                description="Corridor controller. profile_tracking=true takes priority.",
+            ),
+            DeclareLaunchArgument(
                 "use_canonical_routes", default_value="true",
                 description="Legacy launch argument; missions use Smac Lattice.",
             ),
+            DeclareLaunchArgument("ops_center_arcs", default_value="false"),
+            DeclareLaunchArgument("ops_fast_route", default_value="false"),
+            DeclareLaunchArgument("fast_executor", default_value="f429", choices=["f429","rk"]),
+            DeclareLaunchArgument("f429_speed_scale", default_value="0.75", choices=["0.75","0.85","0.90","1.0"]),
+            DeclareLaunchArgument("ops_qr_reverse_speed", default_value="0.0"),
+            DeclareLaunchArgument("ops_transport_length_m", default_value="0.0"),
+            DeclareLaunchArgument("ops_transport_width_m", default_value="0.0"),
             DeclareLaunchArgument(
                 "run_log_dir",
                 default_value=os.path.expanduser("~/r1_run_logs"),
@@ -92,6 +103,25 @@ def generate_launch_description():
                         "profile_tracking": ParameterValue(
                             LaunchConfiguration("profile_tracking"),
                             value_type=bool,
+                        ),
+                        "corridor_controller": ParameterValue(
+                            LaunchConfiguration("corridor_controller"),
+                            value_type=str,
+                        ),
+                        "ops_center_arcs": ParameterValue(
+                            LaunchConfiguration("ops_center_arcs"), value_type=bool,
+                        ),
+                        "ops_fast_route": ParameterValue(LaunchConfiguration("ops_fast_route"), value_type=bool),
+                        "fast_executor": ParameterValue(LaunchConfiguration("fast_executor"), value_type=str),
+                        "f429_speed_scale": ParameterValue(LaunchConfiguration("f429_speed_scale"), value_type=float),
+                        "ops_qr_reverse_speed": ParameterValue(
+                            LaunchConfiguration("ops_qr_reverse_speed"), value_type=float,
+                        ),
+                        "ops_transport_length_m": ParameterValue(
+                            LaunchConfiguration("ops_transport_length_m"), value_type=float,
+                        ),
+                        "ops_transport_width_m": ParameterValue(
+                            LaunchConfiguration("ops_transport_width_m"), value_type=float,
                         ),
                         "run_log_dir": ParameterValue(
                             LaunchConfiguration("run_log_dir"),

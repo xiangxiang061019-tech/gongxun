@@ -43,7 +43,10 @@ def _sort_centers_by_x(centers_px: Sequence[Sequence[float]]) -> list[tuple[floa
     if len(centers_px) != 3:
         raise ValueError(f"expected exactly 3 ring centers, got {len(centers_px)}")
     pts = [(float(p[0]), float(p[1])) for p in centers_px]
-    pts.sort(key=lambda pt: pt[0])
+    # Preserve left-to-right ordering except at a nearly vertical baseline.
+    xs, ys = zip(*pts)
+    vertical = max(xs)-min(xs) < .05 * (max(ys)-min(ys))
+    pts.sort(key=lambda pt: pt[1 if vertical else 0])
     return pts
 
 
@@ -309,11 +312,12 @@ def save_station_align_matrix(
     path: str | Path = DEFAULT_ALIGN_CONFIG_PATH,
 ) -> Path:
     resolved = Path(os.path.expanduser(str(path)))
-    cfg = load_align_config(resolved)
-    cfg.rings.chassis_image_to_motion = tuple(
-        tuple(float(matrix_3x3[r][c]) for c in range(3)) for r in range(3)
-    )
-    return save_align_config(cfg, resolved)
+    # Manual ring solve must not rewrite, trust or depend on the unrelated
+    # turntable mapping (which may itself be awaiting calibration).
+    from .visual_align import check_matrix
+    doc = json.loads(resolved.read_text(encoding="utf8")) if resolved.exists() else {}
+    doc.setdefault("rings", {})["chassis_image_to_motion"] = check_matrix(matrix_3x3, 3)
+    return atomic_write_json(doc, resolved)
 
 
 def _http_json(url: str, *, method: str = "GET", timeout_s: float = 3.0) -> dict:

@@ -9,6 +9,7 @@
 #include "motor_bus/motor_bus_x42s.h"
 #include "safety/safety_monitor.h"
 #include "system/system_tasks.h"
+#include "system/uart_abort.h"
 #include "servo/servo_bus.h"
 #include "usart.h"
 #include "cmsis_os.h"
@@ -40,18 +41,23 @@ static osMessageQueueId_t rk_debug_ackq_id;
 static osThreadId_t rk_tx_thread;
 static uint16_t tx_sequence;
 static uint16_t debug_tx_sequence;
+static rk_tx_item_t startup_failure_tx_item;
+static volatile uint8_t startup_failure_tx_pending;
 /* Keep the frame intact until TC or a confirmed DMA abort. */
 static rk_tx_item_t rk_tx_dma_item;
 static uint32_t rk_tx_deadline_ms;
 static volatile uint8_t rk_tx_active, rk_tx_done, rk_tx_fault;
 static uint8_t rk_tx_quarantined;
+static uart_abort_t rk_tx_abort;
 static rk_tx_item_t rk_debug_tx_dma_item;
 static uint32_t rk_debug_tx_deadline_ms;
 static volatile uint8_t rk_debug_tx_active, rk_debug_tx_done,
                         rk_debug_tx_fault;
 static uint8_t rk_debug_tx_quarantined;
+static uart_abort_t rk_debug_tx_abort;
 
 static void rk_tx_nav_status(const rk_chassis_status_t *status);
+static void rk_tx_segment_status(const route_report_t *r);
 static void rk_tx_stamp_frames(uint8_t *bytes, uint16_t length,
                                uint16_t *sequence);
 static void rk_link_send_arm_status(const arm_status_t *status);
@@ -63,16 +69,16 @@ static void rk_link_send_gripper_cal_status(void);
 
 static void publish_telemetry(uint32_t slot)
 {
+    rk_chassis_status_t snapshot;
+    chassis_read_status(&snapshot);
     if ((slot & 1U) == 0U) {
-        rk_chassis_status_t snapshot;
-        chassis_read_status(&snapshot);
         ops_pose_t pose;
         uint32_t now = HAL_GetTick();
         ops_link_get_pose(&pose, now);
         chassis_odom_apply(&pose, now);
         chassis_odom_status(&snapshot);
         rk_link_send_status(&snapshot);
-        rk_tx_nav_status(&snapshot);
+        if (!snapshot.segments.token) rk_tx_nav_status(&snapshot);
 #if SERVO_ENABLE
         rk_link_send_gripper_status();
         if (slot % 4U == 0U)
@@ -80,8 +86,15 @@ static void publish_telemetry(uint32_t slot)
 #endif
         if (slot % 20U == 0U) rk_link_send_diag_status();
     }
+    /* 视觉伺服需要高频位置/状态：X、R 每 50ms(20Hz) 上报，Z 每 100ms(10Hz, 奇数拍)。
+     * 偶数拍最多 5 帧底盘/夹爪/诊断 + 2 帧臂 = 7 帧 < RK_TXQ_DEPTH(8)。 */
+    if (snapshot.segments.token) rk_tx_segment_status(&snapshot.segments);
     arm_status_t arm_status;
-    if (arm_get_status((uint8_t)(slot & 1U), &arm_status))
+    if ((slot & 1U) != 0U && arm_get_status(ARM_AXIS_Z, &arm_status))
+        rk_link_send_arm_status(&arm_status);
+    if (arm_get_status(ARM_AXIS_X, &arm_status))
+        rk_link_send_arm_status(&arm_status);
+    if (arm_get_status(ARM_AXIS_R, &arm_status))
         rk_link_send_arm_status(&arm_status);
 }
 
@@ -97,10 +110,13 @@ static void rk_tx_service(uint32_t now)
 {
     if (rk_tx_quarantined) return;
     if (rk_tx_active) {
-        if (rk_tx_fault || (!rk_tx_done && (int32_t)(now - rk_tx_deadline_ms) >= 0)) {
-            if ((int32_t)(now - rk_tx_deadline_ms) < 0) return;
-            note_tx_drop();
-            if (HAL_UART_AbortTransmit(&huart4) != HAL_OK) {
+        if (rk_tx_abort.pending || rk_tx_fault ||
+            (!rk_tx_done && (int32_t)(now - rk_tx_deadline_ms) >= 0)) {
+            if (!rk_tx_abort.pending) note_tx_drop();
+            HAL_StatusTypeDef result = uart_abort_step(
+                &rk_tx_abort, &huart4, HAL_UART_AbortTransmit_IT, now, RK_TX_TIMEOUT_MS);
+            if (result == HAL_BUSY) return;
+            if (result != HAL_OK) {
                 rk_tx_quarantined = 1U;
                 return;
             }
@@ -126,12 +142,14 @@ static void rk_tx_debug_service(uint32_t now)
 {
     if (rk_debug_tx_quarantined) return;
     if (rk_debug_tx_active) {
-        if (rk_debug_tx_fault ||
+        if (rk_debug_tx_abort.pending || rk_debug_tx_fault ||
             (!rk_debug_tx_done &&
              (int32_t)(now - rk_debug_tx_deadline_ms) >= 0)) {
-            if ((int32_t)(now - rk_debug_tx_deadline_ms) < 0) return;
-            note_tx_drop();
-            if (HAL_UART_AbortTransmit(&huart1) != HAL_OK) {
+            if (!rk_debug_tx_abort.pending) note_tx_drop();
+            HAL_StatusTypeDef result = uart_abort_step(&rk_debug_tx_abort, &huart1,
+                HAL_UART_AbortTransmit_IT, now, RK_TX_TIMEOUT_MS);
+            if (result == HAL_BUSY) return;
+            if (result != HAL_OK) {
                 rk_debug_tx_quarantined = 1U;
                 return;
             }
@@ -158,12 +176,14 @@ static void rk_tx_debug_service(uint32_t now)
 
 void rk_tx_uart_complete(void)
 {
+    startup_failure_tx_pending = 0U;
     if (rk_tx_active) rk_tx_done = 1U;
     if (rk_tx_thread != NULL) (void)osThreadFlagsSet(rk_tx_thread, RK_TX_WAKE_FLAG);
 }
 
 void rk_tx_uart_error(void)
 {
+    startup_failure_tx_pending = 0U;
     if (rk_tx_active) rk_tx_fault = 1U;
     if (rk_tx_thread != NULL) (void)osThreadFlagsSet(rk_tx_thread, RK_TX_WAKE_FLAG);
 }
@@ -180,6 +200,13 @@ void rk_tx_debug_uart_error(void)
     if (rk_debug_tx_active) rk_debug_tx_fault = 1U;
     if (rk_tx_thread != NULL)
         (void)osThreadFlagsSet(rk_tx_thread, RK_TX_WAKE_FLAG);
+}
+
+void rk_tx_uart_aborted(uint8_t source)
+{
+    if (source == RK_LINK_SOURCE_PRIMARY) rk_tx_abort.completed = 1U;
+    else rk_debug_tx_abort.completed = 1U;
+    if (rk_tx_thread != NULL) (void)osThreadFlagsSet(rk_tx_thread, RK_TX_WAKE_FLAG);
 }
 
 void rk_tx_task(void *argument)
@@ -201,11 +228,15 @@ void rk_tx_task(void *argument)
         rk_tx_service(osKernelGetTickCount());
         rk_tx_debug_service(osKernelGetTickCount());
         uint32_t wake = next_publish;
-        if (rk_tx_active && !rk_tx_quarantined && (int32_t)(rk_tx_deadline_ms - wake) < 0)
-            wake = rk_tx_deadline_ms;
+        uint32_t primary_deadline = rk_tx_abort.pending ?
+            rk_tx_abort.deadline : rk_tx_deadline_ms;
+        uint32_t debug_deadline = rk_debug_tx_abort.pending ?
+            rk_debug_tx_abort.deadline : rk_debug_tx_deadline_ms;
+        if (rk_tx_active && !rk_tx_quarantined && (int32_t)(primary_deadline - wake) < 0)
+            wake = primary_deadline;
         if (rk_debug_tx_active && !rk_debug_tx_quarantined &&
-            (int32_t)(rk_debug_tx_deadline_ms - wake) < 0)
-            wake = rk_debug_tx_deadline_ms;
+            (int32_t)(debug_deadline - wake) < 0)
+            wake = debug_deadline;
         now = osKernelGetTickCount();
         if ((int32_t)(wake - now) > 0)
             (void)osThreadFlagsWait(RK_TX_WAKE_FLAG, osFlagsWaitAny, wake - now);
@@ -217,6 +248,7 @@ uint8_t rk_tx_init(void)
     rk_tx_active = rk_tx_done = rk_tx_fault = rk_tx_quarantined = 0U;
     rk_debug_tx_active = rk_debug_tx_done = rk_debug_tx_fault =
         rk_debug_tx_quarantined = 0U;
+    rk_tx_abort = rk_debug_tx_abort = (uart_abort_t){0};
     rk_txq_id = osMessageQueueNew(RK_TXQ_DEPTH, sizeof(rk_tx_item_t), NULL);
     rk_ackq_id = osMessageQueueNew(RK_ACKQ_DEPTH, sizeof(rk_tx_item_t), NULL);
     rk_debug_txq_id =
@@ -269,17 +301,31 @@ static void rk_tx_stamp_frames(uint8_t *bytes, uint16_t length,
 void rk_tx_report_startup_failure(void)
 {
     /* Only called before the scheduler. The TX task may not exist yet. */
-    uint8_t frame[RK_STATUS_FRAME_SIZE] = {0};
-    frame[0] = RK_PROTOCOL_SOF_0;
-    frame[1] = RK_PROTOCOL_SOF_1;
-    frame[2] = RK_PROTOCOL_VERSION;
-    frame[3] = RK_MSG_CHASSIS_STATUS;
-    rk_protocol_write_u16(frame + 6U, RK_STATUS_PAYLOAD_SIZE);
-    rk_protocol_write_u32(frame + RK_PROTOCOL_HEADER_SIZE, HAL_GetTick());
-    rk_protocol_write_u16(frame + RK_PROTOCOL_HEADER_SIZE + 14U, 0xFFFFU);
-    frame[RK_PROTOCOL_HEADER_SIZE + 48U] = SAFETY_FLAG_STARTUP;
-    rk_tx_stamp_frames(frame, sizeof(frame), &tx_sequence);
-    (void)HAL_UART_Transmit(&huart4, frame, sizeof(frame), 20U);
+    memset(&startup_failure_tx_item, 0, sizeof(startup_failure_tx_item));
+    startup_failure_tx_item.len = RK_STATUS_FRAME_SIZE;
+    startup_failure_tx_item.data[0] = RK_PROTOCOL_SOF_0;
+    startup_failure_tx_item.data[1] = RK_PROTOCOL_SOF_1;
+    startup_failure_tx_item.data[2] = RK_PROTOCOL_VERSION;
+    startup_failure_tx_item.data[3] = RK_MSG_CHASSIS_STATUS;
+    rk_protocol_write_u16(startup_failure_tx_item.data + 6U,
+                          RK_STATUS_PAYLOAD_SIZE);
+    rk_protocol_write_u32(
+        startup_failure_tx_item.data + RK_PROTOCOL_HEADER_SIZE, HAL_GetTick());
+    rk_protocol_write_u16(
+        startup_failure_tx_item.data + RK_PROTOCOL_HEADER_SIZE + 14U, 0xFFFFU);
+    startup_failure_tx_item.data[RK_PROTOCOL_HEADER_SIZE + 48U] =
+        SAFETY_FLAG_STARTUP;
+    rk_tx_stamp_frames(startup_failure_tx_item.data, startup_failure_tx_item.len,
+                       &tx_sequence);
+    startup_failure_tx_pending = 1U;
+    if (HAL_UART_Transmit_DMA(&huart4, startup_failure_tx_item.data,
+                              startup_failure_tx_item.len) != HAL_OK)
+        startup_failure_tx_pending = 0U;
+}
+
+uint8_t rk_tx_startup_failure_pending(void)
+{
+    return startup_failure_tx_pending;
 }
 
 /* 诊断辅助：队列剩余空间 / 队列深度查询 */
@@ -347,6 +393,16 @@ static void rk_tx_nav_status(const rk_chassis_status_t *s)
     rk_protocol_write_i32(p + 18U, (int32_t)(r->yaw * 1000.0f));
     rk_protocol_write_u32(p + 22U, s->uptime_ms);
     (void)rk_tx_send(f, sizeof(f));
+}
+
+static void rk_tx_segment_status(const route_report_t *r)
+{
+    uint8_t f[RK_PROTOCOL_HEADER_SIZE+ROUTE_REPORT_BYTES+RK_PROTOCOL_CRC_SIZE]={
+        RK_PROTOCOL_SOF_0,RK_PROTOCOL_SOF_1,RK_PROTOCOL_VERSION,ROUTE_REPORT
+    };
+    rk_protocol_write_u16(f+6,ROUTE_REPORT_BYTES);
+    segment_route_encode(r,f+RK_PROTOCOL_HEADER_SIZE);
+    (void)rk_tx_send(f,sizeof(f));
 }
 
 void rk_link_send_status(const rk_chassis_status_t *status)
@@ -432,7 +488,7 @@ void rk_link_send_ops_text(const char *line, uint8_t length)
                               RK_PROTOCOL_CRC_SIZE));
 }
 
-/* 上行：机械臂状态帧 0x86（24 字节 payload）
+/* R1 arm status 0x86 (36 bytes). Z home details or R height in bytes 33..35.
  *   [0] state  [1] fault  [2] flags  [3] 当前轴
  *   [4..7] 位置 i32（0.01mm）  [8..11] 目标 i32（0.01mm）
  *   [12..15] 驱动器原始位置 i32（0.1°）
@@ -519,6 +575,24 @@ static void rk_link_send_arm_status(const arm_status_t *status)
 
     /* [32] 最近一次命令被拒绝的原因（0=无 1=未回零 2=状态不允许 3=队列满） */
     payload[32] = status->last_reject;
+    if (status->axis == ARM_AXIS_R)
+    {
+        payload[33] = ARM_CMD_SET_ROTATE_MIN_Z;
+        rk_protocol_write_u16(payload + 34U, status->r_rotate_min_z_cmm);
+    }
+    else if (status->state == ARM_STATE_FAULT && status->fault == ARM_FAULT_MOTOR &&
+             !(status->axis == ARM_AXIS_Z && status->z_home_detail >= 0x80U) &&
+             status->profile_fault_detail != 0U)
+    {
+        payload[33] = (uint8_t)(0xE0U | (status->profile_fault_detail & 0x0FU));
+        payload[34] = status->profile_fault_mf;
+        payload[35] = (uint8_t)(stats.tx_failed & 0xFFU);
+    }
+    else
+    {
+        payload[33] = status->z_home_detail;
+        rk_protocol_write_u16(payload + 34U, status->z_return_cmm);
+    }
 
     (void)rk_tx_send(tx_frame, (uint16_t)sizeof(tx_frame));
 }
@@ -528,7 +602,7 @@ static void rk_link_send_arm_status(const arm_status_t *status)
  *   [0..3] uptime_ms  [4..7] free heap  [8..11] min ever free heap
  *   [12..13] emm 回帧延迟最大值(us)  [14..15] 底盘控制周期最大值(ms)
  *   [16..23] 各任务栈高水位(字) 顺序：safety/emm/chassis/arm/linkRx/monitor/rkTx/default
- *   [24..25] rk tx 队列剩余  [26] arm 命令队列0  [27] arm 命令队列1
+ *   [24] rk tx 队列剩余 [25] 最近一次定位 MOTOR 轴号:子码  [26] arm 命令队列0  [27] arm 命令队列1
  *   [28] emm tx 队列剩余  [29] 安全标志  [30] UART RX标志  [31] 有效帧低8位
  *   [56] 电机故障来源 [57] 故障轮 [58] 故障时状态位 [59] 状态有效掩码
  *   [60] 未使能掩码 [61] 状态特殊位(bit2/3)掩码 [62] ACK失败低8位
@@ -569,7 +643,7 @@ static void rk_link_send_diag_status(void)
 
     system_tasks_read_stack_space(payload + 16U);
     payload[24] = (uint8_t)(sat_remaining_rk_tx() & 0xFFU);
-    payload[25] = 0U;
+    payload[25] = arm_last_profile_fault();
     payload[26] = (uint8_t)(arm_get_cmd_queue_count(0U) & 0xFFU);
     payload[27] = (uint8_t)(arm_get_cmd_queue_count(1U) & 0xFFU);
     payload[28] = (uint8_t)(motor_bus_x42s_get_tx_queue_space() & 0xFFU);

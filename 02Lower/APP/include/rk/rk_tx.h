@@ -4,6 +4,8 @@
 #include "rk/rk_link.h"
 uint8_t rk_tx_init(void);
 void rk_tx_report_startup_failure(void);
+uint8_t rk_tx_startup_failure_pending(void);
+void rk_tx_uart_aborted(uint8_t source);
 void rk_tx_uart_complete(void);
 void rk_tx_uart_error(void);
 void rk_tx_debug_uart_complete(void);

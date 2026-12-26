@@ -1,5 +1,6 @@
 /* USART6: one task owns the servo protocol and TX DMA. RX ISR buffers bytes. */
 #include "servo/servo_bus.h"
+#include "system/uart_abort.h"
 #include "config/config_app.h"
 #include "safety/safety_monitor.h"
 #include "usart.h"
@@ -22,6 +23,7 @@ typedef enum
     SERVO_REQ_NONE = 0,
     SERVO_REQ_PING,
     SERVO_REQ_MOVE,
+    SERVO_REQ_AUX_MOVE,
     SERVO_REQ_TORQUE,
     SERVO_REQ_TELEMETRY,
     SERVO_REQ_CURRENT
@@ -44,13 +46,16 @@ static uint8_t frame_need;
 /* 缓存与请求 */
 static servo_req_t active_req, next_poll;
 static uint16_t pending_pos, pending_speed;
-static volatile uint8_t move_pending, torque_pending;
+static uint8_t aux_servo_id, active_aux_id;
+static uint16_t aux_pending_pos, aux_pending_speed;
+static volatile uint8_t move_pending, aux_move_pending, torque_pending;
 static volatile uint8_t pending_torque_level, active_torque_level;
 static volatile uint8_t torque_enabled;
 static osThreadId_t servo_thread;
 static uint8_t tx_buffer[16];
 static volatile uint8_t tx_active, tx_done;
 static uint8_t tx_quarantined;
+static uart_abort_t servo_rx_abort, servo_tx_abort;
 static uint32_t tx_started_ms, rx_retry_ms;
 static uint32_t request_ms;
 static uint32_t position_ms;
@@ -100,7 +105,6 @@ static void servo_wake(void)
 static uint8_t servo_start_rx(void)
 {
     rx_armed = 0U;
-    if (HAL_UART_AbortReceive(&huart6) != HAL_OK) return 0U;
     __HAL_UART_CLEAR_OREFLAG(&huart6);
     rx_head = rx_tail = rx_dma_position = frame_len = frame_need = 0U;
     servo_rx_restart_req = 0U;
@@ -144,6 +148,18 @@ void servo_tx_complete(void)
     servo_wake();
 }
 
+void servo_tx_aborted(void)
+{
+    servo_tx_abort.completed = 1U;
+    servo_wake();
+}
+
+void servo_rx_aborted(void)
+{
+    servo_rx_abort.completed = 1U;
+    servo_wake();
+}
+
 static uint8_t tx_frame(const uint8_t *frame, uint16_t len)
 {
     memcpy(tx_buffer, frame, len);
@@ -165,7 +181,7 @@ static uint8_t frame_checksum(const uint8_t *frame, uint8_t len)
     return (uint8_t)(~sum);
 }
 
-static uint8_t send_command(uint8_t cmd, const uint8_t *data, uint8_t data_len)
+static uint8_t send_command_id(uint8_t id, uint8_t cmd, const uint8_t *data, uint8_t data_len)
 {
     uint8_t frame[16];
     uint8_t n = 0U;
@@ -173,7 +189,7 @@ static uint8_t send_command(uint8_t cmd, const uint8_t *data, uint8_t data_len)
 
     frame[n++] = 0xFFU;
     frame[n++] = 0xFFU;
-    frame[n++] = servo_id;
+    frame[n++] = id;
     frame[n++] = (uint8_t)(data_len + 2U); /* LEN = CMD(1)+DATA+CHK(1) */
     frame[n++] = cmd;
     for (i = 0U; i < data_len; ++i)
@@ -183,7 +199,12 @@ static uint8_t send_command(uint8_t cmd, const uint8_t *data, uint8_t data_len)
     return tx_frame(frame, n);
 }
 
-static uint8_t send_move(uint16_t pos, uint16_t speed, uint16_t time_ms)
+static uint8_t send_command(uint8_t cmd, const uint8_t *data, uint8_t data_len)
+{
+    return send_command_id(servo_id, cmd, data, data_len);
+}
+
+static uint8_t send_move_id(uint8_t id, uint16_t pos, uint16_t speed, uint16_t time_ms)
 {
     uint8_t data[7];
 
@@ -196,7 +217,12 @@ static uint8_t send_move(uint16_t pos, uint16_t speed, uint16_t time_ms)
     data[4] = (uint8_t)(time_ms >> 8U);
     data[5] = (uint8_t)(speed & 0xFFU);
     data[6] = (uint8_t)(speed >> 8U);
-    return send_command(SERVO_CMD_WRITE, data, sizeof(data));
+    return send_command_id(id, SERVO_CMD_WRITE, data, sizeof(data));
+}
+
+static uint8_t send_move(uint16_t pos, uint16_t speed, uint16_t time_ms)
+{
+    return send_move_id(servo_id, pos, speed, time_ms);
 }
 
 static uint8_t send_torque(uint8_t enabled)
@@ -204,7 +230,7 @@ static uint8_t send_torque(uint8_t enabled)
     uint8_t data[2];
 
     data[0] = (uint8_t)SERVO_REG_TORQUE_EN;
-    data[1] = enabled ? 1U : 0U;
+    data[1] = (enabled == SERVO_TORQUE_MIDPOINT) ? SERVO_TORQUE_MIDPOINT : (enabled ? 1U : 0U);
     return send_command(SERVO_CMD_WRITE, data, sizeof(data));
 }
 
@@ -235,7 +261,9 @@ static void handle_reply(const uint8_t *frame, uint8_t len)
     uint8_t cmd_or_error;
     uint8_t payload_len;
 
-    if (len < 6U || frame[2] != servo_id || active_req == SERVO_REQ_NONE) return;
+    if (len < 6U || active_req == SERVO_REQ_NONE) return;
+    uint8_t expected_id = (active_req == SERVO_REQ_AUX_MOVE) ? active_aux_id : servo_id;
+    if (frame[2] != expected_id) return;
     if (frame_checksum(frame, (uint8_t)(len - 1U)) != frame[len - 1U])
         return;
     payload_len = (uint8_t)(frame[3] - 2U);
@@ -243,8 +271,13 @@ static void handle_reply(const uint8_t *frame, uint8_t len)
         (active_req == SERVO_REQ_CURRENT && payload_len != 2U) ||
         ((active_req == SERVO_REQ_PING ||
           active_req == SERVO_REQ_MOVE ||
+          active_req == SERVO_REQ_AUX_MOVE ||
           active_req == SERVO_REQ_TORQUE) && payload_len != 0U)) return;
     rx_count++;
+    if (active_req == SERVO_REQ_AUX_MOVE) {
+        active_req = SERVO_REQ_NONE;
+        return;
+    }
     last_reply_ms = HAL_GetTick();
     have_reply = 1U;
     cmd_or_error = frame[4];
@@ -284,7 +317,16 @@ static void handle_reply(const uint8_t *frame, uint8_t len)
         uint32_t irq = __get_PRIMASK();
         __disable_irq();
         if (cmd_or_error == 0U) {
-            torque_enabled = active_torque_level;
+            if (active_torque_level == SERVO_TORQUE_MIDPOINT) {
+                position_valid = 0U;
+                telemetry.valid = 0U;
+                next_poll = SERVO_REQ_TELEMETRY;
+                calibration.captured_mask = 0U;
+                calibration.valid = 0U;
+                calibration.point_order = 0U;
+            } else {
+                torque_enabled = active_torque_level;
+            }
             calibration.last_result = SERVO_CAL_RESULT_TORQUE;
             calibration.last_error = SERVO_CAL_ERROR_NONE;
         } else {
@@ -350,6 +392,7 @@ static void servo_init(void)
     memset(&telemetry, 0, sizeof(telemetry));
     next_poll = SERVO_REQ_PING;
     active_req = SERVO_REQ_NONE;
+    servo_rx_abort = servo_tx_abort = (uart_abort_t){0};
     rx_head = 0U;
     rx_tail = 0U;
     frame_len = 0U;
@@ -357,6 +400,9 @@ static void servo_init(void)
     position_valid = 0U;
     have_reply = 0U;
     move_pending = 0U;
+    aux_move_pending = 0U;
+    aux_servo_id = SERVO_TRAY_ID;
+    active_aux_id = SERVO_TRAY_ID;
     torque_pending = 0U;
     pending_torque_level = 0U;
     active_torque_level = 0U;
@@ -381,11 +427,39 @@ uint8_t servo_set_position(uint16_t pos, uint16_t speed, uint16_t time_ms)
     return 1U;
 }
 
+uint8_t servo_set_aux_position(uint8_t id, uint16_t pos, uint16_t speed, uint16_t time_ms)
+{
+    if (id == 0U || id >= 254U)
+        return 0U;
+    if (pos > SERVO_POS_MAX)
+        pos = SERVO_POS_MAX;
+    uint32_t irq = __get_PRIMASK();
+    __disable_irq();
+    aux_servo_id = id;
+    aux_pending_pos = pos;
+    aux_pending_speed = speed;
+    aux_move_pending = 1U;
+    __set_PRIMASK(irq);
+    (void)time_ms;
+    servo_wake();
+    return 1U;
+}
+
 void servo_set_torque(uint8_t enabled)
 {
     uint32_t irq = __get_PRIMASK();
     __disable_irq();
     pending_torque_level = enabled ? 1U : 0U;
+    torque_pending = 1U;
+    __set_PRIMASK(irq);
+    servo_wake();
+}
+
+void servo_calibrate_midpoint(void)
+{
+    uint32_t irq = __get_PRIMASK();
+    __disable_irq();
+    pending_torque_level = SERVO_TORQUE_MIDPOINT;
     torque_pending = 1U;
     __set_PRIMASK(irq);
     servo_wake();
@@ -499,6 +573,11 @@ uint8_t servo_calibration_capture(uint8_t point)
     if (age > SERVO_CAL_POSITION_MAX_AGE_MS)
     {
         servo_calibration_reject(SERVO_CAL_ERROR_STALE);
+        return 0U;
+    }
+    if (pos > SERVO_POS_MAX)
+    {
+        servo_calibration_reject(SERVO_CAL_ERROR_RANGE);
         return 0U;
     }
     memset(&tel, 0, sizeof(tel));
@@ -777,10 +856,13 @@ static void servo_poll(void)
     uint32_t now = HAL_GetTick();
     if (tx_quarantined) return;
     if (tx_active) {
-        if (!tx_done) {
-            if (now - tx_started_ms < SERVO_TX_TIMEOUT_MS) return;
-            tx_started_ms = now;
-            if (HAL_UART_AbortTransmit(&huart6) != HAL_OK) {
+        if (servo_tx_abort.pending || !tx_done) {
+            if (!servo_tx_abort.pending &&
+                now - tx_started_ms < SERVO_TX_TIMEOUT_MS) return;
+            HAL_StatusTypeDef result = uart_abort_step(&servo_tx_abort, &huart6,
+                HAL_UART_AbortTransmit_IT, now, SERVO_TX_TIMEOUT_MS);
+            if (result == HAL_BUSY) return;
+            if (result != HAL_OK) {
                 tx_quarantined = 1U;
                 return;
             }
@@ -803,10 +885,15 @@ static void servo_poll(void)
         next_poll = SERVO_REQ_PING;
     }
     if (servo_rx_restart_req) {
-        if ((int32_t)(now - rx_retry_ms) < 0) return;
-        if (active_req != SERVO_REQ_NONE) next_attempt_ms = now + SERVO_RETRY_MS;
-        active_req = SERVO_REQ_NONE;
-        rx_retry_ms = now + SERVO_POLL_PERIOD_MS;
+        if (!servo_rx_abort.pending) {
+            if ((int32_t)(now - rx_retry_ms) < 0) return;
+            if (active_req != SERVO_REQ_NONE) next_attempt_ms = now + SERVO_RETRY_MS;
+            active_req = SERVO_REQ_NONE;
+            rx_retry_ms = now + SERVO_POLL_PERIOD_MS;
+        }
+        rx_armed = 0U;
+        if (uart_abort_step(&servo_rx_abort, &huart6, HAL_UART_AbortReceive_IT,
+                            now, SERVO_TX_TIMEOUT_MS) != HAL_OK) return;
         if (!servo_start_rx()) return;
     }
 
@@ -843,6 +930,16 @@ static void servo_poll(void)
         active_req = SERVO_REQ_MOVE;
         sent = send_move(pos, speed, 0U);
         position_valid = 0U;
+    } else if (aux_move_pending) {
+        uint32_t irq = __get_PRIMASK();
+        __disable_irq();
+        uint8_t id = aux_servo_id;
+        uint16_t pos = aux_pending_pos, speed = aux_pending_speed;
+        aux_move_pending = 0U;
+        active_aux_id = id;
+        __set_PRIMASK(irq);
+        active_req = SERVO_REQ_AUX_MOVE;
+        sent = send_move_id(id, pos, speed, 0U);
     } else {
         if (next_poll == SERVO_REQ_NONE && now - telemetry_ms >= SERVO_POSITION_POLL_MS)
             next_poll = SERVO_REQ_TELEMETRY;

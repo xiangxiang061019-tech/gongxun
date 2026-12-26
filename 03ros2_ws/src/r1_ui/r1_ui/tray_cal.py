@@ -7,6 +7,8 @@ import time
 import math
 from typing import Any, Callable
 
+from r1_mission.servo_tray import slot_index, tick
+
 
 def _signed_servo_pos(raw_pos: int) -> int:
     val = int(raw_pos) & 0xFFFF
@@ -18,9 +20,9 @@ def indexed_slots(base_tick, step_deg=60.0, direction=1):
     angle = float(step_deg)
     if not math.isfinite(angle) or not 1 <= angle <= 120:
         raise ValueError("每格角度必须在 1~120° 内")
-    if int(direction) not in (-1, 1):
+    if isinstance(direction, bool) or float(direction) not in (-1, 1):
         raise ValueError("方向必须为 +1 或 -1")
-    base = int(base_tick)
+    base = tick(base_tick)
     slots = {str(i): base + int(direction) * round(i * angle * 4096 / 360) for i in range(3)}
     if any(not 0 <= tick <= 4095 for tick in slots.values()):
         raise ValueError("生成槽位跨越编码器边界，请在基准位置中2048后重新记录；不会截断或绕回")
@@ -38,6 +40,7 @@ class TrayCalController:
         load_tray_config: Callable[[], dict],
         save_tray_config: Callable[[dict], Any],
         gripper_id: int = 1,
+        require_lock_ack: bool = False,
         sleep_fn: Callable[[float], None] = time.sleep,
         now_fn: Callable[[], float] = time.monotonic,
         log_fn: Callable[[str], None] | None = None,
@@ -47,6 +50,7 @@ class TrayCalController:
         self._load_tray_config = load_tray_config
         self._save_tray_config = save_tray_config
         self.gripper_id = int(gripper_id)
+        self._require_lock_ack = require_lock_ack
         self._sleep = sleep_fn
         self._now = now_fn
         self._log = log_fn or (lambda _msg: None)
@@ -62,6 +66,7 @@ class TrayCalController:
         self.slot_positions: dict[str, int] = {"0": 682, "1": 2048, "2": 3413}
         self.captured_mask = 0
         self.last_error = ""
+        self._retry_lock = False
         self.step_deg = 60.0
         self.direction = 1
         self.base_tick = None
@@ -120,14 +125,16 @@ class TrayCalController:
             g, gc = self._read_servo_status()
             g = g or {}
             gc = gc or {}
-            rx_mono = float(
-                gc.get("rx_mono")
-                or g.get("rx_mono")
-                or float("-inf")
-            )
-            if rx_mono >= switched_at + 0.05:
+            # A newly published 0x89 may contain a position from before the
+            # ID switch. Qualify its device sample time as well as both frames.
+            rx_mono = float(gc.get("rx_mono") or g.get("rx_mono") or -math.inf)
+            age = float(gc.get("position_age_ms", g.get("age_ms", 0))) / 1000
+            stamp = min(rx_mono - age,
+                        float(g.get("rx_mono", rx_mono)) - float(g.get("age_ms", 0))/1000)
+            if (not self._retry_lock and math.isfinite(stamp) and age >= 0
+                    and stamp >= switched_at + .05 and self._now() - stamp <= .35):
                 telemetry_fresh = True
-                online = bool(g.get("online", True))
+                online = bool(g.get("online") and g.get("valid", True) and gc.get("active", True))
                 torque_enabled = bool(gc.get("torque_enabled", g.get("torque_enabled", False)))
                 raw_pos = gc.get("current_raw") if gc.get("current_raw") is not None else g.get("pos")
                 if raw_pos is not None:
@@ -136,7 +143,7 @@ class TrayCalController:
                     pos_signed = _signed_servo_pos(raw_int)
                     wrapped_negative = bool(raw_int > 4095 or (raw_int & 0x8000))
                 moving = bool(g.get("moving", False))
-                err_status = int(g.get("err_status") or 0)
+                err_status = int(g.get("err_status") or gc.get("last_error") or 0)
 
         return {
             "active": active,
@@ -163,26 +170,27 @@ class TrayCalController:
         self.sync_from_config(self._load_tray_config())
         with self._state_lock:
             sid = int(servo_id) if servo_id is not None else int(self.servo_id)
-            if sid < 2 or sid > 253:
-                raise ValueError(f"托盘舵机 ID 必须在 2~253 之间，当前: {sid}")
+            if sid != 2:
+                raise ValueError("托盘仅允许 ID=2")
             self.servo_id = sid
             self.last_error = ""
 
         # Switch STM32 servo_bus active polling ID to tray servo (baud=0 skips UART reconfig).
-        self._send_arm_cmd({"op": 10, "axis": 0, "target_cmm": sid, "speed": 0})
+        with self._state_lock:
+            self.switched_at_mono = math.inf
+        released = False
         try:
+            self._send_arm_cmd({"op": 10, "axis": 0, "target_cmm": sid, "speed": 0})
             self._sleep(0.12)
             self._send_arm_cmd({"op": 21, "axis": 0})
+            released = True
             self._sleep(0.06)
             self._send_arm_cmd({"op": 26, "axis": 0})
         except Exception as exc:
-            try:
-                self._send_arm_cmd({"op": 10, "axis": 0, "target_cmm": self.gripper_id, "speed": 0})
-            except Exception:
-                pass
             with self._state_lock:
-                self.active = False
+                self.active = True
                 self.last_error = str(exc)
+            self._restore_locked(released)
             raise
 
         with self._state_lock:
@@ -197,123 +205,121 @@ class TrayCalController:
 
     def set_midpoint(self) -> dict[str, Any]:
         with self._io_lock:
+            if self._retry_lock:
+                raise RuntimeError("请先重试退出锁力")
             if not self.is_active():
                 self._enter_locked()
             self._send_arm_cmd({"op": 21, "axis": 0})
             self._sleep(0.06)
+            # Invalidate first. If the write or the bus fails, never use pre-midpoint ticks.
+            self._save(captured_mask=0, base_tick=None, calibration_mode="independent")
             self._send_arm_cmd({"op": 26, "axis": 2})
             with self._state_lock:
-                sid = int(self.servo_id)
-                self.captured_mask = 0
                 self.switched_at_mono = self._now()
-            tt = dict(self._load_tray_config() or {})
-            tt["servo_id"] = sid
-            tt["captured_mask"] = 0
-            tt["base_tick"] = None
-            self.base_tick = None
-            self._save_tray_config(tt)
-            self._log(f"tray servo ID={sid} midpoint calibrated to 2048")
             return self.status()
 
-    def capture(self, slot: int) -> dict[str, Any]:
-        slot_idx = int(slot)
-        if slot_idx not in (0, 1, 2):
-            raise ValueError(f"无效托盘槽位: {slot!r}，应为 0/1/2")
+    def _save(self, **patch):
+        tt = dict(self._load_tray_config() or {})
+        tt.update(patch, servo_id=2, enabled=True)
+        self._save_tray_config(tt)
+        self.sync_from_config(tt)
+
+    def _sample(self):
+        st = self.status()
+        if not st["active"]:
+            raise RuntimeError("请先进入对准（释力）")
+        if not st["telemetry_fresh"]:
+            raise RuntimeError("等待托盘舵机 ID=2 最新遥测")
+        if (not st["online"] or st["moving"] or st["err_status"] or st["torque_enabled"]
+                or st["pos"] is None):
+            raise RuntimeError("托盘离线、未释力、运动中或有故障")
+        if st["wrapped_negative"] or st["pos"] < 0:
+            raise ValueError(f"编码器已跨零（原始值 {st['pos']}），请置中 2048 后重新标定三槽")
+        return tick(st["pos"])
+
+    def _set_slot(self, slot, pos):
+        tt = self._load_tray_config() or {}
+        slots = {str(k): int(v) for k, v in (tt.get("slot_positions") or {}).items()}
+        slots[str(slot)] = pos
+        self._save(slot_positions=slots, captured_mask=int(tt.get("captured_mask", 0)) | (1 << slot),
+                   calibration_mode="independent", base_tick=None)
+        return self.status()
+
+    def set_slot(self, slot, pos):
         with self._io_lock:
-            with self._state_lock:
-                active = self.active
-                sid = int(self.servo_id)
-                switched_at = self.switched_at_mono
-                fallback_slots = dict(self.slot_positions)
-            if not active:
-                raise RuntimeError("请先点击「进入对准(释力)」切换读取托盘舵机后再记录槽位")
-            g, gc = self._read_servo_status()
-            g = g or {}
-            gc = gc or {}
-            rx_mono = float(gc.get("rx_mono") or g.get("rx_mono") or float("-inf"))
-            if rx_mono < switched_at + 0.05:
-                raise RuntimeError("正在等待托盘舵机 ID=2 最新遥测，请稍候 0.2s 再试")
-            if g.get("online") is False:
-                raise RuntimeError(f"托盘舵机 ID={sid} 离线无应答，请检查接线与供电")
-            raw_pos = gc.get("current_raw") if gc.get("current_raw") is not None else g.get("pos")
-            if raw_pos is None:
-                raise RuntimeError("托盘舵机编码器位置无效")
-            raw_int = int(raw_pos)
-            if raw_int < 0 or raw_int > 4095:
-                signed_val = _signed_servo_pos(raw_int)
-                raise ValueError(
-                    f"当前托盘舵机编码器已跨零（原始值 {raw_int} / 有符号 {signed_val}），"
-                    "请手动转到槽位1附近后点「舵机置中(2048)」，再逐槽记录"
-                )
-            # Do NOT emit op=23 here: op=23 writes into STM32's gripper calibration struct.
-            with self._state_lock:
-                self.slot_positions[str(slot_idx)] = raw_int
-                self.captured_mask = (int(self.captured_mask) | (1 << slot_idx)) & 0x07
-                new_mask = int(self.captured_mask)
-            tt = dict(self._load_tray_config() or {})
-            slots = {str(k): int(v) for k, v in (tt.get("slot_positions") or fallback_slots).items()}
-            slots[str(slot_idx)] = raw_int
-            tt["servo_id"] = sid
-            tt["slot_positions"] = slots
-            tt["captured_mask"] = new_mask
-            self._save_tray_config(tt)
-            self._log(f"tray calibration captured slot={slot_idx} raw={raw_int} (ID={sid})")
-            return self.status()
+            return self._set_slot(slot_index(slot), tick(pos))
+
+    def capture_slot(self, slot):
+        with self._io_lock:
+            return self._set_slot(slot_index(slot), self._sample())
+
+    capture = capture_slot
 
     def configure_indexing(self, step_deg=60.0, direction=1):
         with self._io_lock:
-            tt = dict(self._load_tray_config() or {})
+            tt = self._load_tray_config() or {}
             base = tt.get("base_tick")
-            # Validate even when no reference has been captured yet.
-            indexed_slots(2048 if base is None else base, step_deg, direction)
-            tt.update(step_deg=float(step_deg), direction=int(direction))
-            if base is not None:
-                tt["slot_positions"] = indexed_slots(base, step_deg, direction)
-            self._save_tray_config(tt)
-            self.sync_from_config(tt)
+            # With independent slots only store the preference. Explicit capture_base
+            # is the only way to replace hand-trimmed ticks with an inferred triplet.
+            infer = base is not None and tt.get("calibration_mode") == "single_reference"
+            slots = indexed_slots(base if infer else (0 if float(direction) > 0 else 4095),
+                                  step_deg, direction)
+            self._save(step_deg=float(step_deg), direction=int(direction),
+                       **({"slot_positions": slots} if infer else {}))
         return self.status()
 
-    def capture_base(self):
-        # Reuse fresh-ID/online/range validation without accepting arbitrary legacy slots.
-        with self._state_lock:
-            if not self.active:
-                raise RuntimeError("请先进入对准(释力)，手动将槽位0对准装料位置")
-            switched = self.switched_at_mono
-        g, gc = self._read_servo_status()
-        g, gc = g or {}, gc or {}
-        stamp = float(gc.get("rx_mono") or g.get("rx_mono") or float('-inf'))
-        if stamp < switched + .05 or self._now() - stamp > .35:
-            raise RuntimeError("等待料盘最新遥测")
-        if g.get("online") is False or g.get("moving") or g.get("err_status"):
-            raise RuntimeError("料盘离线、运动中或有故障")
-        raw = gc.get("current_raw", g.get("pos"))
-        if raw is None:
-            raise RuntimeError("料盘位置无效")
+    def capture_base(self, step_deg=None, direction=None):
         with self._io_lock:
-            tt = dict(self._load_tray_config() or {})
-            slots = indexed_slots(raw, tt.get("step_deg", 60), tt.get("direction", 1))
-            tt.update(base_tick=int(raw), slot_positions=slots, captured_mask=7,
-                      calibration_mode="single_reference")
-            self._save_tray_config(tt)
-            self.sync_from_config(tt)
+            raw = self._sample()
+            tt = self._load_tray_config() or {}
+            step = tt.get("step_deg", 60) if step_deg is None else step_deg
+            sign = tt.get("direction", 1) if direction is None else direction
+            slots = indexed_slots(raw, step, sign)
+            self._save(base_tick=raw, slot_positions=slots, captured_mask=7,
+                       step_deg=float(step), direction=int(sign), calibration_mode="single_reference")
         return self.status()
+
+    def _restore_locked(self, relock):
+        # Never interpret a failed exit as permission to rotate, even if the
+        # final switch to ID 1 went through. A retry must address ID 2 again.
+        try:
+            try:
+                if relock:
+                    if self._retry_lock:
+                        self._send_arm_cmd({"op": 10, "axis": 0, "target_cmm": 2, "speed": 0})
+                        self._sleep(.12)
+                    start = self._now()
+                    self._send_arm_cmd({"op": 22, "axis": 0})
+                    self._sleep(.12)
+                    # On 0x89-equipped boards wait for the new torque indication
+                    # before changing IDs. No position/torque query is transmitted.
+                    for _ in range(20):
+                        _, gc = self._read_servo_status()
+                        if not self._require_lock_ack and (not gc or "active" not in gc):
+                            break
+                        if (gc and gc.get("rx_mono", -math.inf) > start and gc.get("active") is False
+                                and gc.get("torque_enabled") and not gc.get("last_error")):
+                            break
+                        self._sleep(.03)
+                    else:
+                        raise RuntimeError("未确认 ID=2 重新锁力，请检查遥测并重试退出")
+            finally:
+                self._send_arm_cmd({"op": 10, "axis": 0, "target_cmm": self.gripper_id, "speed": 0})
+                self._sleep(.08)
+        except Exception as exc:
+            with self._state_lock:
+                self._retry_lock = self.active = True
+                self.last_error = str(exc)
+            raise
+        with self._state_lock:
+            self._retry_lock = self.active = False
 
     def exit(self, *, force: bool = False) -> dict[str, Any]:
         with self._io_lock:
-            with self._state_lock:
-                was_active = self.active
-                sid = int(self.servo_id)
-            if was_active or force:
-                try:
-                    if was_active:
-                        self._send_arm_cmd({"op": 22, "axis": 0})
-                        self._sleep(0.12)
-                finally:
-                    self._send_arm_cmd({"op": 10, "axis": 0, "target_cmm": self.gripper_id, "speed": 0})
-                    self._sleep(0.08)
-                    with self._state_lock:
-                        self.active = False
-                self._log(f"tray calibration exited (ID={sid} locked, restored ID={self.gripper_id})")
+            active = self.is_active()
+            if active or force:
+                self._restore_locked(active)
+                self._log(f"tray calibration exited (restored ID={self.gripper_id})")
             return self.status()
 
     def restore_gripper_id(self) -> None:
@@ -323,14 +329,6 @@ class TrayCalController:
 
     def clear(self) -> dict[str, Any]:
         with self._io_lock:
-            with self._state_lock:
-                sid = int(self.servo_id)
-                self.captured_mask = 0
-            tt = dict(self._load_tray_config() or {})
-            tt["servo_id"] = sid
-            tt["captured_mask"] = 0
-            tt["base_tick"] = None
-            self._save_tray_config(tt)
-            self.sync_from_config(tt)
+            self._save(captured_mask=0, base_tick=None, calibration_mode="independent")
             self._log("tray calibration marks cleared")
             return self.status()

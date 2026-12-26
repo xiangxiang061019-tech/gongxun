@@ -203,6 +203,9 @@ class ArmAndStationOpsTest(unittest.TestCase):
             move_timeout_s=2.0,
             tray_turntable=TrayTurntableConfig(enabled=True, servo_id=2, settle_s=0.02),
         )
+        poses.tray_turntable.captured_mask = 7
+        poses.tray_turntable.load_pose.saved = True
+        poses.tray_turntable.load_pose.work_z = 65.
         executor = ArmWorkcellExecutor(
             poses,
             send_arm_cmd=send_cmd,

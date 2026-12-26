@@ -172,6 +172,7 @@ async function refreshPlan() {
     if (pendingZone !== null || !plan?.available ||
         Number(plan.revision) !== Number(latest?.plan?.revision)) return;
     latestPlan = plan;
+    loadField();
     planRevision = Number(plan.revision);
     drawMap(latest?.status);
   } catch (err) {
@@ -491,6 +492,7 @@ async function requestPlan(zone) {
   try {
     const {plan} = await api("/api/screen/plan",{method:"POST",body:{zone},timeout:45000});
     latestPlan = plan;
+    loadField();
     planRevision = Number(plan.revision);
     latest = {...latest, plan, zone, error:""};
   } catch (err) {

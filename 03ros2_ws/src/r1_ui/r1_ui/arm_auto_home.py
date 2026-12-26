@@ -13,7 +13,7 @@ _FLOAT_PARAMS = {"lift_z_mm", "settle_s", "axis_timeout_s", "r_timeout_s", "lift
 
 
 class ArmAutoHomer:
-    """Safely auto-home R first -> (X, Z) together, restore Z limit, and lift Z."""
+    """Restore Z travel, home X/Z together, check height before R."""
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
@@ -27,6 +27,7 @@ class ArmAutoHomer:
 
         self.state = "idle"
         self.reason = ""
+        self._z_home_requested = False
         self._boot_handled = False
         self._saw_all_homed = False
         self._force_all = False
@@ -65,8 +66,8 @@ class ArmAutoHomer:
                 if not math.isfinite(val):
                     raise ValueError(f"{key} must be finite")
                 if key == "lift_z_mm":
-                    if not 75.0 <= val <= 200.0:
-                        raise ValueError("lift_z_mm must be in [75, 200]")
+                    if not 0.0 <= val <= 500.0:
+                        raise ValueError("lift_z_mm must be in [0, 500]")
                 elif key == "settle_s":
                     if not 0.0 <= val <= 10.0:
                         raise ValueError("settle_s must be in [0, 10]")
@@ -86,10 +87,11 @@ class ArmAutoHomer:
     def start_manual(self, now_mono: float = 0.0, *, force_all: bool = True) -> dict:
         with self._lock:
             self._boot_handled = True
+            self._z_home_requested = False
             self._force_all = bool(force_all)
             self._waiting_since = None
             self._reset_phase_tracking()
-            self.state = "homing_r"
+            self.state = "restoring_limits"
             self.reason = "manual_home_requested"
             self._phase_started_at = now_mono
             return self._status_locked()
@@ -149,55 +151,61 @@ class ArmAutoHomer:
         self._phase_started_at = now_mono
         self._reset_phase_tracking()
 
-    def _advance_after_homing(
-        self, next_step: str, arm_map: dict, now_mono: float, saved_z_max: float | None,
-    ) -> None:
-        order = ["homing_r", "homing_xz", "restoring_limits", "lifting_z"]
-        idx = order.index(next_step) if next_step in order else len(order)
-        for step_name in order[idx:]:
-            if step_name == "homing_r":
-                r_info = arm_map.get("2") or {}
-                if not self._force_all and r_info.get("homed") and str(r_info.get("state_name") or "") == "READY":
-                    continue
-                self._enter_phase("homing_r", now_mono, "auto_homing_r")
-                return
-            if step_name == "homing_xz":
-                x_info = arm_map.get("1") or {}
-                z_info = arm_map.get("0") or {}
-                xz_ready = (
-                    x_info.get("homed") and str(x_info.get("state_name") or "") == "READY"
-                    and z_info.get("homed") and str(z_info.get("state_name") or "") == "READY"
-                )
-                if not self._force_all and xz_ready:
-                    continue
-                self._enter_phase("homing_xz", now_mono, "auto_homing_xz")
-                return
-            if step_name == "restoring_limits":
-                z_info = arm_map.get("0") or {}
-                live_max = z_info.get("max_limit")
-                if (
-                    saved_z_max is not None
-                    and 75.0 <= float(saved_z_max) <= 500.0
-                    and (live_max is None or abs(float(live_max) - float(saved_z_max)) > 0.15)
-                ):
-                    self._enter_phase("restoring_limits", now_mono, "restoring_z_limit")
-                    return
-                continue
-            if step_name == "lifting_z":
-                if self.lift_after_home:
-                    z_info = arm_map.get("0") or {}
-                    z_lim = float(z_info.get("max_limit") or 144.7)
-                    target_z = min(self.lift_z_mm, max(75.0, z_lim - 1.0))
-                    if float(z_info.get("pos") or 0.0) < target_z - 1.5:
-                        self._enter_phase("lifting_z", now_mono, f"lifting_z_to_{target_z:.1f}")
-                        self._lift_target_z = target_z
-                        return
-                continue
-        self.state = "done"
-        self.reason = "auto_home_completed"
+    def _fail(self, reason):
+        self.state, self.reason = "failed", reason
+        self._reset_phase_tracking()
+        return []
+
+    def _finish(self):
+        self.state, self.reason = "done", "auto_home_completed"
         self._force_all = False
         self._saw_all_homed = True
         self._reset_phase_tracking()
+
+    @staticmethod
+    def _limit_matches(z, saved, rotate_min_z_mm=75.):
+        # RK telemetry resolves 0.1 mm, SET_MAX accepts 0.01 mm.
+        live = float(z.get("max_limit") or 0)
+        minimum = max(1., rotate_min_z_mm)
+        return (minimum <= live <= 500 and (saved is None or
+                (minimum <= float(saved) <= 500 and abs(live - float(saved)) <= .05001)))
+
+    def _restore(self, z, busy_axes, now, saved):
+        if saved is not None and not max(1., self._rotate_min) <= float(saved) <= 500:
+            return self._fail("invalid_saved_z_limit")
+        if now - self._phase_started_at >= self.axis_timeout_s:
+            return self._fail("z_limit_restore_timeout")
+        if z.get("state_name") != "READY" or z.get("moving") or 0 in busy_axes:
+            return []
+        # A newly booted Z is not homed yet. Restore before HOME, and never
+        # mistake a service ACK or an old cached maximum for a fresh readback.
+        if saved is not None and not self._cmd_sent:
+            self._cmd_sent, self._cmd_sent_at = True, now
+            return [{"op": 13, "axis": 0, "target_cmm": round(float(saved)*100)}]
+        if not self._limit_matches(z, saved, self._rotate_min) or float(z["rx_mono"]) <= self._cmd_sent_at:
+            return []
+        self._enter_phase("homing_xz", now, "auto_homing_xz")
+        return []
+
+    def _after_xz(self, arm_map, now):
+        z, r = arm_map["0"], arm_map["2"]
+        pos, top = float(z["pos"]), float(z["max_limit"])
+        if not math.isfinite(pos) or (self._z_home_requested and
+                                     min(abs(pos), abs(pos - top)) > .20):
+            return self._fail("z_home_reference_invalid")
+        # Legacy S2-lock reports zero after bottom HOME. New zup reports
+        # the calibrated top. Only an actual R move needs a clearance lift.
+        rotate = self._force_all and r.get("homed") and abs(float(r["pos"])) > 1.2
+        target = self._rotate_min if rotate else 0.
+        if self.lift_after_home:
+            target = max(target, min(self.lift_z_mm, max(self._rotate_min, top - 1.)))
+        if target > top:
+            return self._fail("r_clearance_above_z_limit")
+        if pos < target and target > 0:
+            self._enter_phase("lifting_z", now, "lifting_z_for_clearance")
+            self._lift_target_z = target
+        else:
+            self._enter_phase("homing_r", now, "auto_homing_r")
 
     def _step_home_r(
         self,
@@ -219,16 +227,20 @@ class ArmAutoHomer:
 
         if not self._cmd_sent:
             if not self._force_all and r_homed and r_state == "READY":
-                self._advance_after_homing("homing_xz", arm_map, now_mono, saved_z_max)
+                self._finish()
                 return []
-            if 2 in busy_axes:
+            if now_mono - self._phase_started_at > self.r_timeout_s:
+                return self._fail("homing_axis_2_timeout")
+            if 2 in busy_axes or r_state != "READY" or r_info.get("moving"):
                 return []
             z_info = arm_map.get("0") or {}
             z_homed = bool(z_info.get("homed"))
             z_pos = float(z_info.get("pos") or 0.0)
             self._cmd_sent = True
             self._cmd_sent_at = now_mono
-            if r_homed and r_state == "READY" and abs(r_pos) > 1.2 and z_homed and z_pos >= 75.0:
+            if r_homed and abs(r_pos) > 1.2:
+                if not z_homed or not z_pos >= self._rotate_min:
+                    return self._fail("r_clearance_not_confirmed")
                 self._r_move_to_zero = True
                 self._saw_phase_active = False
                 return [{"op": 2, "axis": 2, "target_cmm": 0, "speed": 750, "accel": 100}]
@@ -246,7 +258,7 @@ class ArmAutoHomer:
                 and 2 not in busy_axes
                 and (self._saw_phase_active or (now_mono - self._cmd_sent_at) >= 0.4)
             ):
-                self._advance_after_homing("homing_xz", arm_map, now_mono, saved_z_max)
+                self._finish()
                 return []
             if (now_mono - self._phase_started_at) > max(self.r_timeout_s, 10.0):
                 self.state = "failed"
@@ -259,7 +271,7 @@ class ArmAutoHomer:
             self._saw_phase_active = True
         done_ready = r_homed and r_state == "READY" and 2 not in busy_axes
         if done_ready and (self._saw_phase_active or (now_mono - self._cmd_sent_at) >= 0.8):
-            self._advance_after_homing("homing_xz", arm_map, now_mono, saved_z_max)
+            self._finish()
             return []
         if (now_mono - self._phase_started_at) > self.r_timeout_s:
             self.state = "failed"
@@ -291,9 +303,13 @@ class ArmAutoHomer:
             state_name = str(info.get("state_name") or "")
             homed = bool(info.get("homed"))
             if not self._xz_sent[ax_str]:
-                if not self._force_all and homed and state_name == "READY":
+                if ax_int in busy_axes or state_name != "READY" or info.get("moving"):
+                    continue
+                if not self._force_all and homed:
                     ax_done[ax_str] = True
                 elif ax_int not in busy_axes:
+                    if ax_str == "0":
+                        self._z_home_requested = True
                     self._xz_sent[ax_str] = True
                     self._xz_sent_at[ax_str] = now_mono
                     self._xz_saw_active[ax_str] = (state_name in ("INIT", "HOMING")) or (not homed)
@@ -304,13 +320,14 @@ class ArmAutoHomer:
                 ax_done[ax_str] = (
                     homed
                     and state_name == "READY"
-                    and ax_int not in busy_axes
+                    and not info.get("moving") and ax_int not in busy_axes
+                    and float(info["rx_mono"]) > self._xz_sent_at[ax_str]
                     and (self._xz_saw_active[ax_str] or (now_mono - self._xz_sent_at[ax_str]) >= 0.8)
                 )
         if cmds:
             return cmds
         if ax_done["1"] and ax_done["0"]:
-            self._advance_after_homing("restoring_limits", arm_map, now_mono, saved_z_max)
+            self._after_xz(arm_map, now_mono)
             return []
         if (now_mono - self._phase_started_at) > self.axis_timeout_s:
             self.state = "failed"
@@ -329,6 +346,7 @@ class ArmAutoHomer:
         busy_axes=(),
         saved_z_max: float | None = None,
         external_busy: bool = False,
+        rotate_min_z_mm: float = 75.,
     ) -> list[dict]:
         with self._lock:
             active_now = self.state in (
@@ -397,86 +415,48 @@ class ArmAutoHomer:
                 self._boot_handled = True
                 self._waiting_since = None
                 self._force_all = False
-                self._advance_after_homing("homing_r", arm_map, now_mono, saved_z_max)
-                # Fall through into immediate first command
+                self._z_home_requested = False
+                self._enter_phase("restoring_limits", now_mono, "restoring_z_limit")
 
-            if self.state == "homing_r":
-                cmds = self._step_home_r(arm_map, busy_axes, now_mono, saved_z_max)
-                if cmds or self.state != "homing_xz":
+            if not self.is_active():
+                return []
+            for ax in _AXES:
+                if not self._axis_healthy(arm_map[ax]):
+                    return self._fail(f"axis_{ax}_fault")
+            self._rotate_min = 75. if rotate_min_z_mm is None else float(rotate_min_z_mm)
+            if not 0. <= self._rotate_min <= 220.:
+                return self._fail("invalid_rotate_min_z")
+            z = arm_map["0"]
+            if self.state == "restoring_limits":
+                cmds = self._restore(z, busy_axes, now_mono, saved_z_max)
+                if self.state != "homing_xz":
                     return cmds
-
+            if not self._limit_matches(z, saved_z_max, self._rotate_min):
+                return self._fail("z_limit_changed")
             if self.state == "homing_xz":
                 cmds = self._step_home_xz(arm_map, busy_axes, now_mono, saved_z_max)
-                if cmds or self.state not in ("restoring_limits", "lifting_z"):
+                if self.state not in ("lifting_z", "homing_r"):
                     return cmds
-
-            if self.state == "restoring_limits":
-                z_info = arm_map.get("0") or {}
-                live_max = z_info.get("max_limit")
-                if (
-                    saved_z_max is None
-                    or (live_max is not None and abs(float(live_max) - float(saved_z_max)) <= 0.15)
-                    or (now_mono - self._phase_started_at) >= 1.2
-                ):
-                    self._advance_after_homing("lifting_z", arm_map, now_mono, saved_z_max)
-                    if self.state != "lifting_z":
-                        return []
-                else:
-                    if not self._cmd_sent and 0 not in busy_axes:
-                        self._cmd_sent = True
-                        self._cmd_sent_at = now_mono
-                        return [{
-                            "op": 13,
-                            "axis": 0,
-                            "target_cmm": int(round(float(saved_z_max) * 100.0)),
-                        }]
-                    return []
-
+            if not z.get("homed") or not arm_map["1"].get("homed"):
+                return self._fail("xz_reference_lost")
             if self.state == "lifting_z":
-                z_info = arm_map.get("0") or {}
-                if not self._axis_healthy(z_info) or not z_info.get("homed"):
-                    self.state = "failed"
-                    self.reason = "lifting_z_fault"
-                    self._reset_phase_tracking()
+                if now_mono - self._phase_started_at > self.lift_timeout_s:
+                    return self._fail("lifting_z_timeout")
+                if z.get("state_name") != "READY" or z.get("moving") or 0 in busy_axes:
                     return []
-                z_lim = float(z_info.get("max_limit") or 144.7)
-                target_z = min(self.lift_z_mm, max(75.0, z_lim - 1.0))
-                self._lift_target_z = target_z
-                z_pos = float(z_info.get("pos") or 0.0)
-                z_state = str(z_info.get("state_name") or "")
-                if not self._cmd_sent:
-                    if z_pos >= target_z - 1.5 and z_state == "READY":
-                        self.state = "done"
-                        self.reason = "auto_home_completed"
-                        self._force_all = False
-                        self._saw_all_homed = True
-                        self._reset_phase_tracking()
+                if float(z["pos"]) < self._lift_target_z:
+                    if self._cmd_sent:
                         return []
-                    if z_state == "READY" and 0 not in busy_axes:
-                        self._cmd_sent = True
-                        self._cmd_sent_at = now_mono
-                        return [{
-                            "op": 2,
-                            "axis": 0,
-                            "target_cmm": int(round(target_z * 100.0)),
-                            "speed": 900,
-                            "accel": 320,
-                        }]
-                    return []
-                if z_state == "READY" and abs(z_pos - target_z) <= 1.5 and 0 not in busy_axes:
-                    self.state = "done"
-                    self.reason = "auto_home_completed"
-                    self._force_all = False
-                    self._saw_all_homed = True
-                    self._reset_phase_tracking()
-                    return []
-                if (now_mono - self._phase_started_at) > self.lift_timeout_s:
-                    self.state = "failed"
-                    self.reason = "lifting_z_timeout"
-                    self._reset_phase_tracking()
-                    return []
-                return []
-
+                    self._cmd_sent = True
+                    self._cmd_sent_at = now_mono
+                    return [{"op": 2, "axis": 0, "target_cmm": round(self._lift_target_z*100),
+                             "speed": 900, "accel": 320}]
+                self._enter_phase("homing_r", now_mono, "auto_homing_r")
+            if self.state == "homing_r":
+                if any(arm_map[k].get("state_name") != "READY" or arm_map[k].get("moving")
+                       or int(k) in busy_axes for k in ("0", "1")):
+                    return self._fail("xz_not_stationary")
+                return self._step_home_r(arm_map, busy_axes, now_mono, saved_z_max)
             return []
 
     def status(self) -> dict:

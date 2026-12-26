@@ -5,6 +5,7 @@ from __future__ import annotations
 VISION_MODES = (
     "default",
     "idle",
+    "station_qr",
     "turntable",
     "material_pickup",
     "turntable_pick",
@@ -18,6 +19,7 @@ _MODE_ALIASES = {
     "default": "default",
     "auto": "default",
     "idle": "idle",
+    "station_qr": "station_qr",
     "0x01": "idle",
     "1": "idle",
     "turntable": "turntable",
@@ -72,9 +74,9 @@ def compute_mode_flags(mode: str, default_flags: dict | None = None) -> dict:
             "pickup_every": max(1, int(base.get("pickup_every", 3))),
             "stacked_every": max(1, int(base.get("stacked_every", 3))),
         }
-    if norm == "idle":
+    if norm in ("idle", "station_qr"):
         return {
-            "mode": "idle",
+            "mode": norm,
             "materials": False,
             "rings": False,
             "turntable": False,

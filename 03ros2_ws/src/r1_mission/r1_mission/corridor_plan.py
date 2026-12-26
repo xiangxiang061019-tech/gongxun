@@ -60,6 +60,33 @@ class CorridorNetwork:
                 return True
         return (x in self.x and self.y[0] <= y <= self.y[-1])
 
+    def center_axes(self, field):
+        """Find the middle of opposing obstacle edges on both cross arms."""
+        if len(self.x) != 3 or len(self.y) != 3:
+            raise ValueError("OPS centering requires a three-by-three corridor network")
+
+        def middle(axes, crossing, swap=False):
+            centers = []
+            for side in (0, 2):
+                probe = (crossing[1] + crossing[side]) / 2.0
+                spans = []
+                for x, y, hx, hy in field.boxes:
+                    cross, along, cross_half, half = (y, x, hy, hx) if swap else (x, y, hx, hy)
+                    if abs(cross - probe) < cross_half:
+                        spans.append((along - half, along + half))
+                low = max((b for _, b in spans if b <= axes[1]), default=-math.inf)
+                high = min((a for a, _ in spans if a >= axes[1]), default=math.inf)
+                center = (low + high) / 2.0
+                if not math.isfinite(center) or abs(center - axes[1]) > field.resolution:
+                    raise ValueError("Opposing yellow-zone edges do not define the configured centerline")
+                centers.append(center)
+            if abs(centers[0] - centers[1]) > field.resolution:
+                raise ValueError("Inconsistent yellow-zone aisle centers")
+            # Avoid carrying float32 costmap origin noise into the path.
+            return round(sum(centers) / 2.0, 6)
+
+        return middle(self.x, self.y, True), middle(self.y, self.x)
+
     def _access(self, pose, recover):
         if pose[:2] in self.gates:
             return (Pose(*self.gates[pose[:2]], pose.yaw),)

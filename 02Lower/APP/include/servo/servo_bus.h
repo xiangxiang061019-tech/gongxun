@@ -34,6 +34,7 @@
 
 #define SERVO_BROADCAST_ID    0xFEU
 #define SERVO_POS_MAX         4095U /* 0~360° */
+#define SERVO_TORQUE_MIDPOINT 0x80U /* 飞特协议：写 0x80 到 TORQUE_EN 将当前物理位置设为 2048 中位 */
 
 #define SERVO_CAL_POINT_CLOSED 0U
 #define SERVO_CAL_POINT_CENTER 1U
@@ -84,9 +85,12 @@ void servo_task(void *argument);
 
 /* 下发目标位置；pos 0~4095，speed 单位按舵机说明书（0 表示不限），time_ms 预留 */
 uint8_t servo_set_position(uint16_t pos, uint16_t speed, uint16_t time_ms);
+/* 控制同总线其它 ID 总线舵机（如车载储料转盘 ID=2） */
+uint8_t servo_set_aux_position(uint8_t id, uint16_t pos, uint16_t speed, uint16_t time_ms);
 
 /* Manual calibration can release the servo before the operator moves it. */
 void servo_set_torque(uint8_t enabled);
+void servo_calibrate_midpoint(void);
 uint8_t servo_get_torque_enabled(void);
 
 /* Capture closed/center/open raw positions from live servo feedback. */
@@ -123,6 +127,8 @@ void servo_rx_chunk(uint16_t size);
 
 /* 立即发一次 PING（异步） */
 void servo_tx_complete(void);
+void servo_tx_aborted(void);
+void servo_rx_aborted(void);
 
 /* 遥测数据结构 */
 typedef struct

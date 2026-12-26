@@ -4,10 +4,39 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+from statistics import median
 import time
 
 from .drive_plan import Pose, wrap
 from .mission_definition import StartZone, map_to_odom_yaw
+
+
+def start_yaw_bias_deg(samples, reset_yaw_deg: float, now: float) -> float | None:
+    """Estimate a small zero bias at the physically aligned local origin.
+
+    Use raw odometry only, before enabling motion. A missing or unstable
+    window leaves the configured reset heading intact.
+    """
+    if not samples or not 0. <= now - samples[-1].stamp <= .12:
+        return None
+    end = samples[-1].stamp
+    window = [s for s in samples if end - s.stamp <= .32]
+    if end - window[0].stamp < .20:
+        return None
+    offsets = []
+    previous = None
+    for sample in window:
+        if previous is not None and not 0. < sample.stamp - previous <= .06:
+            return None
+        previous = sample.stamp
+        x, y, yaw = sample.pose
+        if not math.hypot(x, y) <= .002:
+            return None
+        offsets.append(math.degrees(wrap(yaw - math.radians(reset_yaw_deg))))
+    if max(offsets) - min(offsets) > .30:
+        return None
+    bias = median(offsets)
+    return bias if abs(bias) <= 1.0 else None
 
 
 @dataclass(frozen=True)
@@ -50,6 +79,13 @@ class OpsUpdateConfig:
     allowed_stages: tuple[str, ...] = ("ROUGH_1", "STORAGE_1", "ROUGH_2", "STORAGE_2")
 
 
+def pose_mm(pose):
+    if pose is None:
+        return None
+    return dict(x_mm=round(pose.x*1000., 3), y_mm=round(pose.y*1000., 3),
+                yaw_deg=round(math.degrees(pose.yaw), 4))
+
+
 @dataclass(frozen=True)
 class OpsUpdateResult:
     """Outcome of a single Update_OPS calibration attempt."""
@@ -72,6 +108,7 @@ class OpsUpdateResult:
             "accepted": bool(self.accepted),
             "stage": self.stage,
             "reason": self.reason,
+            "ops_before": pose_mm(self.before_map_pose),
             "dx_mm": round(float(self.dx_mm), 2) if math.isfinite(self.dx_mm) else None,
             "dy_mm": round(float(self.dy_mm), 2) if math.isfinite(self.dy_mm) else None,
             "dist_mm": round(float(self.dist_mm), 2) if math.isfinite(self.dist_mm) else None,
@@ -91,9 +128,9 @@ class OpsDriftCorrector:
         self.history: list[OpsUpdateResult] = []
 
     def reset_to_start_zone(
-        self, start: StartZone, ops_reset_ros_yaw_deg: float = 0.0
+        self, start: StartZone, ops_reset_ros_yaw_deg: float = 0.0, *, ops_mount_yaw_deg: float = 0.
     ) -> RigidTransform2D:
-        dyaw = map_to_odom_yaw(start, ops_reset_ros_yaw_deg)
+        dyaw = map_to_odom_yaw(start, ops_reset_ros_yaw_deg, ops_mount_yaw_deg)
         self.transform = RigidTransform2D(float(start.x), float(start.y), dyaw)
         self.initialized = True
         self.history.clear()
@@ -138,6 +175,32 @@ class OpsDriftCorrector:
         )
         self.history.append(res)
         return res
+
+    def update_from_window(self, stage, target, samples, *, aligned, now_mono=None):
+        """Use the existing visual settling interval. Never reset the OPS board."""
+        now = time.monotonic() if now_mono is None else now_mono
+        if not samples or not aligned or not self.cfg.enabled or stage not in self.cfg.allowed_stages:
+            return self.update_from_station(stage, target, None, aligned=aligned, now_mono=now)
+        last = samples[-1]
+        window = [s for s in samples if last.stamp - s.stamp <= .125]
+        if not 0. <= now - last.stamp <= self.cfg.odom_max_age_s:
+            return self._reject(stage, "odom_stale", target, last.pose, now)
+        if (last.stamp - window[0].stamp < .08 or len(window) < 3 or
+                any(not 0. < b.stamp-a.stamp <= .06 for a, b in zip(window, window[1:]))):
+            return self._reject(stage, "unstable_window", target, last.pose, now)
+        for sample in window:
+            vx, vy, wz = sample.velocity
+            if (not all(map(math.isfinite, (*sample.pose, vx, vy, wz))) or
+                    math.hypot(vx, vy) > self.cfg.max_linear_speed_mps or
+                    abs(wz) > self.cfg.max_angular_speed_rps or
+                    math.hypot(sample.pose.x-last.pose.x, sample.pose.y-last.pose.y) > .002 or
+                    abs(wrap(sample.pose.yaw-last.pose.yaw)) > math.radians(.5)):
+                return self._reject(stage, "not_stationary", target, last.pose, now)
+        anchor = last.pose.yaw
+        pose = Pose(median(s.pose.x for s in window), median(s.pose.y for s in window),
+                    wrap(anchor + median(wrap(s.pose.yaw-anchor) for s in window)))
+        return self.update_from_station(stage, target, pose, last.velocity, last.stamp,
+                                        aligned=aligned, now_mono=now)
 
     def update_from_station(
         self,

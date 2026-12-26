@@ -4,12 +4,14 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 import math
+from r1_mission.below_grab import is_below_turntable_center, solve_below_center_xr
+from r1_mission.servo_tray import integer, slot_index
 import threading
 import time
 from typing import Any, Callable
 from .turntable_alignment import CircleGate, StopGate, alignment_velocity
 
-Z_ROTATE_SAFE_MIN_MM = 75.0
+from r1_mission.workcell_config import rotate_gate
 COLOR_NAMES = {
     0: "任意色",
     1: "红",
@@ -35,67 +37,6 @@ _OBS_DECAY_PX = 8.0
 _OBS_MAX_VEL_PX_S = 1500.0
 _X_SOFT_MARGIN_MM = 1.5
 _X_LIMIT_LOOKAHEAD_S = 0.16
-
-
-def is_below_turntable_center(
-    u: float,
-    v: float,
-    cx_tt: float,
-    cy_tt: float,
-    radius_px: float,
-    *,
-    min_dv_px: float = 20.0,
-    half_width_px: float = 420.0,
-    max_radius_ratio: float = 1.15,
-) -> bool:
-    """Return True iff pixel (u, v) lies inside the catch window below turntable center."""
-    if not all(math.isfinite(val) for val in (u, v, cx_tt, cy_tt, radius_px)):
-        return False
-    du = float(u) - float(cx_tt)
-    dv = float(v) - float(cy_tt)
-    if dv < float(min_dv_px):
-        return False
-    if float(half_width_px) > 0.0 and abs(du) > float(half_width_px):
-        return False
-    if float(radius_px) > 20.0 and float(max_radius_ratio) > 0.0:
-        if math.hypot(du, dv) > float(radius_px) * float(max_radius_ratio):
-            return False
-    return True
-
-
-def solve_below_center_xr(
-    u: float,
-    v: float,
-    *,
-    obs_x_mm: float,
-    obs_r_deg: float,
-    target_u: float,
-    target_v: float,
-    px_per_mm_u: float,
-    px_per_mm_v: float,
-    polar_l0_mm: float,
-    sign_x: float,
-    sign_r: float,
-    x_min_mm: float,
-    x_max_mm: float,
-    r_min_deg: float,
-    r_max_deg: float,
-) -> tuple[float, float, bool, str]:
-    """Solve real-time polar arm (X_mm, R_deg) from image pixel (u, v) relative to observation pose."""
-    du = float(u) - float(target_u)
-    dv = float(v) - float(target_v)
-    dr_mm = float(sign_x) * (dv / max(float(px_per_mm_v), 1e-6))
-    dt_mm = float(sign_r) * (du / max(float(px_per_mm_u), 1e-6))
-    r_t = (float(polar_l0_mm) + float(obs_x_mm)) + dr_mm
-    if not math.isfinite(r_t) or r_t <= 5.0:
-        return 0.0, round(float(obs_r_deg), 2), False, "target_behind_pivot"
-    x_target = round(math.hypot(r_t, dt_mm) - float(polar_l0_mm), 2)
-    r_target = round(float(obs_r_deg) + math.degrees(math.atan2(dt_mm, r_t)), 2)
-    if x_target < float(x_min_mm) or x_target > float(x_max_mm):
-        return x_target, r_target, False, "x_out_of_range"
-    if r_target < float(r_min_deg) or r_target > float(r_max_deg):
-        return x_target, r_target, False, "r_out_of_range"
-    return x_target, r_target, True, "ok"
 
 
 def resolve_color_id(value: Any) -> int:
@@ -502,22 +443,8 @@ class ChassisArmServoConfig:
     open_wait_s: float = 0.35
     open_timeout_s: float = 2.0    # 开爪到位轮询上限（夹爪行程长时要等得住）
     place_in_tray: bool = True
-    tray_x_mm: float = 20.0
-    tray_r_deg: float = -85.0
-    tray_place_z_mm: float = 65.0
-    tray_pose_taught: bool = False
     tray_slot: int = 0
     auto_next_slot: bool = True
-    tray_speed: int = 500
-    tray_settle_s: float = 0.55
-    # 夹住后抬升到的高度（0 = 用 safe_z）。托盘投放位比 safe_z 低，抬到中间高度
-    # 就能省掉"抬到顶再降下来"的往返行程。
-    post_grab_lift_z_mm: float = 0.0
-    # 入盘时把"摆到托盘位"和"降到投放高度"合成一次联动（省一次指令往返）。
-    merge_tray_approach: bool = False
-    # 放完盘后立刻把托盘预转到下一个槽位：一是视觉上能看到“进下一槽”，
-    # 二是把这次转动挪出「停转后 4s」窗口。
-    pre_rotate_next_slot: bool = False
     loop_dt_s: float = 0.03
 
     def to_dict(self) -> dict[str, Any]:
@@ -627,10 +554,9 @@ class ChassisArmServoRunner:
         "kp_yaw", "yaw_deadband_deg", "max_yaw_deg_s",
         "fence_x_mm", "fence_y_mm", "fence_soft_margin_mm",
         "descent_timeout_s", "close_wait_s", "open_wait_s", "open_timeout_s", "close_settle_s",
-        "tray_x_mm", "tray_r_deg", "tray_place_z_mm", "tray_settle_s", "loop_dt_s",
-        "post_grab_lift_z_mm",
+        "loop_dt_s",
     )
-    _INT_FIELDS = ("x_accel", "z_speed", "z_accel", "grip_speed", "tray_slot", "tray_speed", "grab_all_count",
+    _INT_FIELDS = ("x_accel", "z_speed", "z_accel", "grip_speed", "tray_slot", "grab_all_count",
                    "search_max_steps", "search_confirm_frames", "arm_servo_max_iters",
                    "x_sat_max_retries", "moving_frames_required", "stop_frames_required",
                    "pre_descent_retries", "confirm_max_correct_iters")
@@ -641,8 +567,8 @@ class ChassisArmServoRunner:
         "lead_grab_enabled",
         "require_stable", "use_chassis_vx", "use_ops_fence", "require_ops",
         "below_center_grab_mode", "return_to_observe_after_place", "freeze_chassis_after_align",
-        "place_in_tray", "tray_pose_taught", "auto_next_slot", "pre_rotate_next_slot",
-        "merge_tray_approach", "use_r_velocity_servo", "r_damp_enabled", "r_posicast_enabled", "auto_jacobian", "r_scan_enabled", "track_confirm_mode", "predict_enabled", "grab_while_moving", "circle_detect_enabled",
+        "place_in_tray", "auto_next_slot",
+        "use_r_velocity_servo", "r_damp_enabled", "r_posicast_enabled", "auto_jacobian", "r_scan_enabled", "track_confirm_mode", "predict_enabled", "grab_while_moving", "circle_detect_enabled",
     )
 
     def __init__(
@@ -664,7 +590,7 @@ class ChassisArmServoRunner:
             tuple[float, float, float],
         ],
         move_gripper: Callable[[str, int], None],
-        rotate_tray_slot: Callable[[int, int], None],
+        tray_action: Callable[[int, str, threading.Event], Any],
         stop_arm_axes: Callable[[], None],
         read_chassis_stopped=None,
         read_arm_tuning: Callable[[], dict[str, dict[str, float]]] | None = None,
@@ -685,7 +611,7 @@ class ChassisArmServoRunner:
         self._move_axis = move_axis
         self._move_xzr = move_xzr
         self._move_gripper = move_gripper
-        self._rotate_tray_slot = rotate_tray_slot
+        self._tray_action = tray_action
         self._stop_arm_axes = stop_arm_axes
         self._read_chassis_stopped = read_chassis_stopped
         self._read_arm_tuning = read_arm_tuning
@@ -750,6 +676,10 @@ class ChassisArmServoRunner:
     def is_active(self) -> bool:
         with self._lock:
             return bool(self._active or (self._thread is not None and self._thread.is_alive()))
+
+    def _rotate_gate(self):
+        tuning = (self._read_arm_tuning() or {}) if self._read_arm_tuning else {}
+        return rotate_gate((tuning.get("2") or tuning.get(2) or {}).get("rotate_min_z_mm"))
 
     def _arm_tuning_snapshot(self) -> dict[str, dict[str, float]]:
         if self._read_arm_tuning is None:
@@ -871,11 +801,11 @@ class ChassisArmServoRunner:
                 if key in kwargs and kwargs[key] is not None:
                     setattr(cfg, key, bool(kwargs[key]))
 
-            cfg.safe_z_mm = max(Z_ROTATE_SAFE_MIN_MM, cfg.safe_z_mm)
+            cfg.safe_z_mm = max(self._rotate_gate(), cfg.safe_z_mm)
             cfg.observe_x_mm = _clamp(cfg.observe_x_mm, 0.0, 250.0)
             cfg.observe_r_deg = _clamp(cfg.observe_r_deg, -180.0, 360.0)
-            cfg.observe_z_mm = _clamp(cfg.observe_z_mm, Z_ROTATE_SAFE_MIN_MM, 260.0)
-            cfg.start_z_mm = max(Z_ROTATE_SAFE_MIN_MM, cfg.start_z_mm)
+            cfg.observe_z_mm = _clamp(cfg.observe_z_mm, self._rotate_gate(), 260.0)
+            cfg.start_z_mm = max(self._rotate_gate(), cfg.start_z_mm)
             cfg.grab_z_mm = _clamp(cfg.grab_z_mm, 0.0, cfg.safe_z_mm)
             cfg.blind_z_mm = _clamp(cfg.blind_z_mm, cfg.grab_z_mm, cfg.safe_z_mm)
             cfg.turntable_slot_ratio = _clamp(cfg.turntable_slot_ratio, 0.2, 1.2)
@@ -969,7 +899,7 @@ class ChassisArmServoRunner:
             cfg.still_px = max(0.5, cfg.still_px)
             cfg.still_dwell_s = _clamp(cfg.still_dwell_s, 0.02, 5.0)
             cfg.below_wait_timeout_s = max(0.0, cfg.below_wait_timeout_s)
-            cfg.grab_all_count = max(1, min(6, cfg.grab_all_count))
+            cfg.grab_all_count = max(1, min(3, cfg.grab_all_count))
             cfg.freeze_lock_timeout_s = _clamp(cfg.freeze_lock_timeout_s, 0.0, 120.0)
             cfg.deadband_px = _clamp(cfg.deadband_px, 0.0, 100.0)
             cfg.lock_tol_u_px = _clamp(cfg.lock_tol_u_px, 2.0, 150.0)
@@ -1004,8 +934,6 @@ class ChassisArmServoRunner:
             cfg.close_wait_s = _clamp(cfg.close_wait_s, 0.05, 3.0)
             cfg.open_wait_s = _clamp(cfg.open_wait_s, 0.05, 3.0)
             cfg.tray_slot = max(0, min(2, cfg.tray_slot))
-            cfg.tray_speed = max(0, min(4095, cfg.tray_speed))
-            cfg.tray_settle_s = _clamp(cfg.tray_settle_s, 0.1, 3.0)
             cfg.loop_dt_s = _clamp(cfg.loop_dt_s, 0.015, 0.10)
             return self.status()
 
@@ -1026,7 +954,7 @@ class ChassisArmServoRunner:
             r_pos = float((arm.get("2") or arm.get(2))["pos"])
             self.config.observe_x_mm = round(x_pos, 2)
             self.config.observe_r_deg = round(r_pos, 2)
-            self.config.observe_z_mm = round(max(Z_ROTATE_SAFE_MIN_MM, z_pos), 2)
+            self.config.observe_z_mm = round(max(self._rotate_gate(), z_pos), 2)
             self.config.use_observe_pose = True
             self._detail = (
                 f"已记当前为观测对圆位 X={self.config.observe_x_mm:.2f}mm, "
@@ -1046,31 +974,11 @@ class ChassisArmServoRunner:
             r_pos = float((arm.get("2") or arm.get(2))["pos"])
             self.config.start_x_mm = round(x_pos, 2)
             self.config.start_r_deg = round(r_pos, 2)
-            self.config.start_z_mm = round(max(Z_ROTATE_SAFE_MIN_MM, z_pos), 2)
+            self.config.start_z_mm = round(max(self._rotate_gate(), z_pos), 2)
             self.config.move_to_start_pose = True
             self._detail = (
                 f"已记当前为追踪起点 X={self.config.start_x_mm:.2f}mm, "
                 f"R={self.config.start_r_deg:.2f}°, Z={self.config.start_z_mm:.2f}mm"
-            )
-            self._log(self._detail)
-            return self.status()
-
-    def teach_tray_pose(self, arm_map: dict | None = None) -> dict[str, Any]:
-        with self._lock:
-            if self.is_active():
-                raise RuntimeError("chassis_arm_servo_running")
-            arm = arm_map if arm_map is not None else (self._read_arm_state() or {})
-            self._require_homed_axes(arm, ("0", "1", "2"))
-            z_pos = float((arm.get("0") or arm.get(0))["pos"])
-            x_pos = float((arm.get("1") or arm.get(1))["pos"])
-            r_pos = float((arm.get("2") or arm.get(2))["pos"])
-            self.config.tray_x_mm = round(x_pos, 2)
-            self.config.tray_r_deg = round(r_pos, 2)
-            self.config.tray_place_z_mm = round(z_pos, 2)
-            self.config.tray_pose_taught = True
-            self._detail = (
-                f"已记当前为装盘位 X={self.config.tray_x_mm:.2f}mm, "
-                f"R={self.config.tray_r_deg:.2f}°, Z={self.config.tray_place_z_mm:.2f}mm"
             )
             self._log(self._detail)
             return self.status()
@@ -1162,9 +1070,6 @@ class ChassisArmServoRunner:
                 raise RuntimeError(f"axis_{ax}_not_ready")
             if info.get("fault") or info.get("bus_faulted") or info.get("motion_blocked"):
                 raise RuntimeError(f"axis_{ax}_fault")
-        if mode == "grab_all" or (mode in ("full_grab", "preview_tray") and place_in_tray):
-            if not self.config.tray_pose_taught:
-                raise RuntimeError("请先示教装盘位（将机械臂移到车载托盘落料处后点击「记当前为装盘位(X/R/Z)」）")
         if mode in ("full_grab", "grab_all"):
             grp = self._read_gripper_state() or {}
             if int(grp.get("err_status") or 0) != 0:
@@ -1179,7 +1084,7 @@ class ChassisArmServoRunner:
     def start_go_observe(self) -> dict[str, Any]:
         with self._lock:
             cfg = self._precheck("go_observe", False)
-            obs_z = max(Z_ROTATE_SAFE_MIN_MM, cfg.observe_z_mm)
+            obs_z = max(self._rotate_gate(), cfg.observe_z_mm)
             self._cancel.clear()
             self._active = True
             self._mode = "go_observe"
@@ -1201,7 +1106,7 @@ class ChassisArmServoRunner:
 
     def _run_go_observe(self, cfg: ChassisArmServoConfig) -> None:
         try:
-            obs_z = max(Z_ROTATE_SAFE_MIN_MM, cfg.observe_z_mm)
+            obs_z = max(self._rotate_gate(), cfg.observe_z_mm)
             x_arr, z_arr, r_arr = self._move_xzr_tuned(cfg.observe_x_mm, obs_z, cfg.observe_r_deg, cfg)
             self._open_for_observation(cfg)
             self._set_state(
@@ -1224,10 +1129,20 @@ class ChassisArmServoRunner:
                 detail=f"前往观测位终止: {reason}",
             )
 
+    def select_tray_slot(self, slot):
+        with self._lock:
+            if self._active:
+                raise RuntimeError("抓取中不能切换起始料盘")
+            self.config.tray_slot = slot_index(slot)
+
     def start_preview_tray(self, slot: int | None = None) -> dict[str, Any]:
         with self._lock:
-            use_slot = self.config.tray_slot if slot is None else max(0, min(2, int(slot)))
+            if self._active:
+                raise RuntimeError("chassis_arm_servo_running")
+            use_slot = self.config.tray_slot if slot is None else slot_index(slot)
             cfg = self._precheck("preview_tray", True)
+            self._tray_action(use_slot, "check", self._cancel)
+            self.config.tray_slot = use_slot
             self._cancel.clear()
             self._active = True
             self._mode = "preview_tray"
@@ -1247,20 +1162,12 @@ class ChassisArmServoRunner:
 
     def _run_preview_tray(self, cfg: ChassisArmServoConfig, slot: int) -> None:
         try:
-            t_tray = self._now()
-            try:
-                self._rotate_tray_slot(int(slot), int(cfg.tray_speed))
-            except TypeError:
-                self._rotate_tray_slot(int(slot))
-            x_arr, z_arr, r_arr = self._move_xzr_tuned(cfg.tray_x_mm, cfg.safe_z_mm, cfg.tray_r_deg, cfg)
-            rem = cfg.tray_settle_s - (self._now() - t_tray)
-            if rem > 0.0:
-                self._sleep_cancelable(rem)
+            self._tray_action(slot, "go_safe", self._cancel)
             self._set_state(
                 active=False,
                 state="done",
                 reason="preview_tray_ok",
-                detail=f"已悬停在槽位 {slot} 上方 X={x_arr:.1f}mm R={r_arr:.1f}° Z={z_arr:.1f}mm（未下降）",
+                detail=f"已转至槽 {slot}，机械臂已到统一安全位",
             )
         except Exception as exc:
             try:
@@ -1294,18 +1201,24 @@ class ChassisArmServoRunner:
             raise ValueError(f"unsupported mode: {mode!r}")
         cid = 0 if str(color) == "0" else resolve_color_id(color)
         with self._lock:
+            if self._active:
+                raise RuntimeError("chassis_arm_servo_running")
             if overrides:
                 self.configure(**overrides)
             if place_in_tray is not None:
                 self.config.place_in_tray = bool(place_in_tray)
             if tray_slot is not None:
-                self.config.tray_slot = max(0, min(2, int(tray_slot)))
+                self.config.tray_slot = slot_index(tray_slot)
             if grab_count is not None:
-                self.config.grab_all_count = max(1, min(6, int(grab_count)))
+                if integer(grab_count, "连抓数量", 3) == 0:
+                    raise ValueError("连抓数量为 1 到 3")
+                self.config.grab_all_count = int(grab_count)
             cfg = self._precheck(mode_norm, self.config.place_in_tray)
             use_slot = cfg.tray_slot
             if mode_norm == "grab_all" and colors:
-                color_seq = [0 if str(c) == "0" else resolve_color_id(c) for c in list(colors)[:6]]
+                if len(colors) > 3:
+                    raise ValueError("最多连抓三件，避免覆盖已装槽")
+                color_seq = [0 if str(c) == "0" else resolve_color_id(c) for c in colors]
                 total_count = len(color_seq)
             elif mode_norm == "grab_all":
                 total_count = cfg.grab_all_count
@@ -1313,6 +1226,9 @@ class ChassisArmServoRunner:
             else:
                 total_count = 1
                 color_seq = [cid]
+            if mode_norm == "grab_all" or (mode_norm == "full_grab" and cfg.place_in_tray):
+                for offset in range(total_count):
+                    self._tray_action((use_slot + offset) % 3, "check", self._cancel)
             self._cancel.clear()
             self._active = True
             self._mode = mode_norm
@@ -1624,7 +1540,7 @@ class ChassisArmServoRunner:
         x0 = float((arm0.get("1") or arm0.get(1) or {}).get("pos") or 0.0)
         z0 = float((arm0.get("0") or arm0.get(0) or {}).get("pos") or 0.0)
         r0 = float((arm0.get("2") or arm0.get(2) or {}).get("pos") or 0.0)
-        z_safe = max(cfg.observe_z_mm, Z_ROTATE_SAFE_MIN_MM)
+        z_safe = max(cfg.observe_z_mm, self._rotate_gate())
 
         # 整个对圆过程都停留在转盘识别模式，避免每次测量都切模式（每次 4s 级开销）
         self._set_vision_mode("turntable", False)
@@ -1917,7 +1833,7 @@ class ChassisArmServoRunner:
             cur_x = float(x_info.get("pos") or 0.0)
             if not z_info.get("homed") or not x_info.get("homed"):
                 raise RuntimeError("arm_unhomed")
-            if cur_z < (Z_ROTATE_SAFE_MIN_MM - 5.0):
+            if cur_z < (self._rotate_gate() - 5.0):
                 raise RuntimeError(f"z_below_safe_height ({cur_z:.1f}mm)")
 
             tt, tt_rx = self._read_turntable()
@@ -2062,7 +1978,7 @@ class ChassisArmServoRunner:
             cur_x = float(x_info.get("pos") or 0.0)
             if not z_info.get("homed") or not x_info.get("homed"):
                 raise RuntimeError("arm_unhomed")
-            if cur_z < (Z_ROTATE_SAFE_MIN_MM - 5.0):
+            if cur_z < (self._rotate_gate() - 5.0):
                 raise RuntimeError(f"z_below_safe_height ({cur_z:.1f}mm)")
 
             self._publish_cmd_vel(0.0, 0.0, 0.0)
@@ -2122,62 +2038,22 @@ class ChassisArmServoRunner:
         grip_load = grip_after.get("load")
         grip_holding = None
 
-        # 抬起高度：托盘投放位比 safe_z 低，抬到中间高度能省一次上下往返
-        lift_z = cfg.safe_z_mm
-        if (cfg.post_grab_lift_z_mm > 0.0
-                and cfg.tray_place_z_mm < cfg.post_grab_lift_z_mm < cfg.safe_z_mm):
-            lift_z = float(cfg.post_grab_lift_z_mm)
-        self._set_state(state="lifting", detail=f"{label_prefix}抬升到 Z={lift_z:.1f}mm")
-        z_spd, z_acc = self._axis_speed_accel(0, cfg.z_speed, cfg.z_accel)
-        self._move_axis(0, lift_z, z_spd, z_acc, 1.0, 8.0, self._cancel)
-
         use_place = cfg.place_in_tray if place_in_tray_override is None else bool(place_in_tray_override)
         placed_slot = None
         if use_place:
-            if not cfg.tray_pose_taught:
-                raise RuntimeError("tray_pose_not_taught")
-            self._set_state(
-                state="placing_in_tray",
-                detail=f"{label_prefix}托盘转槽位 {slot} 并三轴联动入盘释放...",
-            )
-            t_tray = self._now()
-            try:
-                self._rotate_tray_slot(int(slot), int(cfg.tray_speed))
-            except TypeError:
-                self._rotate_tray_slot(int(slot))
-            # 一次联动直接到"托盘位 + 投放高度"：省掉“先到位再下降”的第二次指令往返。
-            # 摆动过程中 Z 在 lift_z 与投放位之间，物料顶面高度已低于这条轨迹。
-            if cfg.merge_tray_approach:
-                self._move_xzr_tuned(cfg.tray_x_mm, cfg.tray_place_z_mm, cfg.tray_r_deg, cfg)
-            else:
-                self._move_xzr_tuned(cfg.tray_x_mm, lift_z, cfg.tray_r_deg, cfg)
-                z_spd, z_acc = self._axis_speed_accel(0, cfg.z_speed, cfg.z_accel)
-                self._move_axis(0, cfg.tray_place_z_mm, z_spd, z_acc, 1.0, 8.0, self._cancel)
-            rem = cfg.tray_settle_s - (self._now() - t_tray)
-            if rem > 0.0:
-                self._sleep_cancelable(rem)
-            self._move_gripper("open", cfg.grip_speed)
-            self._sleep_cancelable(cfg.open_wait_s)
-            # 释放后必须抬起来再让托盘转下一槽，否则臂还插在托盘里会撞
-            z_spd, z_acc = self._axis_speed_accel(0, cfg.z_speed, cfg.z_accel)
-            self._move_axis(0, lift_z, z_spd, z_acc, 1.0, 8.0, self._cancel)
+            self._set_state(state="placing_in_tray", detail=f"{label_prefix}抬升、转槽 {slot}、装料")
+            self._tray_action(slot, "test_place", self._cancel)
             placed_slot = slot
             with self._lock:
                 if self.config.auto_next_slot:
-                    self.config.tray_slot = (placed_slot + 1) % 3
-            if cfg.pre_rotate_next_slot:
-                next_slot = (placed_slot + 1) % 3
-                self._set_state(
-                    state="placing_in_tray",
-                    detail=f"{label_prefix}放盘完成，托盘预转到下一槽位 {next_slot}",
-                )
-                try:
-                    self._rotate_tray_slot(int(next_slot), int(cfg.tray_speed))
-                except TypeError:
-                    self._rotate_tray_slot(int(next_slot))
+                    self.config.tray_slot = (slot + 1) % 3
+        else:
+            self._set_state(state="lifting", detail=f"{label_prefix}抬升到 Z={cfg.safe_z_mm:.1f}mm")
+            speed, accel = self._axis_speed_accel(0, cfg.z_speed, cfg.z_accel)
+            self._move_axis(0, cfg.safe_z_mm, speed, accel, 1.0, 8.0, self._cancel)
 
         if return_to_observe and cfg.use_observe_pose:
-            obs_z = max(Z_ROTATE_SAFE_MIN_MM, cfg.observe_z_mm)
+            obs_z = max(self._rotate_gate(), cfg.observe_z_mm)
             self._set_state(
                 state="returning_observe",
                 detail=f"{label_prefix}放盘完成，返回观测位 X={cfg.observe_x_mm:.1f}mm R={cfg.observe_r_deg:.1f}° Z={obs_z:.1f}mm",
@@ -2557,7 +2433,7 @@ class ChassisArmServoRunner:
         转盘每次停的角度不同，物料可能落在视野外。这里在观测高度安全地转动 R，
         每个候选角取一帧，看到合格物料就停；找不到就回观测位。
         """
-        z = max(Z_ROTATE_SAFE_MIN_MM, cfg.safe_z_mm)
+        z = max(self._rotate_gate(), cfg.safe_z_mm)
         base_r = cfg.observe_r_deg
         step = abs(cfg.r_scan_step_deg)
         offsets: list[float] = []
@@ -2801,7 +2677,7 @@ class ChassisArmServoRunner:
         """
         self._set_vision_mode("material", False)
         self._target_lock = None      # 本轮重新锁定目标，避免串到上一轮
-        obs_z = max(Z_ROTATE_SAFE_MIN_MM, cfg.safe_z_mm)
+        obs_z = max(self._rotate_gate(), cfg.safe_z_mm)
         self._set_state(state="servo_arm",
                         detail=f"{label_prefix}臂到固定观测位，等转盘停稳")
         arm_now = self._read_arm_state() or {}
@@ -3090,7 +2966,7 @@ class ChassisArmServoRunner:
             if not z_info.get("homed"):
                 raise RuntimeError("arm_unhomed")
             cur_z = float(z_info.get("pos") or 0.0)
-            if cur_z < (Z_ROTATE_SAFE_MIN_MM - 5.0):
+            if cur_z < (self._rotate_gate() - 5.0):
                 raise RuntimeError(f"z_below_safe_height ({cur_z:.1f}mm)")
 
             target_mat, cur_x, cur_r, mat_rx = self._pick_arm_target(cfg, color_id)
@@ -3346,7 +3222,7 @@ class ChassisArmServoRunner:
                 raise RuntimeError(f"arm_fault (Z={z_state}, X={x_state})")
             if not z_info.get("homed") or not x_info.get("homed"):
                 raise RuntimeError("arm_unhomed")
-            if cur_z < (Z_ROTATE_SAFE_MIN_MM - 5.0):
+            if cur_z < (self._rotate_gate() - 5.0):
                 raise RuntimeError(f"z_below_safe_height ({cur_z:.1f}mm)")
 
             self._publish_cmd_vel(0.0, 0.0, 0.0)
@@ -3524,7 +3400,7 @@ class ChassisArmServoRunner:
                 self._active_slot = cur_slot
 
             if cfg.use_observe_pose:
-                obs_z = max(Z_ROTATE_SAFE_MIN_MM, cfg.observe_z_mm)
+                obs_z = max(self._rotate_gate(), cfg.observe_z_mm)
                 self._set_state(
                     state="aligning_turntable",
                     detail=(
@@ -3585,7 +3461,7 @@ class ChassisArmServoRunner:
                 self._grabbed_count = len(picks)
 
         if not cleared_early and cfg.return_to_observe_after_place and cfg.use_observe_pose:
-            obs_z = max(Z_ROTATE_SAFE_MIN_MM, cfg.observe_z_mm)
+            obs_z = max(self._rotate_gate(), cfg.observe_z_mm)
             self._set_state(
                 state="returning_observe",
                 detail=f"全部入盘完毕，返回观测位 X={cfg.observe_x_mm:.1f}mm R={cfg.observe_r_deg:.1f}° Z={obs_z:.1f}mm",
@@ -3745,7 +3621,7 @@ class ChassisArmServoRunner:
             # Stage 1: Move to observation pose & align (or latch) turntable outer circle
             if need_align:
                 if cfg.use_observe_pose:
-                    obs_z = max(Z_ROTATE_SAFE_MIN_MM, cfg.observe_z_mm)
+                    obs_z = max(self._rotate_gate(), cfg.observe_z_mm)
                     self._set_state(
                         state="aligning_turntable",
                         detail=(
@@ -3790,7 +3666,7 @@ class ChassisArmServoRunner:
             if use_below_center:
                 if not need_align:
                     if cfg.use_observe_pose:
-                        obs_z = max(Z_ROTATE_SAFE_MIN_MM, cfg.observe_z_mm)
+                        obs_z = max(self._rotate_gate(), cfg.observe_z_mm)
                         arm_now = self._read_arm_state() or {}
                         ax = float((arm_now.get("1") or arm_now.get(1) or {}).get("pos") or 0.0)
                         az = float((arm_now.get("0") or arm_now.get(0) or {}).get("pos") or 0.0)
@@ -3848,7 +3724,7 @@ class ChassisArmServoRunner:
                 return
 
             if cfg.move_to_start_pose:
-                start_z = max(Z_ROTATE_SAFE_MIN_MM, cfg.safe_z_mm, cfg.start_z_mm)
+                start_z = max(self._rotate_gate(), cfg.safe_z_mm, cfg.start_z_mm)
                 self._move_xzr_tuned(cfg.start_x_mm, start_z, cfg.start_r_deg, cfg)
                 if abs(start_z - cfg.safe_z_mm) > 1.2:
                     z_spd, z_acc = self._axis_speed_accel(0, cfg.z_speed, cfg.z_accel)
@@ -3902,7 +3778,7 @@ class ChassisArmServoRunner:
                     raise RuntimeError(f"arm_fault (Z={z_state}, X={x_state})")
                 if not z_info.get("homed") or not x_info.get("homed"):
                     raise RuntimeError("arm_unhomed")
-                if not descent_issued and cur_z < (Z_ROTATE_SAFE_MIN_MM - 5.0):
+                if not descent_issued and cur_z < (self._rotate_gate() - 5.0):
                     raise RuntimeError(f"z_below_safe_height ({cur_z:.1f}mm)")
 
                 mats, mat_rx = self._read_materials()

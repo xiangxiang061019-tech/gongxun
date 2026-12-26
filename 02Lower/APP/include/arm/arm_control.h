@@ -6,11 +6,12 @@
 /* 机械臂轴映射（用户确认）：
  *   axis0 = 升降轴（Z），电机地址 5
  *   axis1 = X 轴（伸缩），电机地址 6
- *   axis2 预留给转台
+ *   axis2 = R 轴（旋转底座），电机地址 7
  */
 
 #define ARM_AXIS_Z          0U /* 升降轴 */
 #define ARM_AXIS_X          1U /* X 轴（伸缩） */
+#define ARM_AXIS_R          2U /* R 轴（旋转底座） */
 
 /* 轴状态机 */
 #define ARM_STATE_INIT      0U /* 初始化/使能 */
@@ -21,6 +22,7 @@
 #define ARM_STATE_OFFLINE   5U /* 该轴电机不在线 */
 #define ARM_STATE_TRAVEL    7U /* 行程校准 */
 #define ARM_STATE_JOG       6U /* 手动点动中 */
+#define ARM_STATE_VEL       8U /* 速度伺服中（IBVS 连续跟随） */
 
 /* 故障码 */
 #define ARM_FAULT_NONE      0U
@@ -28,6 +30,13 @@
 #define ARM_FAULT_MOTOR     2U /* 总线交换失败 / 电机不应答 */
 #define ARM_FAULT_LIMIT     3U /* 目标超软限位（当前是钳位，不报错） */
 #define ARM_FAULT_ABORTED   4U /* 被 STOP 中止 */
+
+/* 最近一次命令拒绝原因 */
+#define ARM_REJECT_NONE     0U
+#define ARM_REJECT_UNHOMED  1U
+#define ARM_REJECT_STATE    2U
+#define ARM_REJECT_QUEUE    3U
+#define ARM_REJECT_Z_LOW    4U /* Z 轴未回零或低于 ARM_R_SAFE_Z_MIN_MM，禁止旋转 */
 
 /* 轴标志位 */
 #define ARM_FLAG_HOMED        0x01U
@@ -50,6 +59,8 @@
 #define ARM_CMD_SET_MM_PER_REV 12U /* 行程校准：设置 mm/rev（target=mm/rev*100） */
 #define ARM_CMD_SET_MAX_MM    13U /* 行程校准：设置软上限（target=mm*100） */
 #define ARM_CMD_CLEAR_PROTECT 7U /* 只发 0x0E 0x52 解除堵转保护，不改变状态 */
+#define ARM_CMD_SET_VEL       27U /* 速度伺服（避开 9..26 夹爪/底盘调试码）：target_0p01mm=带符号速度(0.01 mm|deg/s)，accel=加速度 */
+#define ARM_CMD_SET_ROTATE_MIN_Z 29U /* axis R: minimum Z in 0.01 mm, 0..22000 */
 
 typedef struct
 {
@@ -66,11 +77,23 @@ typedef struct
     uint8_t lim_raw;         /* 反向限位引脚原始电平（1=高，调试用） */
     float move_speed_mm_s;  /* 本次运动使用的速度 */
     float move_accel_mm_s2; /* 本次运动使用的加速度 */
+    uint8_t profile_fault_detail; /* 0 or ARM_PROFILE_* for a MOVE_ABS motor fault */
+    uint8_t profile_fault_mf;     /* last raw 0x3A byte at fault */
+    uint8_t z_home_detail; /* Z 0x86[33] */
+    uint16_t z_return_cmm; /* 0x86[34..35], 0.01 mm */
+    uint16_t r_rotate_min_z_cmm; /* R 0x86[33]=29, [34..35]=gate in 0.01 mm */
     uint8_t last_reject;    /* 最近一次命令被拒绝的原因（0=无，1=未回零，2=状态不允许，3=队列满） */
     float mm_per_rev;       /* 当前使用的 mm/rev（可运行时校准） */
     float max_mm;           /* 当前软上限（可运行时设定） */
 } arm_status_t;
 
+/* 0x86[33] low nibble for Z/X E1..E9, 0x88[25] low nibble for all axes. */
+enum {
+    ARM_PROFILE_BAD_PARAM = 1, ARM_PROFILE_LOCK_FAIL = 2, ARM_PROFILE_BEGIN_ERR = 3,
+    ARM_PROFILE_READY_ERR = 4, ARM_PROFILE_MF_DISABLED = 5, ARM_PROFILE_MF_STALL_PROT = 6,
+    ARM_PROFILE_POS_STALE = 7, ARM_PROFILE_STATUS_STALE = 8, ARM_PROFILE_END_ERR = 9
+};
+uint8_t arm_last_profile_fault(void); /* axis:detail packed atomically, zero at boot */
 uint8_t arm_init(void);
 /* 启动独立机械臂任务（10ms 周期） */
 void arm_task(void *argument);

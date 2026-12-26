@@ -28,8 +28,11 @@ try {
     Invoke-TestCommand "$taskBuild/test_ops_link.exe" @()
     Invoke-TestCommand $Gcc ($taskCommon + @('tests/test_nav_yaw_control.c','APP/nav/nav_yaw_control.c','-lm','-o',"$taskBuild/test_nav_yaw_control.exe"))
     Invoke-TestCommand "$taskBuild/test_nav_yaw_control.exe" @()
-    Invoke-TestCommand $Gcc ($taskCommon + @('-DTEST_RK_DMA_QUEUE','-O2','-shared','-I','tests/mocks_rk','tests/test_nav_board.c','APP/nav/nav_track.c','APP/nav/nav_yaw_control.c','APP/rk/rk_rx.c','APP/rk/rk_protocol.c','-lm','-o',"$taskBuild/nav_board.dll"))
+    Invoke-TestCommand $Gcc ($taskCommon + @('tests/test_ops_segment.c','APP/nav/ops_segment.c','-lm','-o',"$taskBuild/test_ops_segment.exe"))
+    Invoke-TestCommand "$taskBuild/test_ops_segment.exe" @()
+    Invoke-TestCommand $Gcc ($taskCommon + @('-DTEST_RK_DMA_QUEUE','-O2','-shared','-I','tests/mocks_rk','tests/test_nav_board.c','APP/nav/nav_track.c','APP/nav/nav_yaw_control.c','APP/nav/ops_segment.c','APP/nav/segment_route.c','APP/rk/rk_rx.c','APP/rk/rk_protocol.c','-lm','-o',"$taskBuild/nav_board.dll"))
     Invoke-TestCommand $Python @('-B','tests/test_dual_uart.py',"$taskBuild/nav_board.dll")
+    Invoke-TestCommand $Python @('-B','tests/test_segment_protocol.py',"$taskBuild/nav_board.dll")
     foreach ($device in @('motor','servo')) {
         $busTest = $taskCommon + @('-DTEST_BUS_DMA','-O2','-flto','-fwhole-program','-I','tests/mocks_rk','tests/test_bus_dma.c','-o',"$taskBuild/test_bus_$device.exe")
         if ($device -eq 'servo') { $busTest = @('-DTEST_SERVO_DMA') + $busTest }
@@ -37,6 +40,8 @@ try {
         Invoke-TestCommand "$taskBuild/test_bus_$device.exe" @()
     }
     Invoke-TestCommand $Python @('-B','tests/run_chassis_velocity_tests.py')
+    Invoke-TestCommand $Gcc ($taskCommon + @('-DTEST_BUS_DMA','-O2','-flto','-fwhole-program','-I','tests/mocks_rk','tests/test_z_seek.c','APP/arm/arm_scurve.c','-lm','-o',"$taskBuild/test_z_seek.exe"))
+    Invoke-TestCommand "$taskBuild/test_z_seek.exe" @()
     Invoke-TestCommand $Gcc ($taskCommon + @('-O2','-flto','-I','tests/mocks_rk','tests/test_chassis_control.c','-lm','-o',"$taskBuild/test_chassis_control.exe"))
     Invoke-TestCommand "$taskBuild/test_chassis_control.exe" @()
     if ($LegacyNav -and (Test-Path -LiteralPath (Join-Path $Upper 'src/upper_nav.py') -PathType Leaf)) {

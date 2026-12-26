@@ -2,10 +2,34 @@ import os
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument
+from launch.actions import DeclareLaunchArgument, OpaqueFunction
 from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration, PythonExpression
 from launch_ros.actions import Node
+
+
+def _velocity_smoother(context, remappings):
+    controller = LaunchConfiguration("corridor_controller").perform(context)
+    profile_tracking = LaunchConfiguration("profile_tracking").perform(context)
+    parameters = [LaunchConfiguration("params_file")]
+    if controller == "ops" and profile_tracking not in ("true", "True", "1"):
+        parameters.append({
+            "max_velocity": [0.60, 0.10, 2.70],
+            "min_velocity": [-0.60, -0.10, -2.70],
+            "max_accel": [1.20, 0.50, 4.00],
+            "max_decel": [-1.50, -0.50, -4.50],
+        })
+    return [Node(
+        package="nav2_velocity_smoother",
+        executable="velocity_smoother",
+        name="velocity_smoother",
+        output="screen",
+        parameters=parameters,
+        remappings=remappings + [
+            ("cmd_vel", "cmd_vel_nav"),
+            ("cmd_vel_smoothed", "cmd_vel"),
+        ],
+    )]
 
 
 def generate_launch_description():
@@ -48,6 +72,10 @@ def generate_launch_description():
                 "publish_static_map_odom", default_value="true"
             ),
             DeclareLaunchArgument("autostart", default_value="true"),
+            DeclareLaunchArgument(
+                "corridor_controller", default_value="mppi", choices=["ops", "mppi"],
+            ),
+            DeclareLaunchArgument("profile_tracking", default_value="false"),
             # One manager owns the complete stack. In particular, this avoids
             # the independent map lifecycle manager hanging before it can
             # configure map_server on the R1.
@@ -120,17 +148,8 @@ def generate_launch_description():
                 parameters=[LaunchConfiguration("params_file")],
                 remappings=remappings,
             ),
-            Node(
-                package="nav2_velocity_smoother",
-                executable="velocity_smoother",
-                name="velocity_smoother",
-                output="screen",
-                parameters=[LaunchConfiguration("params_file")],
-                remappings=remappings
-                + [
-                    ("cmd_vel", "cmd_vel_nav"),
-                    ("cmd_vel_smoothed", "cmd_vel"),
-                ],
+            OpaqueFunction(
+                function=_velocity_smoother, kwargs={"remappings": remappings},
             ),
             Node(
                 package="nav2_lifecycle_manager",

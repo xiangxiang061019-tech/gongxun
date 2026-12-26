@@ -17,6 +17,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from functools import partial
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -25,6 +26,8 @@ from ament_index_python.packages import get_package_share_directory
 from diagnostic_msgs.msg import DiagnosticArray
 from geometry_msgs.msg import Twist
 from nav_msgs.msg import Odometry, Path as RosPath
+from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue
+from rcl_interfaces.srv import GetParameters, SetParameters
 import rclpy
 from rclpy.action import ActionClient
 from rclpy.callback_groups import ReentrantCallbackGroup
@@ -41,6 +44,7 @@ from r1_interfaces.action import RunMission
 from r1_interfaces.msg import (
     MaterialDetection,
     MissionStatus,
+    SegmentStatus,
     PickupDetection,
     RingStationDetection,
     TaskCode,
@@ -57,23 +61,74 @@ from r1_interfaces.srv import (
 )
 
 from r1_mission.drive_plan import Pose
+from dataclasses import asdict
+from r1_mission.servo_tray import checked_load, integer, parse_tray, slot_index, tick
+from r1_mission.arm_executor import (
+    ArmWorkcellExecutor, SlotPose, arm_motor_detail, checked_ring, load_workcell_poses, ring_height,
+)
+from r1_mission.below_grab import (
+    BelowGrabConfig, DescentCheck, MaterialFrame, fresh_materials, prepare_below,
+    preview_below, valid_material_report, wait_below,
+)
+from r1_mission.workcell_config import (
+    ARM_CAL_FILE, DEFAULT_POSES_PATH as WORKCELL_POSES_FILE, NAMES,
+    arm_positions, bounded_defaults, calibration,
+    checked, checked_pose, chassis_quiet, merge, number, read_doc, try_bus, update_file,
+    FACTORY, rotate_gate, wheels_still,
+)
 
+from r1_mission.hand_eye import (
+    calibrate, calibrate_single_drop, scan_rings, solve_from_scan_and_ring, validate_scan,
+)
+from r1_mission.workcell_geometry import (
+    Z_KEYS, preview as ring_preview, resolved_doc, model_for, work_heights,
+    calibration_warnings, station_docs, work_z_patch,
+)
 from . import qr_maker
 from .arm_auto_home import ArmAutoHomer
 from .chassis_arm_servo_grab import (
     ChassisArmServoRunner,
     COLOR_NAMES,
-    Z_ROTATE_SAFE_MIN_MM,
     _clamp,
     resolve_color_id,
 )
-from .ring_calib_session import RingCalibSession, normalize_vision_root
+from .ring_calib_session import MODES, RingCalibSession, normalize_vision_root, sample_static
+from r1_mission.station_runtime import frame_time
+from r1_mission.camera_ops_extrinsic import MODE as CAMERA_MODE, status as camera_status, active as camera_active
 from .tray_cal import TrayCalController
+from .station_controls import StationControls
+from .ops_controls import OpsBusy, OpsControls
+from r1_mission.station_calibration import CalibrationError, mapping_from, view_pose
+
+PICK_ROUTES = ("/api/workcell/work_z", "/api/workcell/hand_eye", "/api/workcell/below_grab", "/api/workcell/ring_slot")
+ALIGN_ROUTE = "/api/mission/align_only"
+ALIGN_PARAMETERS = ("station_align_only", "enable_station_ops")
+BELOW_TUNING = ("offset_x_mm", "offset_r_deg", "px_per_mm_u", "px_per_mm_v", "polar_l0_mm", "sign_x", "sign_r",
+                "min_dv_px", "half_width_px", "max_radius_ratio",
+                "still_px", "still_dwell_s", "wait_timeout_s", "enabled", "motion_confirm_px",
+                "motion_speed_px_s", "stop_speed_px_s", "min_still_frames")
+READY_LABELS = dict(rings="一层三环", stacking="二层码垛", turntable="转盘外圆",
+                    tray_turntable="旋转托盘", below_grab="转盘抓料", ring_slots="1–3 号环")
+
+
+def _pick_color(value):
+    color = integer(value, "目标颜色", 6)
+    if not color:
+        raise ValueError("请选择目标颜色 1–6")
+    return color
+
+
+def _pick_ring_id(value):
+    idx = integer(value, "环号", 3)
+    if not idx:
+        raise ValueError("请选择 1–3 号环")
+    return idx
 
 
 STATIC = Path(__file__).resolve().parent / "static"
-ARM_CAL_FILE = Path.home() / ".config" / "r1_ui" / "arm_calibration.json"
-WORKCELL_POSES_FILE = Path.home() / ".config" / "r1_arm" / "workcell_poses.json"
+if not (STATIC / "index.html").is_file():
+    # colcon --merge-install places data_files under share/r1_ui.
+    STATIC = Path(get_package_share_directory("r1_ui")) / "static"
 SAFE_KEY = re.compile(r"^[A-Za-z0-9_]+$")
 
 DEFAULT_ARM_SMOOTH = {
@@ -83,8 +138,6 @@ DEFAULT_ARM_SMOOTH = {
 }
 
 DEFAULT_WORKCELL_POSES = {
-    "travel": {"z": 142.0, "x": 10.0, "r": 0.0},
-    "turntable_view": {"z": 142.0, "x": 25.0, "r": 0.0},
     "height_model": {
         "use_parametric": True,
         "floor_z_mm": 0.0,
@@ -95,21 +148,12 @@ DEFAULT_WORKCELL_POSES = {
         "min_table_height_mm": 70.0,
         "max_table_height_mm": 115.0,
         "tray_deck_height_mm": 43.0,
-        "safe_z_mm": 142.0,
         "auto_height_from_radius": True,
         "camera_height_at_view_z_mm": 390.0,
         "focal_radius_k": 90900.0,
         "tof_enabled": False,
         "tof_offset_mm": 0.0,
         "tof_grip_depth_from_top_mm": 35.0,
-    },
-    "tray_turntable": {
-        "enabled": True,
-        "servo_id": 2,
-        "slot_positions": {"0": 682, "1": 2048, "2": 3413},
-        "speed": 500,
-        "settle_s": 0.55,
-        "load_pose": {"z": 142.0, "x": 20.0, "r": -85.0},
     },
 }
 HARDWARE_SIGNAL_MAX_AGE_S = 2.0
@@ -320,6 +364,11 @@ def _decode_arm_status(payload_hex: str, rx_s: float) -> dict | None:
     last_reject = 0
     if len(raw) >= 33:
         mpr_cmm, max_0p1, last_reject = struct.unpack_from("<HHB", raw, 28)
+    reported_gate = None
+    if axis == 2 and len(raw) >= 36 and raw[33] == 29:
+        gate_cmm = struct.unpack_from("<H", raw, 34)[0]
+        if gate_cmm <= 22000:
+            reported_gate = gate_cmm / 100.
     axis_name, unit = ARM_AXIS_META.get(axis, (f"AXIS{axis}", "mm"))
     return {
         "axis": axis,
@@ -329,12 +378,14 @@ def _decode_arm_status(payload_hex: str, rx_s: float) -> dict | None:
         "state_name": ARM_STATE_NAMES.get(state, f"STATE_{state}"),
         "fault": fault,
         "fault_name": ARM_FAULT_NAMES.get(fault, f"FAULT_{fault}"),
+        **arm_motor_detail(raw),
         "flags": flags,
         "homed": bool(flags & 0x01),
         "moving": bool(flags & 0x02),
         "arrived": bool(flags & 0x04),
         "home_active": bool(flags & 0x08),
         "motor_ok": bool(flags & 0x10),
+        "limit_sw": bool(flags & 0x80),
         "pos": round(pos_cmm / 100.0, 2),
         "target": round(target_cmm / 100.0, 2),
         "pos_tenths": pos_tenths,
@@ -344,6 +395,7 @@ def _decode_arm_status(payload_hex: str, rx_s: float) -> dict | None:
         "max_limit": round(max_0p1 / 10.0, 1) if max_0p1 else None,
         "last_reject": last_reject,
         "last_reject_name": ARM_REJECT_NAMES.get(last_reject, f"REJECT_{last_reject}"),
+        "rotate_min_z_mm": reported_gate,
         "bus_faulted": bool(bus_flags & 0x01),
         "motion_blocked": bool(bus_flags & 0x02),
         "clear_seq": clear_seq,
@@ -485,11 +537,12 @@ class BridgeNode(Node):
         self.base_pose_received_at = float("-inf")
         self.lower_status = {"arm": {}, "gripper": {}, "gripper_cal": {}, "diag": {}}
         self.events: list[tuple[float, str]] = []
-        self.vision_mode = "material"
+        self.vision_mode = "idle"  # Match the overlay's initial_mode until the first mode response.
         self.materials: list[dict] = []
         self.materials_received_at: float | None = None
         self.materials_captured_at: float | None = None
         self._material_stamp_ns = 0
+        self._previous_material_frame = None
         self.turntable_state: dict | None = None
         self.turntable_received_at: float | None = None
         self.pickup_state: dict | None = None
@@ -506,10 +559,7 @@ class BridgeNode(Node):
         self.stream_proc = None
         self._stream_lock = threading.Lock()
         self.arm_auto_home = ArmAutoHomer()
-        self.ring_calib = RingCalibSession(
-            normalize_vision_root(self.board_api),
-            pose_provider=self._current_odom_pose,
-        )
+        self._init_hand_push()
         self._saved_gripper_cal: dict[str, int | None] = {
             "closed_raw": None, "center_raw": None, "open_raw": None, "speed": 400,
         }
@@ -522,17 +572,20 @@ class BridgeNode(Node):
         self._last_arm_cal_restore_at = float("-inf")
         self._gripper_id_ensured = False
         self._arm_track_io_lock = threading.Lock()
+        self._pose_stop = threading.Event()
+        self._pose_owner = None
+        self._workcell_lock = threading.RLock()
+        self._mission_rx = -math.inf
+        self._arm_segment_token = None
+        self._gate_epoch = 0
+        self._gate_sent_epoch = -1
+        self._gate_uptime = None
+        self._gate_retry_at = 0.0
+        self._boot_autohome_inhibit = os.environ.get("R1_QUIET_BOOT") == "1"
         self._arm_track_requests = {}
         self._load_arm_calibration()
         self._init_chassis_arm_servo()
-        self.tray_cal = TrayCalController(
-            send_arm_cmd=self._send_arm_command,
-            read_servo_status=self._read_servo_status,
-            load_tray_config=lambda: dict(self._read_workcell_doc().get("tray_turntable") or {}),
-            save_tray_config=lambda tt: self.save_workcell_poses({"tray_turntable": tt}),
-            gripper_id=1,
-            log_fn=self._log,
-        )
+        self._init_tray_cal()
 
         qos_path = QoSProfile(
             depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL
@@ -563,6 +616,10 @@ class BridgeNode(Node):
             "/r1/planned_route",
             self._on_planned_path,
             qos_path,
+            callback_group=self.group,
+        )
+        self.create_subscription(
+            SegmentStatus, "/r1/base/segment_status", self._on_arm_segment, 10,
             callback_group=self.group,
         )
         self.create_subscription(
@@ -638,6 +695,13 @@ class BridgeNode(Node):
             str(p("mission_action").value),
             callback_group=self.group,
         )
+        self._options_lock = threading.RLock()
+        self._mission_options = dict.fromkeys(ALIGN_PARAMETERS)
+        self._get_options = self.create_client(
+            GetParameters, "/r1_mission/get_parameters", callback_group=self.group)
+        self._set_options = self.create_client(
+            SetParameters, "/r1_mission/set_parameters", callback_group=self.group)
+        self.create_timer(1., self._refresh_options, callback_group=self.group)
         self.motion_client = self.create_client(
             SetMotionEnabled,
             str(p("motion_service").value),
@@ -682,6 +746,11 @@ class BridgeNode(Node):
             if replay_start_service
             else None
         )
+        from . import field_api
+        field_api.connect(self)
+        self.station_controls = StationControls(self, self._effective_doc)
+        self.ops_controls = OpsControls(self)
+        self.create_timer(.2, self.ops_controls.tick, callback_group=self.group)
         self.create_timer(0.03, self._on_arm_track_tick, callback_group=self.group)
         self._log("ROS2 UI bridge started")
 
@@ -702,6 +771,9 @@ class BridgeNode(Node):
             if self.mission_status is not None:
                 previous = self.mission_status.state
             self.mission_status = message
+            self._mission_rx = time.monotonic()
+            if message.running and self._pose_owner is not None:
+                self._pose_stop.set()
             if message.state == "IDLE" and (
                 self.planned_path is not None or self.selected_zone
             ):
@@ -721,6 +793,8 @@ class BridgeNode(Node):
         with self._lock:
             self.odom = message
             self.odom_received_at = time.monotonic()
+            if controls := getattr(self, "ops_controls", None):
+                controls.odometry(message, self.odom_received_at)
 
     def _current_odom_pose(self) -> Pose | None:
         with self._lock:
@@ -739,6 +813,37 @@ class BridgeNode(Node):
             self.plan_revision += 1
         self._log(f"route received: {len(message.poses)} poses")
 
+    def _on_arm_segment(self, msg: SegmentStatus) -> None:
+        with self._lock:
+            if msg.state in (SegmentStatus.RECEIVING, SegmentStatus.READY, SegmentStatus.RUNNING):
+                self._arm_segment_token = msg.token
+                if self._pose_owner is not None:
+                    self._pose_stop.set()
+            elif msg.token == self._arm_segment_token and msg.state in (
+                    SegmentStatus.DONE, SegmentStatus.STOPPED, SegmentStatus.ERROR):
+                self._arm_segment_token = None
+
+    def _track_gate_link(self, values, now):
+        # Both the serial link and the board can restart without restarting the UI.
+        try:
+            uptime = int(values["lower_uptime_ms"])
+            fresh = (values["serial_connected"] == "True" and uptime >= 0
+                     and 0 <= float(values["status_age_s"]) < .25)
+        except (KeyError, TypeError, ValueError):
+            fresh = False
+        if not fresh:
+            self._gate_uptime = None
+            return
+        reboot = self._gate_uptime is not None and uptime < self._gate_uptime
+        if reboot or self._gate_uptime is None or now - self.diagnostic_received_at > .60:
+            self._gate_epoch += 1
+            self._gate_retry_at = 0.
+            if reboot:
+                self._arm_segment_token = None
+                if self._pose_owner is not None:
+                    self._pose_stop.set()
+        self._gate_uptime = uptime
+
     def _on_diagnostics(self, message: DiagnosticArray) -> None:
         for status in message.status:
             if status.name != "r1_base":
@@ -747,8 +852,16 @@ class BridgeNode(Node):
                 item.key: item.value for item in status.values
             }
             with self._lock:
+                now = time.monotonic()
+                self._track_gate_link(values, now)
+                if controls := getattr(self, "ops_controls", None):
+                    controls.diagnostic(values, now)
+                if self._pose_owner is not None and (
+                        values.get("emergency_stop") == "True" or not wheels_still(values, 50)):
+                    # Latch brief drive commands even between two arm service calls.
+                    self._pose_stop.set()
                 self.diagnostic_values = values
-                self.diagnostic_received_at = time.monotonic()
+                self.diagnostic_received_at = now
             break
 
     def _on_base_pose_valid(self, message: Bool) -> None:
@@ -806,11 +919,17 @@ class BridgeNode(Node):
                 return
             if 0 < stamp_ns <= self._material_stamp_ns:
                 return
-            self.materials = items
+            self._previous_material_frame = None
+            if self._material_stamp_ns and self.materials_captured_at is not None:
+                previous = self.materials_captured_at
+                self._previous_material_frame = MaterialFrame(
+                    (dict(m, captured=previous) for m in self.materials), previous, self._material_stamp_ns)
+            valid = valid_material_report(message)
+            self.materials = items if valid else []
             self.materials_received_at = received_at
             if stamp_ns > self._material_stamp_ns and age_s >= 0:
                 self._material_stamp_ns = stamp_ns
-                self.materials_captured_at = received_at - age_s
+                self.materials_captured_at = received_at - age_s if valid else None
             else:
                 self.materials_captured_at = None
 
@@ -837,6 +956,9 @@ class BridgeNode(Node):
             if stamp_ns <= getattr(self, "_turntable_stamp_ns", 0):
                 return
             self._turntable_stamp_ns = stamp_ns
+            self._hand_table = dict(layer="turntable", stamp_ns=stamp_ns, captured=now-age_s,
+                detected=data["detected"], stable=data["stable"], radius_px=float(message.radius_px),
+                centres=((float(message.center_x_px), float(message.center_y_px)),))
             self.turntable_state = data
             self.turntable_received_at = now - age_s
 
@@ -879,13 +1001,66 @@ class BridgeNode(Node):
             "ring_count": len(message.rings),
         }
         with self._lock:
+            timing = frame_time(self, message)
+            if timing["stamp_ns"] > getattr(self, "_hand_rings", {}).get("stamp_ns", 0):
+                self._hand_rings = dict(**timing, detected=data["detected"], stable=data["stable"],
+                    layer="stacking" if data["scope"].startswith("stacked") else "rings",
+                    partial=data["scope"] == "partial",
+                    centres=tuple((float(r.center_x), float(r.center_y)) for r in message.rings))
             self.rings_state = data
             self.rings_received_at = now
 
+    def _rotate_gate(self):
+        return rotate_gate((self._saved_arm_cal.get("2") or {}).get("rotate_min_z_mm"))
+
+    def _gate_feedback(self, now):
+        # Only the R payload has marker 29. Z uses these bytes for homing.
+        with self._lock:
+            r = (self.lower_status.get("arm") or {}).get("2") or {}
+            if 0 <= now - r.get("rx_mono", -math.inf) <= .60:
+                return r.get("rotate_min_z_mm")
+        return None
+
+    def _gate_command(self):
+        return {"op": 29, "axis": 2, "target_cmm": round(self._rotate_gate() * 100)}
+
+    def _restore_rotate_gate(self, now):
+        # Calibration is independent of homing, OPS and automatic startup motion.
+        with self._lock:
+            epoch = self._gate_epoch
+            if (self._gate_uptime is None or now - self.diagnostic_received_at > .60
+                    or self._arm_segment_token is not None or now < self._gate_retry_at
+                    or 2 in self._arm_track_requests):
+                return
+            if (self._gate_sent_epoch == epoch
+                    and self._gate_feedback(now) in (None, self._rotate_gate())):
+                return
+            self._gate_retry_at = now + 1.
+        if self._send_arm_track_request(self._gate_command(), now):
+            self._gate_sent_epoch = epoch
+
     def _on_arm_track_tick(self) -> None:
+        if getattr(self, "station_controls", None) is not None:
+            self.station_controls.tick()
         if not self._arm_track_io_lock.acquire(blocking=False):
             return
         try:
+            now = time.monotonic()
+            if self._bench_active() or self.tray_cal.is_active():
+                return
+            if self._arm_track_requests:
+                self._poll_arm_track_requests(now, {})
+            if not self._mission_busy() and not self.chassis_arm_servo.is_active():
+                self._restore_rotate_gate(now)
+            if (self._mission_busy() or self._arm_segment_token is not None
+                    or not self._servo_chassis_stopped()):
+                if self.arm_auto_home.is_active():
+                    self.arm_auto_home.abort("base_not_stationary")
+                return
+            if (self._gate_sent_epoch != self._gate_epoch
+                    or self._arm_track_requests.get(2, (None,))[0] == 29
+                    or self._gate_feedback(now) not in (None, self._rotate_gate())):
+                return
             self._run_arm_track_tick()
         finally:
             self._arm_track_io_lock.release()
@@ -909,7 +1084,8 @@ class BridgeNode(Node):
                 and self.diagnostic_values.get("serial_connected") == "True"
             )
             saved_z_max = (self._saved_arm_cal.get("0") or {}).get("max_limit")
-        if link_ok and not self._gripper_id_ensured and not self.tray_cal.is_active():
+        if (link_ok and not self._gripper_id_ensured and not self.tray_cal.is_active()
+                and self._tray_lease is None and self._pose_owner is None):
             try:
                 if self.arm_client.service_is_ready():
                     self.arm_client.call_async(
@@ -919,8 +1095,6 @@ class BridgeNode(Node):
                     self._log("ensured STM32 servo polling ID=1 (gripper)")
             except Exception as exc:
                 self._log(f"ensure gripper id warning: {exc}")
-        if auto_home_active or self._arm_track_requests:
-            self._poll_arm_track_requests(now, arm_map)
         home_cmds = self.arm_auto_home.step(
             arm_map,
             estop,
@@ -928,14 +1102,21 @@ class BridgeNode(Node):
             now,
             busy_axes=self._arm_track_requests,
             saved_z_max=saved_z_max,
-            external_busy=bool(servo_grab_active),
+            rotate_min_z_mm=self._rotate_gate(),
+            external_busy=bool(servo_grab_active or self.tray_cal.is_active() or self._boot_autohome_inhibit),
         )
         for cmd in home_cmds:
+            if cmd["op"] == 2:
+                saved = self._saved_arm_cal[str(cmd["axis"])]
+                cmd["speed"] = round(float(saved["speed_mm_s"]) * 10)
+                cmd["accel"] = round(float(saved["accel_mm_s2"]))
             if not self._send_arm_track_request(cmd, now):
-                if int(cmd["op"]) == 1:
+                if int(cmd["op"]) in (1, 2, 13):
                     self.arm_auto_home.abort("arm_service_unavailable")
                 break
         if self.arm_auto_home.is_active() or home_cmds:
+            return
+        if self.arm_auto_home.state == "failed":
             return
         if (
             link_ok
@@ -972,7 +1153,7 @@ class BridgeNode(Node):
                     break
                 saved_max = saved_ax.get("max_limit")
                 live_max = info.get("max_limit")
-                if saved_max is not None and (live_max is None or abs(float(live_max) - float(saved_max)) > 0.15):
+                if saved_max is not None and (live_max is None or abs(float(live_max) - float(saved_max)) > 0.05001):
                     self._last_arm_cal_restore_at = now
                     self._send_arm_track_request({"op": 13, "axis": ax_int, "target_cmm": int(round(float(saved_max) * 100.0))}, now)
                     break
@@ -990,7 +1171,10 @@ class BridgeNode(Node):
                 if not response.success:
                     raise RuntimeError(response.message)
             except Exception as exc:
-                if op == 1 and self.arm_auto_home.is_active():
+                if op == 29:
+                    self._gate_sent_epoch = -1
+                    self._gate_retry_at = now + 1.
+                if op in (1, 2, 13) and self.arm_auto_home.is_active():
                     self.arm_auto_home.abort("arm_command_failed")
                 self._log(f"arm background key {req_key}, op {op}: {exc}")
 
@@ -1164,10 +1348,70 @@ class BridgeNode(Node):
         finally:
             self._mission_command_lock.release()
 
+    def _read_mission_options(self):
+        with self._options_lock:
+            req = GetParameters.Request(names=list(ALIGN_PARAMETERS))
+            values = self._call_service(self._get_options, req, 1.).values
+            if len(values) != len(ALIGN_PARAMETERS) or any(
+                    v.type != ParameterType.PARAMETER_BOOL for v in values):
+                raise RuntimeError("任务节点未提供纯纠偏参数")
+            self._mission_options = {k: v.bool_value for k, v in zip(ALIGN_PARAMETERS, values)}
+            return self._mission_options
+
+    def _refresh_options(self):
+        # Keep the high-frequency /api/state path independent of ROS service latency.
+        if not self._options_lock.acquire(blocking=False):
+            return
+        try:
+            if self._get_options.service_is_ready():
+                self._read_mission_options()
+            else:
+                self._mission_options = dict.fromkeys(ALIGN_PARAMETERS)
+        except Exception:
+            self._mission_options = dict.fromkeys(ALIGN_PARAMETERS)
+        finally:
+            self._options_lock.release()
+
+    def align_only_status(self):
+        options = self._read_mission_options()
+        return dict(ok=True, enabled=options["station_align_only"], **options)
+
+    def set_align_only(self, enabled):
+        if type(enabled) is not bool:
+            raise ValueError("enabled 必须是布尔值")
+        if not self._mission_command_lock.acquire(blocking=False):
+            raise RuntimeError("已有规划或启动请求正在处理")
+        try:
+            with self._options_lock:
+                if self._mission_busy() or self._bench_active():
+                    raise RuntimeError("任务或工位操作占用中")
+                current = self._read_mission_options()
+                if enabled and current["enable_station_ops"]:
+                    raise RuntimeError("比赛档 stations-* 禁止启用纯纠偏开关")
+                value = ParameterValue(type=ParameterType.PARAMETER_BOOL, bool_value=enabled)
+                req = SetParameters.Request(parameters=[Parameter(name="station_align_only", value=value)])
+                if self._mission_busy() or self._bench_active():
+                    raise RuntimeError("任务或工位操作占用中")
+                results = self._call_service(self._set_options, req, 2.).results
+                if len(results) != 1 or not results[0].successful:
+                    raise RuntimeError(results[0].reason if results else "任务参数写入失败")
+                status = self.align_only_status()
+                if status["enabled"] != enabled:
+                    raise RuntimeError("任务参数回读不一致，请刷新")
+                return status
+        finally:
+            self._mission_command_lock.release()
+
     def start_mission(self, *, zone=None, revision=None) -> dict:
+        if self._bench_active():
+            raise RuntimeError("工位操作占用底盘")
         if not self._mission_command_lock.acquire(blocking=False):
             raise RuntimeError("已有规划或启动请求正在处理。")
         try:
+            if (self.arm_auto_home.is_active() or self.chassis_arm_servo.is_active()
+                    or self.tray_cal.is_active() or self._pose_owner is not None
+                    or any(a.get("moving") for a in self._static_read_arm_state().values())):
+                raise RuntimeError("请先停止机械臂调试并等待停稳")
             return self._submit_mission(zone=zone, revision=revision)
         finally:
             self._mission_command_lock.release()
@@ -1193,6 +1437,11 @@ class BridgeNode(Node):
         goal.start_zone = int(summary["zone"])
         goal.perform_startup_scan = self.mission_startup_scan_enabled
         goal.wait_for_task_code = self.mission_wait_for_task_code
+        options = self._read_mission_options()
+        if options["station_align_only"]:
+            if options["enable_station_ops"]:
+                raise RuntimeError("比赛档 stations-* 禁止启用纯纠偏开关")
+            goal.wait_for_task_code = False
         send_future = self.mission_client.send_goal_async(goal)
         if not self._wait_event(send_future, 10.0):
             raise RuntimeError("timed out submitting mission goal")
@@ -1249,6 +1498,10 @@ class BridgeNode(Node):
         return bool(response.success), str(response.message)
 
     def publish_velocity(self, body: dict) -> dict:
+        if self._bench_active() or self._mission_busy():
+            raise RuntimeError("任务期间不能点动底盘")
+        if self._pose_owner is not None or self.tray_cal.is_active():
+            raise RuntimeError("机械臂位姿切换或托盘对准期间禁止底盘点动")
         enabled = bool(body.get("enabled", True))
         if enabled:
             ok, message = self.set_motion(True)
@@ -1273,10 +1526,15 @@ class BridgeNode(Node):
         return {"ok": True, "lease_s": 0.35}
 
     def stop(self, emergency: bool = False) -> dict:
+        self._pose_stop.set()
+        if controls := getattr(self, "ops_controls", None):
+            controls.abort()
+        if self._bench_active():
+            self.station_controls.cancel()
+            self.cmd_pub.publish(Twist())
         reason = "emergency_stop" if emergency else "stop"
         self.arm_auto_home.abort(reason)
         self.chassis_arm_servo.stop(reason)
-        self._ensure_tray_cal_exited()
         canceled = self.cancel_mission()
         self.cmd_pub.publish(Twist())
         if emergency:
@@ -1290,15 +1548,61 @@ class BridgeNode(Node):
                 self.set_motion(False)
             except Exception:
                 pass
+        try:
+            self._ensure_tray_cal_exited()
+        except Exception as exc:
+            self._log(f"托盘未能退出对准，请重试锁力: {exc}")
         self._log("emergency stop requested" if emergency else "stop requested")
         return {"ok": True, "mission_canceled": canceled}
 
     def arm_command(self, body: dict) -> dict:
+        op = int(body.get("op", 0))
+        if not 0 <= op <= 255:
+            raise ValueError("操作码超出协议范围")
+        if op in (15, 18):
+            raise ValueError("请使用有停稳检查的 OPS 倍率与底盘重初始化接口")
+        if op == 28 or (op == 10 and int(body.get("target_cmm", 0)) != 1):
+            raise ValueError("请使用带 Z 联锁的托盘接口")
+        if op != 3 and self.tray_cal.is_active():
+            self._ensure_tray_cal_exited()
+        if self._bench_active():
+            if int(body.get("op", 0)) == 3:
+                self.station_controls.cancel()
+            else:
+                raise RuntimeError("自动对准期间禁止手动操作机械臂")
+        if int(body.get("op", 0)) == 29:
+            if int(body.get("axis", -1)) != 2 or "target_cmm" not in body:
+                raise ValueError("旋转高度需要 R 轴和明确的目标值")
+            return self.set_rotate_limit({"min_z_mm": int(body["target_cmm"]) / 100})
+        if int(body.get("op", 0)) in (1, 5, 12, 13) and not self._servo_chassis_stopped():
+            raise RuntimeError("请先确认底盘停稳再回零或修改机械标定")
+        if int(body.get("op", 0)) == 3 and self._pose_owner is not None:
+            self._pose_stop.set()
+            return self._send_arm_command(body)
+        if self._pose_owner is not None:
+            raise RuntimeError("位姿切换中")
         with self._arm_track_io_lock:
             op = int(body.get("op", 0))
             axis = int(body.get("axis", 0))
+            if op == 1 and axis == 0:
+                # Match the all-axis precondition for the standalone Z button.
+                z = self._static_read_arm_state().get("0") or {}
+                saved = (self._saved_arm_cal.get("0") or {}).get("max_limit")
+                now = time.monotonic()
+                if (self.arm_auto_home.is_active() or self.chassis_arm_servo.is_active()
+                        or 0 in self._arm_track_requests or z.get("state_name") != "READY"
+                        or not self.arm_auto_home._axis_healthy(z) or z.get("moving")
+                        or now - float(z.get("rx_mono") or 0.) > .6):
+                    raise RuntimeError("Z 轴未就绪，请先停止其他动作并确认反馈")
+                if saved is not None and not max(1., self._rotate_gate()) <= float(saved) <= 500:
+                    raise ValueError("请先校准 Z 行程上限")
+                if not self.arm_auto_home._limit_matches(z, saved, self._rotate_gate()):
+                    if saved is None:
+                        raise RuntimeError("缺少 Z 行程上限")
+                    self._send_arm_command({"op": 13, "axis": 0, "target_cmm": round(float(saved)*100)})
+                    raise RuntimeError("已下发 Z 上限，确认回读后请重新点击单轴回零")
             if op == 8 and axis == 0:
-                raise RuntimeError("Z轴为垂直同步带负载，禁止碰撞自动测程以防坠落；请升至最高安全位置后点「当前设为软上限」")
+                raise RuntimeError("Z 轴禁止碰撞自动测程，请在静止时输入实测可用行程上限。")
             if op in (9, 20, 21, 22, 23, 24, 25, 26):
                 self._ensure_tray_cal_exited()
             if op in {1, 3, 4, 5}:
@@ -1316,6 +1620,10 @@ class BridgeNode(Node):
                     saved_acc = self._saved_arm_cal.get(ax_s, {}).get("accel_mm_s2")
                     default_acc = DEFAULT_ARM_SMOOTH[ax_s]["accel_mm_s2"]
                     cmd_body["accel"] = int(round(float(saved_acc or default_acc)))
+            if op == 13 and axis == 0:
+                top = int(cmd_body["target_cmm"]) / 100.
+                if not max(1., self._rotate_gate()) <= top <= 500.:
+                    raise ValueError("Z 上限须在 1 到 500 mm 之间，且不得低于最低旋转高度")
             res = self._send_arm_command(cmd_body)
             if op in (12, 13) and axis in (0, 1, 2):
                 val = round(int(body.get("target_cmm", 0)) / 100.0, 2)
@@ -1343,18 +1651,27 @@ class BridgeNode(Node):
             return res
 
     def set_rotate_limit(self, body: dict) -> dict:
-        """写入旋转轴（R）的限位与旋转高度门槛，全部持久化到标定文件。
+        if not self._arm_track_io_lock.acquire(blocking=False):
+            raise RuntimeError("机械臂操作中，暂不能写入旋转标定")
+        try:
+            if (self._pose_owner is not None or self._mission_busy()
+                    or self.arm_auto_home.is_active() or self.chassis_arm_servo.is_active()
+                    or self.tray_cal.is_active() or self._arm_segment_token is not None):
+                raise RuntimeError("请先结束任务或机械臂动作")
+            return self._write_rotate_limit(body)
+        finally:
+            self._arm_track_io_lock.release()
 
-        body: {"min_z_mm": 75, "min_deg": -180, "max_deg": 330}  字段可选即不改。
-        """
-        entry = self._saved_arm_cal.setdefault("2", {})
+    def _write_rotate_limit(self, body: dict) -> dict:
+        entry = dict(self._saved_arm_cal.get("2") or {})
         changed = {}
         if body.get("min_z_mm") is not None:
-            v = float(body["min_z_mm"])
-            if not 0.0 <= v <= 220.0:
-                raise ValueError("旋转高度门槛需在 0~220mm")
-            entry["rotate_min_z_mm"] = round(v, 1)
-            changed["rotate_min_z_mm"] = round(v, 1)
+            live = self._static_read_arm_state().get("0") or {}
+            top = (self._saved_arm_cal.get("0") or {}).get("max_limit")
+            if top is None:
+                top = live.get("max_limit")
+            value = rotate_gate(body["min_z_mm"], FACTORY["z"][1] if top is None else top)
+            entry["rotate_min_z_mm"] = changed["rotate_min_z_mm"] = value
         if body.get("min_deg") is not None:
             v = float(body["min_deg"])
             if not -720.0 <= v <= 720.0:
@@ -1371,7 +1688,20 @@ class BridgeNode(Node):
         if lo is not None and hi is not None and float(lo) >= float(hi):
             raise ValueError(f"下限({lo}) 必须小于上限({hi})")
         if changed:
-            self._save_arm_calibration()
+            # Merge only the edited fields. An I/O error must not report success.
+            with self._workcell_lock:
+                update_file(ARM_CAL_FILE, {"arm_limits": {"2": changed}})
+                self._saved_arm_cal["2"] = entry
+            if "rotate_min_z_mm" in changed:
+                epoch = self._gate_epoch
+                self._gate_sent_epoch = -1
+                try:
+                    self._send_arm_command(self._gate_command())
+                except Exception as exc:
+                    self._gate_retry_at = time.monotonic() + 1.
+                    raise RuntimeError(f"高度已保存，下位机发送失败，将自动重试。{exc}") from exc
+                self._gate_sent_epoch = epoch
+                self._gate_retry_at = time.monotonic() + 1.
         # 同步到抓取模块的活动范围（模块自己也会夹一层）
         try:
             kw = {}
@@ -1386,7 +1716,7 @@ class BridgeNode(Node):
         return {
             "ok": True,
             "changed": changed,
-            "rotate_min_z_mm": entry.get("rotate_min_z_mm", 75.0),
+            "rotate_min_z_mm": self._rotate_gate(),
             "min_deg": entry.get("min_limit"),
             "max_deg": entry.get("max_limit"),
         }
@@ -1429,7 +1759,7 @@ class BridgeNode(Node):
         }
 
     def arm_move_xzr(self, body: dict) -> dict:
-        """Move any subset of X, Z, R axes concurrently while honoring Z>=75mm rotate interlock."""
+        """Move selected axes, waiting for the calibrated height before rotating."""
         axis_map = (("z", 0, "z_speed", "z_accel"), ("x", 1, "x_speed", "x_accel"), ("r", 2, "r_speed", "r_accel"))
         targets: dict[str, float] = {}
         speeds: dict[str, int] = {}
@@ -1462,11 +1792,9 @@ class BridgeNode(Node):
 
             if not targets:
                 raise ValueError("请至少填写 X、Z、R 中的一个目标值")
-            _zgate = float((self._saved_arm_cal.get("2") or {}).get("rotate_min_z_mm") or 75.0)
-            if "r" in targets and cur_z < (_zgate - 0.5):
-                if "z" not in targets or targets["z"] < _zgate:
-                    raise RuntimeError(
-                        f"Z < {_zgate:.0f}mm 时禁止旋转 R 轴，请同时把目标 Z 设到 ≥ {_zgate:.0f}mm")
+            _zgate = self._rotate_gate()
+            if "r" in targets and targets.get("z", cur_z) < _zgate:
+                raise RuntimeError(f"R 轴旋转要求 Z ≥ {_zgate:g} mm，请先抬升或同时设置 Z 目标")
 
             sent: dict[str, float] = {}
             for name, ax_id, _sk, _ak in axis_map:
@@ -1482,15 +1810,17 @@ class BridgeNode(Node):
                 sent[name] = targets[name]
 
             if "r" in targets:
-                if cur_z < (_zgate - 0.5):
+                if cur_z < _zgate:
                     deadline = time.monotonic() + 4.0
                     while time.monotonic() < deadline:
                         if self._static_is_estop():
                             raise RuntimeError("emergency_stop")
                         z_live = float((self._static_read_arm_state().get("0") or {}).get("pos") or 0.0)
-                        if z_live >= _zgate + 0.5:
+                        if z_live >= _zgate:
                             break
                         time.sleep(0.04)
+                    else:
+                        raise RuntimeError("等待 Z 达到最低旋转高度超时")
                 self._send_arm_command({
                     "op": 2,
                     "axis": 2,
@@ -1522,12 +1852,11 @@ class BridgeNode(Node):
         """
         out = dict(body)
         lim = self._saved_arm_cal.get("2") or {}
-        z_gate = lim.get("rotate_min_z_mm")
-        z_gate = 75.0 if z_gate is None else float(z_gate)
+        z_gate = self._rotate_gate()
         z_now = float((self._static_read_arm_state().get("0") or {}).get("pos") or 0.0)
-        if z_gate > 0.0 and z_now < z_gate - 0.5:
+        if z_now < z_gate:
             raise RuntimeError(
-                f"R 轴旋转需要 Z>={z_gate:.0f}mm（当前 Z={z_now:.1f}mm），请先抬升")
+                f"R 轴旋转需要 Z≥{z_gate:g} mm（当前 Z={z_now:.2f} mm），请先抬升")
         tgt = float(out.get("target_cmm", 0)) / 100.0
         lo = lim.get("min_limit"); hi = lim.get("max_limit")
         clamped = None
@@ -1541,6 +1870,13 @@ class BridgeNode(Node):
         return out
 
     def _send_arm_command(self, body: dict) -> dict:
+        if int(body.get("op", 0)) == 28:
+            raise ValueError("转槽只能经统一托盘执行器")
+        if int(body.get("op", 0)) != 3:
+            if self._mission_busy():
+                raise RuntimeError("比赛任务占用底盘总线，禁止手动机械臂指令")
+            if self._pose_owner not in (None, threading.get_ident()):
+                raise RuntimeError("位姿切换中")
         if int(body.get("op", 0)) == 2 and int(body.get("axis", 0)) == 2:
             body = self._apply_rotate_guard(body)
         response = self._call_service(
@@ -1571,6 +1907,9 @@ class BridgeNode(Node):
                 item = arm_limits.get(ax)
                 if isinstance(item, dict):
                     parsed = {}
+                    for key in ("min_limit", "rotate_min_z_mm"):
+                        if item.get(key) is not None and math.isfinite(float(item[key])):
+                            parsed[key] = float(item[key])
                     if item.get("max_limit") is not None and 1.0 <= float(item["max_limit"]) <= 500.0:
                         parsed["max_limit"] = round(float(item["max_limit"]), 2)
                     if item.get("units_per_rev") is not None and 5.0 <= float(item["units_per_rev"]) <= 500.0:
@@ -1581,9 +1920,6 @@ class BridgeNode(Node):
                         parsed["accel_mm_s2"] = round(float(item["accel_mm_s2"]), 1)
                     if parsed:
                         self._saved_arm_cal[ax] = parsed
-        r_cal = self._saved_arm_cal.setdefault("2", {})
-        if r_cal.get("max_limit") is None or float(r_cal["max_limit"]) <= 180.5:
-            r_cal["max_limit"] = 360.0
         for ax, dflt in DEFAULT_ARM_SMOOTH.items():
             entry = self._saved_arm_cal.setdefault(ax, {})
             entry.setdefault("speed_mm_s", dflt["speed_mm_s"])
@@ -1612,10 +1948,7 @@ class BridgeNode(Node):
             "arm_auto_home": self.arm_auto_home.export_config(),
         }
         try:
-            ARM_CAL_FILE.parent.mkdir(parents=True, exist_ok=True)
-            tmp = ARM_CAL_FILE.with_suffix(".tmp")
-            tmp.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
-            tmp.replace(ARM_CAL_FILE)
+            update_file(ARM_CAL_FILE, payload)
         except Exception as exc:
             self._log(f"failed saving arm_calibration.json: {exc}")
 
@@ -1721,6 +2054,14 @@ class BridgeNode(Node):
                 "gripper_cal_saved": dict(self._saved_gripper_cal),
             }
 
+    def _home_status(self):
+        status = self.arm_auto_home.status()
+        if self._boot_autohome_inhibit:
+            status["enabled"] = False
+            if status["state"] == "idle":
+                status["reason"] = "本次服务启动保持静止。可手动回零，或现场确认后启用自动回零。"
+        return status
+
     def arm_auto_home_command(self, body: dict) -> dict:
         action = str(body.get("action", "status")).strip().lower()
         overrides = {
@@ -1728,6 +2069,8 @@ class BridgeNode(Node):
             if k not in ("action", "force_all")
         }
         if action == "start":
+            if self._mission_busy() or not self._servo_chassis_stopped() or self._pose_owner is not None:
+                raise RuntimeError("请先确认任务空闲、底盘停稳")
             self._ensure_tray_cal_exited()
             self.chassis_arm_servo.stop("switched_to_auto_home")
             with self._arm_track_io_lock:
@@ -1745,10 +2088,12 @@ class BridgeNode(Node):
         if action == "config":
             with self._arm_track_io_lock:
                 st = self.arm_auto_home.configure(**overrides)
+                if "enabled" in overrides:
+                    self._boot_autohome_inhibit = False
                 self._save_arm_calibration()
             return {"ok": True, "arm_auto_home": st}
         if action == "status":
-            return {"ok": True, "arm_auto_home": self.arm_auto_home.status()}
+            return {"ok": True, "arm_auto_home": self._home_status()}
         raise ValueError(f"unsupported arm_auto_home action: {action!r}")
 
     def set_task_progress(self, body: dict) -> dict:
@@ -1787,6 +2132,8 @@ class BridgeNode(Node):
             self.vision_mode = str(response.active_mode or mode)
             if reset_history:
                 self.materials = []
+                self.materials_captured_at = None
+                self._previous_material_frame = None
                 self.turntable_state = None
                 self.pickup_state = None
                 self.rings_state = None
@@ -1797,51 +2144,950 @@ class BridgeNode(Node):
             "message": str(response.message),
         }
 
-    def _read_workcell_doc(self) -> dict:
-        doc = json.loads(json.dumps(DEFAULT_WORKCELL_POSES))
-        if WORKCELL_POSES_FILE.is_file():
-            raw = json.loads(WORKCELL_POSES_FILE.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                for section in ("travel", "turntable_view", "height_model", "tray_turntable"):
-                    if isinstance(raw.get(section), dict):
-                        doc[section].update(raw[section])
-                for key in ("turntable_slots", "tray_slots", "ring_slots", "look_and_move", "static_pick_tray", "chassis_arm_servo"):
-                    if key in raw:
-                        doc[key] = raw[key]
-                for key in raw:
-                    if key not in doc:
-                        doc[key] = raw[key]
+    def _mission_busy(self):
+        with self._lock:
+            return (self.mission_goal_handle is not None or self.mission_status is None
+                    or getattr(self.mission_status, "stage", "") == "SYNC_OPS"
+                    or self.mission_status.running or time.monotonic() - self._mission_rx > 1.5)
+
+    def _pose_limits(self):
+        return calibration(ARM_CAL_FILE, self._static_read_arm_state())
+
+    def _effective_doc(self):
+        return resolved_doc(WORKCELL_POSES_FILE, read_doc(WORKCELL_POSES_FILE), self._pose_limits())
+
+    def _read_workcell_doc(self):
+        limits = self._pose_limits()
+        top = limits["z"]["max_limit"]
+        defaults = merge(DEFAULT_WORKCELL_POSES, bounded_defaults(limits))
+        defaults["height_model"] = dict(defaults["height_model"], safe_z_mm=top)
+        raw = resolved_doc(WORKCELL_POSES_FILE, read_doc(WORKCELL_POSES_FILE), limits, display_only=True)
+        doc = merge(defaults, raw)
+        doc["tray_turntable"] = self._tray_view(raw, limits)
         return doc
 
-    def get_workcell_poses(self) -> dict:
-        doc = self._read_workcell_doc()
-        return {"ok": True, "path": str(WORKCELL_POSES_FILE), "poses": doc}
+    def _selected_slot(self):
+        return getattr(getattr(self.chassis_arm_servo, "config", None), "tray_slot", 0)
 
-    def save_workcell_poses(self, body: dict) -> dict:
-        doc = self._read_workcell_doc()
-        src = body.get("poses") if isinstance(body.get("poses"), dict) else body
+    def _tray_view(self, raw, limits):
+        try:
+            tray = parse_tray(raw.get("tray_turntable", {}), limits)
+            doc = tray.document()
+            if tray.load_pose.saved:
+                try:
+                    tray.require(limits, ())
+                except ValueError as exc:
+                    doc["load_error"] = str(exc)
+        except (TypeError, ValueError, AttributeError) as exc:
+            doc = dict(enabled=False, captured_mask=0, error=str(exc))
+        return dict(doc, selected_tray_slot=self._selected_slot())
+
+    def get_workcell_poses(self):
+        with self._workcell_lock:
+            raw = read_doc(WORKCELL_POSES_FILE)
+            doc = self._read_workcell_doc()
+            saved = [n for n in NAMES if isinstance(raw.get(n), dict)
+                     and all(k in raw[n] for k in ("zxr" if n == "qr_view" else "xr"))]
+            warnings = calibration_warnings(doc, station_docs(WORKCELL_POSES_FILE))
+            limits = self._pose_limits()
+            for key in NAMES:
+                try:
+                    checked_pose(key, doc[key], limits)
+                except ValueError as exc:
+                    warnings[key] = f"{key} · {exc}，请修正并保存后再前往"
+            return dict(ok=True, path=str(WORKCELL_POSES_FILE), poses=doc, warnings=warnings,
+                        tray_turntable=doc["tray_turntable"], selected_tray_slot=self._selected_slot(),
+                        saved=saved, limits=limits, rotate_min_z_mm=self._rotate_gate())
+
+    def save_workcell_poses(self, body):
+        src = body.get("poses", body)
+        manual = (isinstance(src, dict) and any(k in src for k in NAMES)
+                  and self._pose_owner != threading.get_ident())
+        if manual and not self._mission_command_lock.acquire(blocking=False):
+            raise RuntimeError("启动、示教或前往请求正在处理")
+        try:
+            with self._workcell_lock:
+                if manual and self._mission_busy():
+                    raise RuntimeError("比赛执行中或任务状态已过期")
+                return self._save_workcell_patch(body)
+        finally:
+            if manual:
+                self._mission_command_lock.release()
+
+    def _save_workcell_patch(self, body):
+        src = body.get("poses", body)
         if not isinstance(src, dict):
-            raise ValueError("invalid workcell payload")
-        for section in ("height_model", "tray_turntable", "travel", "turntable_view"):
-            if isinstance(src.get(section), dict):
-                doc[section].update(src[section])
-        for key in ("turntable_slots", "tray_slots", "ring_slots", "look_and_move"):
-            if isinstance(src.get(key), dict):
-                doc[key] = src[key]
-        if isinstance(src.get("static_pick_tray"), dict):
-            cur_sp = dict(doc.get("static_pick_tray") or {})
-            cur_sp.update(src["static_pick_tray"])
-            doc["static_pick_tray"] = cur_sp
-        if isinstance(src.get("chassis_arm_servo"), dict):
-            cur_cas = dict(doc.get("chassis_arm_servo") or {})
-            cur_cas.update(src["chassis_arm_servo"])
-            doc["chassis_arm_servo"] = cur_cas
-        WORKCELL_POSES_FILE.parent.mkdir(parents=True, exist_ok=True)
-        tmp = WORKCELL_POSES_FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(doc, indent=2, sort_keys=True, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(WORKCELL_POSES_FILE)
+            raise ValueError("位姿数据格式错误")
+        if "tray_turntable" in src and not any(k in src for k in NAMES):
+            raise ValueError("请从托盘专用卡片修改装料位与槽位")
+        supported = (*NAMES, "height_model", "turntable_slots",
+                     "tray_slots", "ring_slots", "look_and_move", "static_pick_tray", "chassis_arm_servo")
+        patch = {k: v for k, v in src.items() if k in supported and isinstance(v, dict)}
+        if not patch or any(name in src and name not in patch for name in NAMES):
+            raise ValueError("缺少有效的位姿字段")
+        limits = self._pose_limits()
+        raw = read_doc(WORKCELL_POSES_FILE)
+        for name in NAMES:
+            if name in patch:
+                data = merge(raw.get(name) or {}, patch[name])
+                # Teaching stack Z on a legacy document must not require
+                # re-teaching or pinning the inherited ground height.
+                inherited = name == "place_view" and "z" not in patch[name] and data.get("z") is None
+                if inherited:
+                    effective = resolved_doc(WORKCELL_POSES_FILE, merge(raw, {name: data}), limits)
+                    data["z"] = effective[name]["z"]
+                patch[name] = checked_pose(name, data, limits)
+                if inherited:
+                    patch[name].pop("z")
+                if name == "place_view" and "stack_z" not in data:
+                    patch[name].pop("stack_z")
+        if "turntable_view" in patch:
+            if self.chassis_arm_servo.is_active():
+                raise RuntimeError("请先停止转盘抓取")
+            pose = patch["turntable_view"]
+            observe = dict(observe_z_mm=pose["z"], observe_x_mm=pose["x"], observe_r_deg=pose["r"])
+            patch["chassis_arm_servo"] = merge(patch.get("chassis_arm_servo", {}), observe)
+        update_file(WORKCELL_POSES_FILE, patch)
+        if "turntable_view" in patch:
+            self.chassis_arm_servo.configure(**observe)
         self._log("saved workcell_poses.json")
-        return {"ok": True, "path": str(WORKCELL_POSES_FILE), "poses": doc}
+        return self.get_workcell_poses()
+
+    def _bench_active(self):
+        return bool(getattr(getattr(self, "station_controls", None), "active", False))
+
+    def _init_hand_push(self):
+        self._hand_rings, self._hand_table = {}, {}
+        self._hand_sessions = {
+            layer: RingCalibSession(normalize_vision_root(self.board_api), layer=layer,
+                pose_provider=self._hand_odom,
+                view_provider=lambda k=layer: self._manual_ring_view(k),
+                sampler=lambda url, k=layer, **kw: self._hand_sample(k),
+                reloader=lambda url, k=layer: self._hand_mode(k))
+            for layer in MODES}
+        self.ring_calib = self._hand_sessions["rings"]
+
+    def _hand_odom(self):
+        with self._lock:
+            age = time.monotonic()-self.odom_received_at if self.odom is not None else math.inf
+            if not 0. <= age <= .20:
+                return None
+            if (not self.base_pose_valid or
+                    time.monotonic()-self.base_pose_received_at > HARDWARE_SIGNAL_MAX_AGE_S):
+                return None
+        return self._current_odom_pose()
+
+    def _hand_session(self, layer):
+        if not isinstance(layer, str) or layer not in MODES:
+            raise ValueError("未知手推标定图层")
+        return self._hand_sessions[layer]
+
+    def _manual_ring_view(self, layer="rings"):
+        if reason := self._pose_motion_blocker():
+            raise RuntimeError(reason)
+        if (self._bench_active() or self.arm_auto_home.is_active() or self.tray_cal.is_active()
+                or self.chassis_arm_servo.is_active() or self._arm_track_requests):
+            raise RuntimeError("请先停止自动工位、回零、抓取或托盘校准")
+        # No arm or chassis command is permitted here. With no odometry we
+        # still require independent fresh four-wheel feedback and zero targets.
+        with self._lock:
+            now = time.monotonic()
+            diag = self.diagnostic_values
+            if (not 0. <= now-self.diagnostic_received_at <= .60
+                    or diag.get("emergency_stop") != "False" or int(diag.get("actual_valid_mask", 0)) != 15
+                    or not 0. <= float(diag.get("status_age_s", 1.)) < .25
+                    or "wheel_rpm" not in diag or not wheels_still(diag, 30)):
+                raise RuntimeError("请确认停稳并检查四轮反馈与急停")
+            live_odom = self.odom is not None and now-self.odom_received_at <= .20
+        if live_odom and not self._servo_chassis_stopped():
+            raise RuntimeError("请先等待 OPS 停稳")
+        saved = read_doc(WORKCELL_POSES_FILE)
+        taught = view_pose(saved, layer)
+        axes = self._static_read_arm_state()
+        actual = arm_positions(axes, time.monotonic())
+        for i, (k, tol) in enumerate((("z", .8), ("x", .8), ("r", .45))):
+            target = float(axes[str(i)].get("target", math.nan))
+            if (abs(actual[k]-taught[k]) > tol or not math.isfinite(target)
+                    or abs(target-round(taught[k]*100)/100.) > 1e-7):
+                raise RuntimeError(f"请先到对应观测位，{k.upper()} 轴未锁定")
+        return taught
+
+    def _hand_mode(self, layer):
+        mode = MODES[layer]
+        res = self.set_vision_mode(dict(mode=mode, reset_history=True))
+        if res.get("mode") != mode:
+            raise RuntimeError(f"视觉模式未切换到 {mode}")
+        return True, mode
+
+    def _hand_sample(self, layer):
+        self._hand_mode(layer)
+        def read():
+            with self._lock:
+                if self.vision_mode != MODES[layer]:
+                    raise RuntimeError("采样时视觉模式改变")
+                return self._hand_table if layer == "turntable" else self._hand_rings
+        return sample_static(layer, read, lambda: self._manual_ring_view(layer))
+
+    def hand_push(self, action, body):
+        layer = body.get("layer", "rings")
+        session = self._hand_session(layer)
+        if action == "reset":
+            return session.reset()
+        if action not in ("view", "capture", "solve", "verify", "quick"):
+            raise ValueError("未知手推操作")
+
+        def run():
+            if action == "view":
+                saved = read_doc(WORKCELL_POSES_FILE)
+                view_pose(saved, layer)
+                # Arm motion always goes through the original entry gate,
+                # including fresh OPS, rotation height and bus interlocks.
+                self._execute_pose("legacy_view", "turntable_view" if layer == "turntable" else "place_view",
+                                   layer == "stacking")
+                self._manual_ring_view(layer)
+                self._hand_mode(layer)
+                return dict(ok=True, mode=MODES[layer], status=session.status())
+            self._manual_ring_view(layer)
+            if action == "capture":
+                return session.capture_step(body.get("step"), spacing_mm=body.get("spacing_mm"),
+                    samples=5, manual_disp=body.get("manual_disp"), fallback_disp=body.get("fallback_disp"))
+            if action == "verify":
+                return session.verify()
+            if action == "quick":
+                result = session.quick_calibrate(spacing_mm=body.get("spacing_mm", 150.), samples=5)
+            else:
+                result = session.solve_and_save()
+            controls = self.station_controls
+            with controls.lock:
+                profile = controls.status()["profiles"][layer]
+                if profile["ready"] and not controls.active:
+                    # Record the completed offline solve as the latest job.
+                    # No station request, heartbeat or base command is sent.
+                    controls.stage = {"rings": "ROUGH_1", "stacking": "STORAGE_2",
+                                      "turntable": "RAW_PICK_1"}[layer]
+                    controls.action, controls.kind, controls.error = "hand_push", "done", ""
+                    controls.events = [dict(type="reference", message="手推标定已保存")]
+                result["stations"] = controls.status()
+            result["status"]["calibrated"] = profile["ready"]
+            self._log(f"hand_push {layer} {action} ready={profile['ready']} reload={result['reloaded']}")
+            return result
+
+        return self._pose_job(run)
+
+    def _pose_motion_blocker(self):
+        if self._pose_stop.is_set() or self._static_is_estop():
+            return "已请求停止"
+        if self._mission_busy():
+            return "比赛任务占用底盘"
+        with self._lock:
+            if self._arm_segment_token is not None:
+                return "F429 底盘运动段尚未释放"
+            if not wheels_still(self.diagnostic_values, 50):
+                return "底盘有轮速指令、实测轮速超限或轮速反馈缺失"
+        return False
+
+    def _pose_start_blocker(self, *, visual=False, calibrating=False):
+        if reason := self._pose_motion_blocker():
+            return reason
+        if not self._servo_chassis_stopped():
+            return "请确认四轮和 OPS 均已停稳"
+        if (self.arm_auto_home.is_active() or self._bench_active()
+                or (not visual and self.chassis_arm_servo.is_active())
+                or (not calibrating and self.tray_cal.is_active()) or self._arm_track_requests):
+            return "请先停止回零、抓取或校准"
+        return False
+
+    def _pose_send(self, op, axis, target, speed, accel, *, linked=False):
+        if op != 3 and (reason := self._pose_motion_blocker()):
+            return False, reason
+        if op == 28:
+            if axis != 2 or self.tray_cal.is_active() or self._read_servo_status()[1].get("active"):
+                return False, "托盘 ID 无效或未退出对准"
+            self._guard_tray(linked=linked)
+        # The shared executor has validated the fresh calibration. Never use
+        # a cached, older R clamp to change an already checked pose.
+        response = self._call_service(self.arm_client, self._arm_request(dict(
+            op=op, axis=axis, target_cmm=target, speed=speed, accel=accel)), timeout_s=4.0)
+        return bool(response.success), str(response.message)
+
+    def _pick_materials(self):
+        # The receipt time cannot make an old exposure eligible.
+        with self._lock:
+            captured = self.materials_captured_at
+            return MaterialFrame((dict(m, captured=captured) for m in self.materials),
+                                 captured, getattr(self, "_material_stamp_ns", 0) or None,
+                                 previous=getattr(self, "_previous_material_frame", None))
+
+    def _pick_mapping(self, doc, layer):
+        mapping = self.station_controls.store.load(layer, view_pose(doc, layer))
+        if layer == "turntable" and mapping.radius <= 20.:
+            raise ValueError("转盘外圆缺少有效基准半径")
+        return mapping
+
+    def _at_turntable_view(self, poses):
+        current = arm_positions(self._static_read_arm_state(), time.monotonic())
+        return all(abs(current[k] - getattr(poses.turntable_view, k)) <= tol
+                   for k, tol in (("z", .8), ("x", .8), ("r", .45)))
+
+    def _live_pick_circle(self, poses):
+        try:
+            if not self._at_turntable_view(poses):
+                return None
+            with self._lock:
+                obs = getattr(self, "turntable_state", None) or {}
+                captured = getattr(self, "turntable_received_at", None)
+                if (obs.get("detected") is not True or captured is None
+                        or not 0 <= time.monotonic() - captured < .6):
+                    return None
+                circle = tuple(number(obs.get(k), k) for k in ("center_x_px", "center_y_px", "radius_px"))
+                return circle if circle[2] > 20. else None
+        except (RuntimeError, ValueError, TypeError, OverflowError):
+            return None
+
+    def camera_ops_command(self, body):
+        action = body.get("action", "calibrate")
+        if action == "calibrate":
+            if any(key not in ("action", "stage", "confirmed") for key in body):
+                raise ValueError("外参只接受四姿态实测，禁止上传外参数值")
+            return self.station_controls.start(dict(body, action="extrinsic"))
+        mode = body.get("mode")
+        if (action != "mode" or mode not in ("direct", "legacy") or
+                set(body) != {"action", "mode", "confirmed"} or body.get("confirmed") is not True):
+            raise ValueError("请确认切换看图直抓或旧版精对准")
+        if not self._mission_command_lock.acquire(blocking=False):
+            raise RuntimeError("任务或工位操作中")
+        try:
+            with self._workcell_lock:
+                if self._mission_busy() or self._bench_active() or self._pose_owner is not None:
+                    raise RuntimeError("比赛、工位或机械臂操作中")
+                lease = try_bus()
+                if lease is None:
+                    raise RuntimeError("总线已被占用，无法切换三环模式")
+                with lease:
+                    before = read_doc(WORKCELL_POSES_FILE)
+                    if mode == "direct":
+                        camera_active({**before, CAMERA_MODE:mode})
+                    doc = update_file(WORKCELL_POSES_FILE, {CAMERA_MODE:mode}, expected=before)
+                    return dict(ok=True, camera_ops=camera_status(doc))
+        finally:
+            self._mission_command_lock.release()
+
+    def workcell_readiness(self, color=1):
+        color = _pick_color(color)
+        with self._workcell_lock:
+            doc = self._effective_doc()
+            poses = load_workcell_poses(WORKCELL_POSES_FILE, calibration_path=ARM_CAL_FILE,
+                                        live=self._static_read_arm_state())
+            scan = poses.hand_eye_scan or None
+        ready = dict.fromkeys(READY_LABELS, False)
+        errors = {}
+        if scan:
+            try:
+                validate_scan(scan, poses)
+            except (TypeError, ValueError) as exc:
+                errors["hand_eye_scan"] = str(exc)
+                scan = None
+        circle = self._live_pick_circle(poses)
+        source = "live" if circle else None
+        camera = camera_status(poses)
+        for layer in ("rings", "stacking", "turntable"):
+            if layer != "turntable" and camera["mode"] != "legacy" and (camera["enabled"] or camera["error"]):
+                reason = camera["error"] or (camera["stack_error"] if layer == "stacking" else "")
+                if reason:
+                    errors[layer] = reason
+                else:
+                    ready[layer] = True
+                continue
+            try:
+                mapping = self._pick_mapping(doc, layer)
+                if layer == "turntable" and circle is None:
+                    circle = (*mapping.ref, mapping.radius)
+                    source = "station"
+                ready[layer] = True
+            except (KeyError, ValueError, TypeError, OSError) as exc:
+                errors[layer] = str(exc)
+        try:
+            poses.tray_turntable.require(poses.limits)
+            ready["tray_turntable"] = True
+        except ValueError as exc:
+            errors["tray_turntable"] = str(exc)
+        cfg = poses.below_grab
+        try:
+            prepare_below(poses)
+            ready["below_grab"] = True
+        except (ValueError, TypeError, KeyError, OverflowError) as exc:
+            errors["below_grab"] = str(exc)
+        rings = {}
+        for idx, row in poses.ring_slots.items():
+            values = dict(asdict(row), stack_z=ring_height(row, True),
+                          saved=poses.ring_slots_saved[idx], stack_z_saved=poses.ring_stack_z_saved[idx])
+            try:
+                for stacked in (False, True):
+                    checked_ring(row, poses.limits, stacked=stacked)
+            except ValueError as exc:
+                values["error"] = str(exc)
+            rings[str(idx)] = values
+        ready["ring_slots"] = all(r["saved"] and "error" not in r for r in rings.values())
+        eye_ok = False
+        try:
+            model_for(poses)
+            eye_ok = True
+        except (ValueError, TypeError) as exc:
+            errors["hand_eye"] = str(exc)
+        layout = getattr(self, "layout", None)
+        solutions = {str(1+int(stacked)): ring_preview(
+            poses, stacked, self._ring_pixels(poses, stacked), layout=layout) for stacked in (False, True)}
+        warnings = calibration_warnings(poses, poses.visual_docs)
+        errors.update(warnings)
+        for layer in ("rings", "stacking", "turntable"):
+            if layer in warnings:
+                ready[layer] = False
+        if eye_ok:
+            ready["ring_slots"] = all("error" not in entry and entry["z"] is not None
+                                      for layer in solutions.values() for entry in layer.values())
+            for layer_id, records in solutions.items():
+                for key, hit in records.items():
+                    if "error" in hit:
+                        errors.setdefault("ring_slots", f"{layer_id} 层 {key} 号环 · {hit['error']}")
+            # A fresh image or a scan can differ from the fixed station used
+            # by competition preflight. Check the stationary references too.
+            if ready["ring_slots"] and ready["rings"] and ready["stacking"]:
+                for stacked in (False, True):
+                    plans = ring_preview(poses, stacked, layout=layout)
+                    for key, hit in plans.items():
+                        if "error" in hit:
+                            ready["ring_slots"] = False
+                            errors.setdefault("ring_slots", f"工位基准 {key} 号环 · {hit['error']}")
+        lamps = {k: ready[k] for k in ("rings", "stacking", "turntable")}
+        lamps["hand_eye"] = eye_ok
+        lamps["four_z"] = len(poses.work_z) == 4 and ready["tray_turntable"]
+        missing = [label for key, label in READY_LABELS.items() if not ready[key]]
+        if not eye_ok:
+            missing.append("自动手眼")
+        if not lamps["four_z"]:
+            missing.append("4个工作 Z")
+        preview = preview_below(poses, circle, self._pick_materials(), color, time.monotonic())
+        preview["circle_source"] = source
+        message = "还差" + "、".join(missing) if missing else "已就绪，可切 stations-75"
+        if warnings or errors.get("ring_slots"):
+            message = "。".join([message, *warnings.values(), *([errors["ring_slots"]] if errors.get("ring_slots") else [])])
+        return dict(ok=True, ready=not missing, checks=ready, errors=errors, color=color, camera_ops=camera,
+                    rings_ready=bool(eye_ok and len(poses.work_z)==4 and ready["rings"] and
+                                     ready["stacking"] and ready["ring_slots"]),
+                    warnings=warnings, z_limits=poses.limits["z"],
+                    lamps=lamps, work_z=poses.work_z, auto_safe_z=poses.auto_safe_z,
+                    hand_eye=poses.hand_eye, hand_eye_scan=scan, solutions=solutions, progress=getattr(self, "_eye_step", ""),
+                    message=message,
+                    below_grab=asdict(cfg), ring_slots=rings, ring_slots_saved=poses.ring_slots_saved,
+                    below_wait=getattr(self, "_below_wait", ""),
+                    preview=preview, active=self._pose_owner is not None)
+
+    def workcell_pick_command(self, kind, body):
+        generation = getattr(self, "_pick_generation", None)
+        action = body.get("action")
+        if action == "stop":
+            # No waiting on the HTTP gate, arm I/O lock, bus or mission mutex.
+            self._pick_generation = object()
+            self._pose_stop.set()
+            if self._pose_owner is not None:
+                self._static_stop_arm_axes()
+            return dict(ok=True, stopped=True)
+        if kind == "work_z":
+            if action not in ("save", "save_z") or type(body.get("z")) not in (int, float):
+                raise ValueError("请填写有效的工作 Z 数值")
+            if not self._mission_command_lock.acquire(blocking=False):
+                raise RuntimeError("启动、示教或前往请求正在处理")
+            try:
+                with self._workcell_lock:
+                    key = body.get("key")
+                    patch = work_z_patch(read_doc(WORKCELL_POSES_FILE), self._pose_limits(), key, body["z"])
+                    if self._mission_busy():
+                        raise RuntimeError("比赛执行中或任务状态已过期")
+                    update_file(WORKCELL_POSES_FILE, patch)
+                    return dict(ok=True, key=key, z=patch[key], auto_safe_z=patch["auto_safe_z"])
+            finally:
+                self._mission_command_lock.release()
+        if kind not in ("below_grab", "ring_slot", "hand_eye"):
+            raise ValueError("未知示教类型")
+        if self._mission_busy():
+            raise RuntimeError("比赛执行中或任务状态已过期")
+
+        if (kind, action) in (("below_grab", "save_config"), ("ring_slot", "save")):
+            # Saving parameters needs the command mutex, but no arm or bus lease.
+            if not self._mission_command_lock.acquire(blocking=False):
+                raise RuntimeError("启动、示教或前往请求正在处理")
+            try:
+                with self._workcell_lock:
+                    poses = load_workcell_poses(WORKCELL_POSES_FILE, calibration_path=ARM_CAL_FILE,
+                                                live=self._static_read_arm_state())
+                    if kind == "below_grab":
+                        patch = self._teach_below(action, body, poses, current=None)
+                    else:
+                        idx = _pick_ring_id(body.get("ring_id"))
+                        patch = self._teach_ring(action, body, poses, idx, current=None)
+                    if self._mission_busy():
+                        raise RuntimeError("比赛执行中或任务状态已过期")
+                    update_file(WORKCELL_POSES_FILE, patch)
+                    return dict(ok=True, **patch)
+            finally:
+                self._mission_command_lock.release()
+
+        def run():
+            # _pose_job clears the previous stop when it obtains the lease.
+            # A stop that arrived DURING acquisition must still cancel us.
+            if generation is not getattr(self, "_pick_generation", None):
+                self._pose_stop.set()
+                raise RuntimeError("已请求停止")
+            if kind == "hand_eye":
+                return self._eye_job(action, body)
+            return self._execute_pick(kind, action, body)
+
+        return self._pose_job(run)
+
+    def _teach_below(self, action, body, poses, current):
+        cfg = poses.below_grab
+        if action == "save_config":
+            data = body.get("values", body.get("config", body))
+            if not isinstance(data, dict) or not any(k in data for k in BELOW_TUNING):
+                raise ValueError("缺少解算参数")
+            cfg = BelowGrabConfig(**(asdict(cfg) | {k: data[k] for k in BELOW_TUNING if k in data}))
+        elif action == "teach_grab_z":
+            cfg.grab_z_mm, cfg.grab_z_saved = current["z"], True
+        else:
+            color = _pick_color(body.get("color"))
+            items = fresh_materials(self._pick_materials(), time.monotonic())
+            hits = [m for m in items if m["color_id"] == color]
+            if not hits and len(items) == 1:
+                hits = items
+            if len(hits) != 1:
+                raise ValueError("请切到物料识别并确保所选颜色只有一个新鲜色块")
+            cfg.target_u, cfg.target_v = hits[0]["center_x"], hits[0]["center_y"]
+            cfg.uv_saved = True
+        patch = {"below_grab": asdict(cfg.validate(poses.limits))}
+        if action == "teach_grab_z":
+            patch["turntable_grab_z"] = cfg.grab_z_mm
+        return patch
+
+    def _teach_ring(self, action, body, poses, idx, current):
+        row = poses.ring_slots[idx]
+        taught = poses.ring_slots_saved[idx]
+        explicit = poses.ring_stack_z_saved[idx]
+        if action == "teach_layer1":
+            row.x, row.r, row.work_z = current["x"], current["r"], current["z"]
+            if not explicit:
+                row.stack_z = min(poses.limits["z"]["max_limit"], row.work_z + 60.)
+            taught = True
+        elif action == "teach_stack_z":
+            row.stack_z, explicit = current["z"], True
+        else:
+            data = body.get("values", body)
+            names = ("x", "r", "work_z", "stack_z", "safe_z")
+            if not isinstance(data, dict) or not all(k in data for k in names):
+                raise ValueError("请输入完整的环位坐标和高度")
+            row = SlotPose(**{k: checked(k if k in ("x", "r") else "z", data[k], poses.limits)
+                              for k in names})
+            taught = explicit = True
+        if action in ("teach_layer1", "teach_stack_z"):
+            row.safe_z = max(row.safe_z, poses.limits["z"]["safe"], row.work_z, ring_height(row, True))
+        for stacked in (False, True):
+            checked_ring(row, poses.limits, stacked=stacked)
+        return dict(ring_slots={str(idx): asdict(row)}, ring_slots_saved={str(idx): taught},
+                    ring_stack_z_saved={str(idx): explicit})
+
+    def _read_hand_rings(self):
+        with self._lock:
+            return dict(getattr(self, "_hand_rings", {}) or {})
+
+    def _ring_pixels(self, poses, stacked):
+        # Ground trials can use the locked P0 of the solved model. Never use
+        # a later, unbound scan or a PX exposure taken before returning home.
+        camera = camera_status(poses)
+        reference = None if camera["enabled"] else getattr(poses, "hand_eye_reference", None)
+        saved = ()
+        if not stacked and isinstance(reference, dict) and reference:
+            saved = tuple(reference.get("ring_centers_px") or ())
+            if getattr(self, "vision_mode", None) != "ring_station":
+                return saved
+        obs = self._read_hand_rings()
+        if (obs.get("layer") != ("stacking" if stacked else "rings")
+                or not obs.get("stable") or not obs.get("detected") or obs.get("partial")
+                or not 0 <= time.monotonic()-obs.get("captured", 0.) < .6):
+            return saved
+        try:
+            live = arm_positions(self._static_read_arm_state(), time.monotonic())
+        except RuntimeError:
+            return saved
+        z = view_pose(poses, "stacking" if stacked else "rings")["z"]
+        if (z is None or abs(live["z"]-z) > .5 or ((reference or camera["enabled"]) and
+                any(abs(live[k]-getattr(poses.place_view, k)) > .8 for k in "xr"))):
+            return saved
+        pixels = tuple(obs.get("centres", ()))
+        return pixels if len(pixels) == 3 else saved
+
+    def _eye_job(self, action, body):
+        if reason := self._pose_start_blocker():
+            raise RuntimeError(reason)
+        with self._workcell_lock:
+            before = read_doc(WORKCELL_POSES_FILE)
+            live = self._static_read_arm_state()
+            limits = self._pose_limits()
+            if action == "teach_z":
+                key = body.get("key")
+                if key not in Z_KEYS:
+                    raise ValueError("工作高度名称无效")
+                current = arm_positions(live, time.monotonic())
+                # Correct only the live encoder reading, never a commanded Z.
+                z, top = current["z"], limits["z"]["max_limit"]
+                if -.25 <= z < 0.:
+                    z = 0.
+                elif top < z <= top + .25:
+                    z = top
+                patch = work_z_patch(before, limits, key, z, taught=current)
+                z = patch[key]
+                if reason := self._pose_motion_blocker():
+                    raise RuntimeError(reason)
+                update_file(WORKCELL_POSES_FILE, patch)
+                return dict(ok=True, key=key, z=z)
+            if action not in ("calibrate", "scan_rings", "single_drop", "bind_ring"):
+                raise ValueError("未知手眼操作")
+            poses = load_workcell_poses(WORKCELL_POSES_FILE, calibration_path=ARM_CAL_FILE, live=live)
+            initial_view = {k: getattr(poses.place_view, k) for k in "xrz"}
+            scan = before.get("hand_eye_scan")
+        if self._read_servo_status()[1].get("active"):
+            raise RuntimeError("请先退出夹爪标定")
+        if self._gate_feedback(time.monotonic()) != limits["z"]["safe"]:
+            raise RuntimeError("R 旋转联锁未同步")
+        arm = ArmWorkcellExecutor(poses, partial(self._pose_send, linked=True),
+                                   self._static_read_arm_state, self._read_servo_status,
+                                   stop_requested=self._pose_motion_blocker)
+        def mode(name):
+            reply = self.set_vision_mode(dict(mode=name, reset_history=name != "idle")) or {}
+            active = reply.get("active_mode", reply.get("mode"))
+            pickup = ("material", "material_pickup")
+            accepted = pickup if name in pickup else (name,)
+            if reply.get("ok") is False or active not in accepted:
+                raise RuntimeError(f"视觉模式未切换（请求 {name}，实际 {active}）")
+        def progress(n, label):
+            if action == "scan_rings":
+                self._eye_step = f"① {label}"
+            elif action == "single_drop":
+                self._eye_step = f"② {n}/3 · {label}"
+            else:
+                self._eye_step = f"点 {n}/4 · {label}"
+
+        def check_save():
+            arm._check_stop()
+            view = self._effective_doc()["place_view"]
+            if (read_doc(WORKCELL_POSES_FILE) != before or self._pose_limits() != limits
+                    or any(view.get(k) != initial_view[k] for k in initial_view)):
+                raise RuntimeError("标定期间位姿或限位已改变，未保存")
+
+        self._eye_step = "检查夹爪与安全高度"
+        try:
+            color = body.get("color", 0)
+            if action == "scan_rings":
+                scan = scan_rings(arm, self._read_hand_rings, mode, progress)
+                with self._workcell_lock:
+                    check_save()
+                    update_file(WORKCELL_POSES_FILE, {"hand_eye_scan": scan})
+                self._eye_step = "① 扫描已保存，请选择单次放料或空爪对环"
+                return dict(ok=True, hand_eye_scan=scan)
+            if action == "calibrate":
+                model = calibrate(arm, color, self._pick_materials, mode, progress)
+                reference = None
+            else:
+                validate_scan(scan, poses)
+                reference = dict(view_pose=initial_view, ring_centers_px=scan["ring_centers_px"])
+                if action == "single_drop":
+                    model = calibrate_single_drop(arm, scan, color, self._pick_materials, mode, progress)
+                else:
+                    # Read only. Do not invoke the executor's TIMEOUT recovery on a bind.
+                    idx = _pick_ring_id(body.get("ring_id", 2))
+                    arm._check_stop()
+                    current = arm_positions(self._static_read_arm_state(), time.monotonic())
+                    for k in "xrz":
+                        if not limits[k]["min_limit"]-.5 <= current[k] <= limits[k]["max_limit"]+.5:
+                            raise ValueError(f"{k.upper()} 实测超出标定区间")
+                    model = solve_from_scan_and_ring(scan, idx, current["x"], current["r"])
+            with self._workcell_lock:
+                check_save()
+                poses.hand_eye = asdict(model)
+                poses.hand_eye_reference = reference or {}
+                layout = getattr(self, "layout", None)
+                solutions = ring_preview(poses, pixels=reference["ring_centers_px"] if reference else (),
+                                         layout=layout)
+                def check_plans(plans, origin):
+                    for key, hit in plans.items():
+                        if "error" in hit:
+                            raise ValueError(f"{origin}{key} 号环预解失败，未保存 · {hit['error']}")
+                check_plans(solutions, "")
+                # P0 can differ from the competition reference. Check every
+                # currently bound station too. An absent/stale profile cannot
+                # grant readiness, but must not prevent first-time P0 binding.
+                for stacked, layer in ((False, "rings"), (True, "stacking")):
+                    if not stacked and not reference:
+                        continue
+                    try:
+                        mapping_from(poses.visual_docs.get(layer) or {}, layer, view_pose(poses, layer))
+                    except CalibrationError:
+                        continue
+                    check_plans(ring_preview(poses, stacked, layout=layout),
+                                "码垛基准 " if stacked else "地面基准 ")
+                if station_docs(WORKCELL_POSES_FILE) != poses.visual_docs:
+                    raise RuntimeError("标定期间工位基准已改变，未保存")
+                arm._check_stop()
+                patch = {"hand_eye": poses.hand_eye}
+                if reference or "hand_eye_reference" in before:
+                    patch["hand_eye_reference"] = reference
+                update_file(WORKCELL_POSES_FILE, patch)
+            self._eye_step = "点 4/4 · 拟合已保存" if not reference else "② 夹爪中心已解算并保存"
+            return dict(ok=True, hand_eye=poses.hand_eye, rings=solutions)
+        except Exception as exc:
+            self._eye_step = f"已中止 · {exc}"
+            raise
+
+    def _execute_pick(self, kind, action, body):
+        if reason := self._pose_start_blocker():
+            raise RuntimeError(reason)
+        live = self._static_read_arm_state()
+        current = arm_positions(live, time.monotonic()) if action.startswith("teach") else None
+        below = kind == "below_grab"
+        if not below:
+            idx = _pick_ring_id(body.get("ring_id"))
+        with self._workcell_lock:
+            poses = load_workcell_poses(WORKCELL_POSES_FILE, calibration_path=ARM_CAL_FILE, live=live)
+            patch = None
+            if below and action in ("teach_uv", "teach_grab_z"):
+                patch = self._teach_below(action, body, poses, current)
+            elif not below and action in ("teach_layer1", "teach_stack_z"):
+                patch = self._teach_ring(action, body, poses, idx, current)
+            if patch:
+                if reason := self._pose_motion_blocker():
+                    raise RuntimeError(reason)
+                update_file(WORKCELL_POSES_FILE, patch)
+                return dict(ok=True, **patch)
+        coarse = not below and action == "coarse_move"
+        if not coarse and action not in (("dry_run", "pick_to_tray") if below else ("test_place", "test_pick")):
+            raise ValueError("未知抓放操作")
+        if not coarse:
+            slot = slot_index(body.get("tray_idx", body.get("slot")))
+            poses.tray_turntable.require(poses.limits, (slot,))
+        if self._read_servo_status()[1].get("active"):
+            raise RuntimeError("请先退出夹爪标定并等待锁力确认")
+        if self._gate_feedback(time.monotonic()) not in (None, poses.limits["z"]["safe"]):
+            raise RuntimeError("R 轴旋转门槛未同步")
+        arm = ArmWorkcellExecutor(poses, partial(self._pose_send, linked=True), self._static_read_arm_state,
+                                   self._read_servo_status, stop_requested=self._pose_motion_blocker)
+        try:
+            arm._position()
+            if coarse:
+                return self._coarse_ring(arm, idx)
+            details = {}
+            if below:
+                motion_first = body.get("require_motion_first", False)
+                if type(motion_first) is not bool:
+                    raise ValueError("require_motion_first 必须为布尔值")
+                details = self._test_below(arm, slot, _pick_color(body.get("color")), action == "dry_run",
+                                           require_motion_first=motion_first)
+            else:
+                if not poses.hand_eye and not poses.ring_slots_saved[idx]:
+                    raise ValueError(f"请先示教 {idx} 号环一层位")
+                stacked = body.get("stacked", False)
+                if not isinstance(stacked, bool):
+                    raise ValueError("请选择一层或二层")
+                if poses.hand_eye:
+                    arm._rings = {stacked: self._ring_pixels(poses, stacked)}
+                    if camera_active(poses) and not arm._rings[stacked]:
+                        raise ValueError("单环试验要求本次完整三环实测，禁止使用地图预估动作")
+                    warnings = calibration_warnings(poses, poses.visual_docs)
+                    for layer in (("rings", "stacking") if stacked else ("rings",)):
+                        if layer in warnings:
+                            raise ValueError(warnings[layer])
+                    trial = ring_preview(poses, stacked, arm._rings[stacked],
+                                         layout=getattr(self, "layout", None))[str(idx)]
+                    if "error" in trial:
+                        raise ValueError(trial["error"])
+                    if trial["step_mm"]:
+                        raise ValueError(f"{idx} 号环需直行 {trial['step_mm']:+.2f} mm 补行程。"
+                                         "单环试验无 OPS 对准原点，已禁止动作，请在比赛工位流程执行。")
+                if action == "test_place":
+                    arm.place_tray_to_ring(slot, idx, stacked=stacked)
+                else:
+                    arm.pick_ring_to_tray(idx, slot, stacked=stacked)
+                arm.move_to_place_view(stacked=stacked)
+            return dict(ok=True, action=action, tray_idx=slot, **details)
+        except Exception:
+            arm.stop_issued_axes()
+            raise
+
+    def _coarse_ring(self, arm, idx):
+        poses = arm.poses
+        model_for(poses)
+        arm._rings = {False: self._ring_pixels(poses, False)}
+        row, _ = arm._ring_target(idx, False)
+        arm.move_xr(row.x, row.r, poses.auto_safe_z)
+        return dict(ok=True, action="coarse_move", ring_id=idx, x_mm=row.x, r_deg=row.r)
+
+    def _test_below(self, arm, slot, color, dry_run, *, require_motion_first=False):
+        poses = arm.poses
+        solver = prepare_below(poses, dry_run=dry_run)
+        # Only a pre-scan UV hover retains the old one-frame bench workflow.
+        legacy_hover = dry_run and solver.mode == "legacy_uv" and not require_motion_first
+
+        def motion_guard():
+            if reason := self._pose_motion_blocker():
+                raise RuntimeError(reason)
+
+        def check():
+            motion_guard()
+            if not legacy_hover and not self._at_turntable_view(poses):
+                raise RuntimeError("请先回转盘观测位并确认停稳")
+
+        def mode(name):
+            reply = self.set_vision_mode(dict(mode=name, reset_history=name != "idle"))
+            active = (reply or {}).get("active_mode", (reply or {}).get("mode"))
+            names = ("idle",) if name == "idle" else ("material", "material_pickup")
+            if reply is None and solver.plane:
+                active = getattr(self, "vision_mode", None)
+            if (reply or {}).get("ok") is False or ((reply is not None or solver.plane) and active not in names):
+                raise RuntimeError(f"视觉模式未切换（请求 {name}，实际 {active}）")
+
+        check()
+        # The mode service resets the live outer-circle history. Freeze a
+        # validated snapshot before switching, just as a station session does.
+        circle = self._live_pick_circle(poses)
+        if circle is None:
+            mapping = self._pick_mapping(self._effective_doc(), "turntable")
+            circle = (*mapping.ref, mapping.radius)
+        active = getattr(self, "vision_mode", None) in ("material", "material_pickup")
+        hit = None
+        if not require_motion_first and (legacy_hover or (dry_run and active)):
+            items = self._pick_materials()
+            if legacy_hover or any(m["color_id"] == color for m in fresh_materials(items, time.monotonic())):
+                hit = preview_below(poses, circle, items, color, time.monotonic())
+                if not hit["ok"]:
+                    raise RuntimeError(hit["status"] + (" " + hit["reason"] if hit.get("inside") else ""))
+        owned = False
+
+        def release():
+            nonlocal owned
+            if owned:
+                mode("idle")
+                owned = False
+
+        def update(message):
+            self._below_wait = message
+
+        try:
+            if hit is None:
+                if not active:
+                    owned = True
+                    mode("material_pickup" if solver.plane else "material")
+                hit = wait_below(poses, circle, color, self._pick_materials, check,
+                                 time.monotonic, time.sleep, COLOR_NAMES[color],
+                                 require_motion_first=require_motion_first, status=update)
+            if not require_motion_first or dry_run:
+                release()
+            check()
+            if not 0 <= time.monotonic() - hit["captured"] < .6:
+                raise RuntimeError("物料画面已过期，已取消动作")
+            descent = None
+            if require_motion_first and not dry_run:
+                descent = DescentCheck(arm, hit, color, self._pick_materials, motion_guard,
+                                       time.monotonic, time.sleep, release)
+                descent.before_move()
+            update("已确认目标，正在执行试抓" if not dry_run else "已确认目标，正在空跑")
+            arm.pick_below_uv_to_tray(hit["u"], hit["v"], slot, dry_run=dry_run,
+                                      pre_descent_check=descent)
+            return {key: hit[key] for key in ("motion_reason", "wait_s", "dwell_s", "frames") if key in hit}
+        finally:
+            update("")
+            release()
+
+    def workcell_pose_command(self, body):
+        action, name = body.get("action"), body.get("pose")
+        stacked = body.get("use_stack_z", False)
+        if (name not in NAMES or action not in ("save", "teach", "go")
+                or not isinstance(stacked, bool) or (stacked and name != "place_view")):
+            raise ValueError("未知位姿或操作")
+        if action == "save":
+            values = body.get("values", body)
+            fields = ("stack_z",) if stacked else ("z", "x", "r")
+            if not isinstance(values, dict) or not all(k in values for k in fields):
+                raise ValueError("请填写所有坐标")
+            keys = ("stack_z",) if stacked else (("z", "x", "r", "stack_z")
+                                               if name == "place_view" else ("z", "x", "r"))
+            return self.save_workcell_poses({name: {k: values[k] for k in keys if k in values}})
+        return self._pose_job(lambda: self._execute_pose(action, name, stacked))
+
+    def _pose_job(self, run, *, calibration_session=False):
+        if not self._mission_command_lock.acquire(blocking=False):
+            raise RuntimeError("启动、示教或前往请求正在处理")
+        try:
+            with self._arm_track_io_lock:
+                lease = getattr(self, "_tray_lease", None) if calibration_session else None
+                if lease is None:
+                    lease = try_bus()
+                if lease is None:
+                    raise RuntimeError("比赛任务占用总线")
+                if calibration_session:
+                    self._tray_lease = lease
+                self._pose_stop.clear()
+                self._pose_owner = threading.get_ident()
+                try:
+                    return run()
+                finally:
+                    self._pose_owner = None
+                    if not calibration_session or not self.tray_cal.is_active():
+                        lease.close()
+                        if calibration_session:
+                            self._tray_lease = None
+        finally:
+            self._mission_command_lock.release()
+
+    def _execute_pose(self, action, name, stacked):
+        if reason := self._pose_start_blocker():
+            raise RuntimeError(reason)
+        live = self._static_read_arm_state()
+        if action == "teach":
+            current = arm_positions(live, time.monotonic())
+            taught = dict(stack_z=current["z"], x=current["x"], r=current["r"]) if stacked else current
+            return self.save_workcell_poses({name: taught})
+        if self._gate_feedback(time.monotonic()) not in (None, self._rotate_gate()):
+            raise RuntimeError("F429 旋转高度尚未同步，请核对 R 轴回读")
+        opens_gripper = action == "legacy_view" or name in ("turntable_view", "place_view")
+        if opens_gripper and self._read_servo_status()[1].get("active"):
+            raise RuntimeError("请先退出夹爪标定并等待锁力确认")
+        poses = load_workcell_poses(WORKCELL_POSES_FILE, calibration_path=ARM_CAL_FILE,
+                                    live=live, selected=name, require_saved=True)
+        arm = ArmWorkcellExecutor(poses, self._pose_send, self._static_read_arm_state,
+                                   self._read_servo_status, stop_requested=self._pose_motion_blocker)
+        try:
+            if action == "legacy_view":
+                # Private compatibility endpoint for earlier, explicitly saved snapshots.
+                target = view_pose(read_doc(WORKCELL_POSES_FILE),
+                                   "turntable" if name == "turntable_view" else "stacking" if stacked else "rings")
+                from r1_mission.arm_executor import AxisPose
+                arm.move_to_pose(AxisPose(**target))
+                arm.ensure_gripper_open()
+            elif name == "place_view":
+                arm.move_to_place_view(stacked=stacked)
+            elif name == "turntable_view":
+                arm.move_to_turntable_view()
+            elif name == "qr_view":
+                arm.move_to_qr_view()
+            elif name == "travel":
+                arm.move_to_travel()
+            else:
+                arm.move_to_pose(getattr(poses, name))
+        except Exception:
+            for axis in arm._sent:
+                try:
+                    self._send_arm_command({"op": 3, "axis": axis})
+                except Exception as exc:
+                    self._log(f"axis {axis} stop error {exc}")
+            raise
+        return self.get_workcell_poses()
 
     def _static_read_arm_state(self) -> dict:
         with self._lock:
@@ -1916,8 +3162,9 @@ class BridgeNode(Node):
     ) -> tuple[float, float]:
         arm = self._static_read_arm_state()
         z_pos = float((arm.get("0") or {}).get("pos") or 0.0)
-        if z_pos < (Z_ROTATE_SAFE_MIN_MM - 0.5):
-            raise RuntimeError(f"z_below_rotate_safe_height ({z_pos:.2f}mm < {Z_ROTATE_SAFE_MIN_MM}mm)")
+        gate = self._rotate_gate()
+        if z_pos < gate:
+            raise RuntimeError(f"z_below_rotate_safe_height ({z_pos:.2f}mm < {gate:g}mm)")
         self._send_arm_command({
             "op": 2,
             "axis": 1,
@@ -1967,8 +3214,9 @@ class BridgeNode(Node):
         accel_r: int,
         cancel_ev: threading.Event,
     ) -> tuple[float, float, float]:
-        """Start X, Z, R together; if Z starts below 75mm, start Z+X at once and fire R when Z>=75.5mm."""
-        z_tgt = max(Z_ROTATE_SAFE_MIN_MM, float(z_target))
+        """Use the same height on entry and while waiting for Z."""
+        gate = self._rotate_gate()
+        z_tgt = max(gate, float(z_target))
         arm0 = self._static_read_arm_state()
         cur_z = float((arm0.get("0") or {}).get("pos") or 0.0)
         self._send_arm_command({
@@ -1986,7 +3234,7 @@ class BridgeNode(Node):
             "accel": int(accel_x),
         })
         r_sent = False
-        if cur_z >= (Z_ROTATE_SAFE_MIN_MM - 0.5):
+        if cur_z >= gate:
             self._send_arm_command({
                 "op": 2,
                 "axis": 2,
@@ -2011,7 +3259,7 @@ class BridgeNode(Node):
                 if sname in ("FAULT", "TIMEOUT") or info.get("fault") or info.get("bus_faulted"):
                     raise RuntimeError(f"axis_{key}_{sname.lower() or 'fault'}")
             z_pos = float(z_info.get("pos") or 0.0)
-            if not r_sent and z_pos >= (Z_ROTATE_SAFE_MIN_MM + 0.5):
+            if not r_sent and z_pos >= gate:
                 self._send_arm_command({
                     "op": 2,
                     "axis": 2,
@@ -2096,26 +3344,17 @@ class BridgeNode(Node):
             move_axis=self._static_move_axis,
             move_xzr=self._static_move_xzr,
             move_gripper=self._static_move_gripper,
-            rotate_tray_slot=lambda slot, speed=None: self.tray_command(
-                {"action": "move", "slot": int(slot), **({"speed": int(speed)} if speed is not None else {})}
-            ),
+            tray_action=self._visual_tray,
             stop_arm_axes=self._static_stop_arm_axes,
             read_chassis_stopped=self._servo_chassis_stopped,
             read_arm_tuning=self._read_saved_arm_tuning,
             log_fn=self._log,
         )
         doc = self._read_workcell_doc()
-        tt_doc = doc.get("tray_turntable") or {}
-        tt_load = tt_doc.get("load_pose") or {}
         tt_view = doc.get("turntable_view") or {}
         legacy_sp = doc.get("static_pick_tray") or {}
         saved = dict(doc.get("chassis_arm_servo") or {})
         merged: dict = {}
-        if tt_load:
-            merged["tray_x_mm"] = float(tt_load.get("x", 20.0))
-            merged["tray_r_deg"] = float(tt_load.get("r", -85.0))
-        if tt_doc.get("speed") is not None:
-            merged["tray_speed"] = int(tt_doc["speed"])
         if tt_view:
             if tt_view.get("x") is not None:
                 merged["observe_x_mm"] = float(tt_view["x"])
@@ -2130,15 +3369,11 @@ class BridgeNode(Node):
         if isinstance(legacy_sp, dict) and legacy_sp:
             for k in (
                 "safe_z_mm", "grab_z_mm", "observe_x_mm", "observe_r_deg", "observe_z_mm", "use_observe_pose",
-                "tray_x_mm", "tray_r_deg", "tray_place_z_mm", "tray_pose_taught", "tray_speed", "grip_speed",
+                "grip_speed",
             ):
                 if k in legacy_sp and legacy_sp[k] is not None:
                     merged[k] = legacy_sp[k]
         merged.update(saved)
-        if isinstance(legacy_sp, dict) and legacy_sp.get("tray_pose_taught") and not saved.get("tray_pose_taught"):
-            for k in ("tray_x_mm", "tray_r_deg", "tray_place_z_mm", "tray_pose_taught"):
-                if k in legacy_sp:
-                    merged[k] = legacy_sp[k]
         if isinstance(legacy_sp, dict) and legacy_sp.get("observe_r_deg") is not None and "observe_r_deg" not in saved:
             for k in ("observe_x_mm", "observe_r_deg", "observe_z_mm", "use_observe_pose"):
                 if k in legacy_sp and legacy_sp[k] is not None:
@@ -2172,18 +3407,12 @@ class BridgeNode(Node):
 
     def _servo_chassis_stopped(self):
         with self._lock:
-            if self.odom is None or time.monotonic()-self.odom_received_at > 0.15:
+            now = time.monotonic()
+            if self.odom is None or now - self.odom_received_at > .20:
                 return False
             v = self.odom.twist.twist
-            d = self.diagnostic_values
-            try:
-                wheel_ok = (int(d.get("actual_valid_mask", 0)) == 15
-                            and float(d.get("status_age_s", 1e9)) < 0.25
-                            and max(abs(int(x)) for x in d["actual_rpm_x10"].split(",")) <= 10)
-            except (ValueError, KeyError):
-                return False
-            return (wheel_ok and math.hypot(v.linear.x, v.linear.y) <= 0.003
-                    and abs(v.angular.z) <= math.radians(1))
+            return chassis_quiet(self.diagnostic_values, now - self.diagnostic_received_at,
+                                 (v.linear.x, v.linear.y, v.angular.z))
 
     def _servo_publish_cmd_vel(self, vx_mm_s: float, vy_mm_s: float, wz_deg_s: float) -> None:
         twist = Twist()
@@ -2195,24 +3424,21 @@ class BridgeNode(Node):
         twist.angular.z = math.radians(wz) if math.isfinite(wz) else 0.0
         self.cmd_pub.publish(twist)
 
-    def _persist_chassis_arm_servo(self, *, sync_tray_load_pose: bool = False, sync_turntable_view: bool = False) -> None:
+    def _persist_chassis_arm_servo(self, *, sync_turntable_view: bool = False) -> None:
         cfg = self.chassis_arm_servo.status()["config"]
         payload: dict = {"chassis_arm_servo": cfg}
-        if sync_tray_load_pose:
-            doc = self._read_workcell_doc()
-            tt = dict(doc.get("tray_turntable") or {})
-            tt["load_pose"] = {
-                "z": float(cfg["safe_z_mm"]),
-                "x": float(cfg["tray_x_mm"]),
-                "r": float(cfg["tray_r_deg"]),
-            }
-            payload["tray_turntable"] = tt
         if sync_turntable_view:
             payload["turntable_view"] = {
                 "x": float(cfg["observe_x_mm"]),
                 "r": float(cfg["observe_r_deg"]),
                 "z": float(cfg["observe_z_mm"]),
             }
+        else:
+            # Do not overwrite a taught observation when saving unrelated legacy PID settings.
+            view = read_doc(WORKCELL_POSES_FILE).get("turntable_view") or {}
+            for k, key in (("z","observe_z_mm"), ("x","observe_x_mm"), ("r","observe_r_deg")):
+                if k in view:
+                    cfg[key] = view[k]
         self.save_workcell_poses(payload)
 
     def chassis_arm_servo_command(self, body: dict) -> dict:
@@ -2222,6 +3448,8 @@ class BridgeNode(Node):
         if action == "stop":
             st = self.chassis_arm_servo.stop("user_stop")
             return {"ok": True, "chassis_arm_servo": st}
+        if self._pose_owner is not None or self._mission_busy():
+            raise RuntimeError("比赛或机械臂位姿切换中")
         if action == "teach_observe":
             st = self.chassis_arm_servo.teach_observe_pose(self._static_read_arm_state())
             self._persist_chassis_arm_servo(sync_turntable_view=True)
@@ -2231,9 +3459,8 @@ class BridgeNode(Node):
             self._persist_chassis_arm_servo()
             return {"ok": True, "chassis_arm_servo": st}
         if action == "teach_tray":
-            st = self.chassis_arm_servo.teach_tray_pose(self._static_read_arm_state())
-            self._persist_chassis_arm_servo(sync_tray_load_pose=True)
-            return {"ok": True, "chassis_arm_servo": st}
+            result = self.tray_command({"action": "teach_load_pose"})
+            return dict(result, chassis_arm_servo=self.chassis_arm_servo.status())
         if action == "teach_grab_z":
             st = self.chassis_arm_servo.teach_grab_z(self._static_read_arm_state())
             self._persist_chassis_arm_servo()
@@ -2257,6 +3484,10 @@ class BridgeNode(Node):
             st = self.chassis_arm_servo.configure(**overrides)
             self._persist_chassis_arm_servo()
             return {"ok": True, "chassis_arm_servo": st}
+        if action in ("go_observe", "start"):
+            # Reject invalid legacy heights, even when the editor can show
+            # them for repair after a soft-limit change.
+            checked_pose("turntable_view", self._effective_doc()["turntable_view"], self._pose_limits())
         if action == "go_observe":
             self._ensure_tray_cal_exited()
             with self._arm_track_io_lock:
@@ -2264,26 +3495,24 @@ class BridgeNode(Node):
             st = self.chassis_arm_servo.start_go_observe()
             return {"ok": True, "chassis_arm_servo": st}
         if action == "preview_tray":
+            self._tray_editable()
             self._ensure_tray_cal_exited()
-            with self._arm_track_io_lock:
-                self.arm_auto_home.abort("switched_to_preview_tray")
             slot_arg = body.get("tray_slot", body.get("slot"))
-            slot_val = None if slot_arg is None else int(slot_arg)
+            slot_val = None if slot_arg is None else slot_index(slot_arg)
             st = self.chassis_arm_servo.start_preview_tray(slot=slot_val)
             return {"ok": True, "chassis_arm_servo": st}
         if action == "start":
+            self._tray_editable()
             self._ensure_tray_cal_exited()
-            with self._arm_track_io_lock:
-                self.arm_auto_home.abort("switched_to_chassis_arm_servo")
             mode = str(body.get("mode", "full_grab")).strip().lower()
             color_raw = body.get("color", 4)
             color_val = 0 if str(color_raw) == "0" else resolve_color_id(color_raw)
             slot_arg = body.get("tray_slot", body.get("slot"))
-            slot_val = None if slot_arg is None else int(slot_arg)
+            slot_val = None if slot_arg is None else slot_index(slot_arg)
             place_arg = body.get("place_in_tray")
             place_val = None if place_arg is None else bool(place_arg)
             count_arg = body.get("grab_count", body.get("count"))
-            count_val = None if count_arg is None else int(count_arg)
+            count_val = None if count_arg is None else integer(count_arg, "连抓数量", 3)
             colors_val = body.get("colors")
             skip = {"action", "mode", "color", "tray_slot", "slot", "place_in_tray", "grab_count", "count", "colors"}
             overrides = {k: v for k, v in body.items() if k not in skip}
@@ -2307,110 +3536,183 @@ class BridgeNode(Node):
                 dict(self.lower_status.get("gripper_cal") or {}),
             )
 
-    def _ensure_tray_cal_exited(self) -> None:
-        if self.tray_cal.is_active():
-            try:
-                self.tray_cal.exit(force=True)
-            except Exception as exc:
-                self._log(f"tray_cal auto-exit warning: {exc}")
+    def _init_tray_cal(self):
+        self._tray_lease = None
+        self.tray_cal = TrayCalController(
+            send_arm_cmd=self._send_arm_command, read_servo_status=self._read_servo_status,
+            load_tray_config=lambda: self._tray().document(),
+            save_tray_config=self._save_ticks, gripper_id=1, require_lock_ack=True, log_fn=self._log)
 
-    def tray_cal_command(self, body: dict) -> dict:
+    def _tray(self):
+        return parse_tray(self._effective_doc().get("tray_turntable", {}),
+                          self._pose_limits())
+
+    def _save_ticks(self, data):
+        # Calibration never writes a cached arm pose back over a later teaching.
+        patch = {k: data[k] for k in ("slot_positions", "captured_mask",
+                 "step_deg", "direction", "base_tick", "calibration_mode") if k in data}
+        self._write_tray(patch)
+
+    def _write_tray(self, patch):
+        with self._workcell_lock:
+            patch = dict(patch, enabled=True, servo_id=2)
+            change = {"tray_turntable": patch}
+            if "work_z" in (patch.get("load_pose") or {}):
+                change["tray_work_z"] = patch["load_pose"]["work_z"]
+                work_heights(merge(read_doc(WORKCELL_POSES_FILE), change), self._pose_limits())
+            update_file(WORKCELL_POSES_FILE, change)
+            self.tray_cal.sync_from_config(self._tray().document())
+
+    def _guard_tray(self, *, linked=False):
+        tt, limits = self._tray(), self._pose_limits()
+        live = self._static_read_arm_state()
+        tt.guard(live, time.monotonic(), limits, linked=linked)
+
+    def _ensure_tray_cal_exited(self, *, force=False):
+        if self.tray_cal.is_active() or force:
+            self.tray_cal.exit(force=force)
+            if self._tray_lease is not None:
+                self._tray_lease.close()
+                self._tray_lease = None
+
+    def _tray_reply(self, **extra):
+        selected = self._selected_slot()
+        tt = dict(self._tray().document(), selected_tray_slot=selected)
+        return dict(ok=True, tray_turntable=tt, selected_tray_slot=selected,
+                    tray_cal=self.tray_cal.status(), slot_positions=tt["slot_positions"],
+                    servo_id=2, speed=tt["speed"], **extra)
+
+    def _tray_editable(self):
+        if (self._mission_busy() or self._bench_active() or self._pose_owner is not None
+                or self.chassis_arm_servo.is_active() or self.arm_auto_home.is_active()):
+            raise RuntimeError("请先结束比赛、回零、对准或抓取")
+
+    def tray_cal_command(self, body):
         action = str(body.get("action", "status")).strip().lower()
         if action == "status":
-            return {"ok": True, "tray_cal": self.tray_cal.status()}
-        if action == "configure_indexing":
-            return {"ok": True, "tray_cal": self.tray_cal.configure_indexing(
-                body.get("step_deg", 60), body.get("direction", 1))}
-        if action == "capture_base":
-            return {"ok": True, "tray_cal": self.tray_cal.capture_base()}
-        if action == "enter":
-            sid_raw = body.get("servo_id")
-            sid = int(sid_raw) if sid_raw is not None else None
-            return {"ok": True, "tray_cal": self.tray_cal.enter(servo_id=sid)}
+            return self._tray_reply()
         if action == "exit":
-            return {"ok": True, "tray_cal": self.tray_cal.exit(force=True)}
-        if action == "set_midpoint":
-            return {"ok": True, "tray_cal": self.tray_cal.set_midpoint()}
-        if action == "capture":
-            return {"ok": True, "tray_cal": self.tray_cal.capture(int(body.get("slot", 0)))}
-        if action == "clear":
-            return {"ok": True, "tray_cal": self.tray_cal.clear()}
-        raise ValueError(f"unsupported tray_cal action: {action!r}")
-
-    def tray_command(self, body: dict) -> dict:
-        action = str(body.get("action", "move")).strip().lower()
-        doc = self._read_workcell_doc()
-        tt = doc.get("tray_turntable") or {}
-        servo_id = int(body.get("servo_id", tt.get("servo_id", 2)))
-        speed = max(0, min(4095, int(body.get("speed", tt.get("speed", 500)))))
-        slots = {str(k): int(v) for k, v in (tt.get("slot_positions") or {"0": 682, "1": 2048, "2": 3413}).items()}
-
-        if action == "set_speed":
-            tt["speed"] = speed
-            self.save_workcell_poses({"tray_turntable": tt})
-            self.tray_cal.sync_from_config(tt)
-            self._log(f"tray servo speed saved: {speed}")
-            return {"ok": True, "speed": speed, "tray_cal": self.tray_cal.status()}
-
-        if action == "set_slot":
-            slot = str(int(body.get("slot", 0)))
-            pos = max(0, min(4095, int(body.get("pos", slots.get(slot, 2048)))))
-            slots[slot] = pos
-            tt["slot_positions"] = slots
-            tt["captured_mask"] = (int(tt.get("captured_mask") or 0) | (1 << int(slot))) & 0x07
-            self.save_workcell_poses({"tray_turntable": tt})
-            self.tray_cal.sync_from_config(tt)
-            return {"ok": True, "slot": int(slot), "pos": pos, "slot_positions": slots, "tray_cal": self.tray_cal.status()}
-
-        # 托盘转动联锁：Z 轴必须到位（停在目标上、不在运动）才允许转托盘，
-        # 否则臂还在升降过程中托盘就转，会撞到料/臂。
-        lim2 = self._saved_arm_cal.get("2") or {}
-        need_z = lim2.get("tray_rotate_requires_z")
-        if need_z is None:
-            need_z = True
-        if need_z:
-            zinfo = self._static_read_arm_state().get("0") or {}
-            zpos = float(zinfo.get("pos") or 0.0)
-            ztgt = float(zinfo.get("target") if zinfo.get("target") is not None else zpos)
-            zstate = str(zinfo.get("state_name") or "")
-            zmoving = bool(zinfo.get("moving"))
-            if zstate != "READY" or zmoving or abs(zpos - ztgt) > 2.0:
-                raise RuntimeError(
-                    f"Z 轴未到位（pos={zpos:.1f} target={ztgt:.1f} state={zstate}），禁止转动托盘")
-
-        self._ensure_tray_cal_exited()
-
-        if body.get("pos") is not None:
-            target = max(0, min(4095, int(body["pos"])))
-            slot_val = None
-        elif body.get("slot") is not None:
-            if tt.get("calibration_mode") == "single_reference" and (
-                    tt.get("base_tick") is None or int(tt.get("captured_mask", 0)) != 7):
-                raise ValueError("请先手动对准槽位0并记录一次基准")
-            slot_val = str(int(body["slot"]))
-            if slot_val not in slots:
-                raise ValueError(f"unknown tray slot: {slot_val}")
-            target = max(0, min(4095, int(slots[slot_val])))
+            if self.tray_cal.is_active():
+                self._ensure_tray_cal_exited()
+            else:
+                self._tray_editable()
+                self._pose_job(lambda: self._ensure_tray_cal_exited(force=True))
+            return self._tray_reply()
+        self._tray_editable()
+        if action == "configure_indexing":
+            self.tray_cal.configure_indexing(body.get("step_deg", 60), body.get("direction", 1))
+        elif action == "clear":
+            self.tray_cal.clear()
         else:
-            raise ValueError("tray command requires 'slot' or 'pos'")
+            def sample():
+                if reason := self._pose_start_blocker(calibrating=True):
+                    raise RuntimeError(reason)
+                self._guard_tray()
+                if not self.tray_cal.is_active() and self._read_servo_status()[1].get("active"):
+                    raise RuntimeError("请先退出夹爪标定")
+                if action == "enter":
+                    if integer(body.get("servo_id", 2), "托盘 ID", 253) != 2:
+                        raise ValueError("托盘仅允许 ID=2")
+                    if self.tray_cal.is_active():
+                        raise RuntimeError("已在释力对准，请先退出锁力")
+                    self.tray_cal.enter(servo_id=2)
+                elif action == "set_midpoint":
+                    self.tray_cal.set_midpoint()
+                elif action in ("capture", "capture_slot"):
+                    self.tray_cal.capture_slot(body.get("slot"))
+                elif action == "capture_base":
+                    self.tray_cal.capture_base(body.get("step_deg"), body.get("direction"))
+                else:
+                    raise ValueError("未知托盘标定动作")
+            self._pose_job(sample, calibration_session=True)
+        return self._tray_reply()
 
-        res = self.arm_command({
-            "op": 28,
-            "axis": servo_id,
-            "target_cmm": target,
-            "speed": speed,
-            "accel": 0,
-        })
-        if body.get("speed") is not None and int(tt.get("speed", 500)) != speed:
-            tt["speed"] = speed
-            self.save_workcell_poses({"tray_turntable": tt})
-            self.tray_cal.sync_from_config(tt)
-        self._log(f"tray servo id={servo_id} slot={slot_val} pos={target} spd={speed}")
-        res["pos"] = target
-        res["slot"] = None if slot_val is None else int(slot_val)
-        res["servo_id"] = servo_id
-        res["speed"] = speed
-        return res
+    def _visual_tray(self, slot, action, cancel):
+        if action == "check":
+            if self._read_servo_status()[1].get("active"):
+                raise RuntimeError("请先退出夹爪标定")
+            self._tray().require(self._pose_limits(), (slot,))
+            return
+        if cancel.is_set():
+            raise RuntimeError("user_stop")
+        self._ensure_tray_cal_exited()
+        self._pose_job(lambda: self._execute_tray(action, slot, {}, cancel))
+
+    def _execute_tray(self, action, slot, body, cancel=None):
+        if reason := self._pose_start_blocker(visual=cancel is not None):
+            raise RuntimeError(reason)
+        if self._read_servo_status()[1].get("active"):
+            raise RuntimeError("请先退出夹爪标定并等待锁力确认")
+        limits = self._pose_limits()
+        live = self._static_read_arm_state()
+        if action in ("teach_load_pose", "teach_load_safe_z", "save_load_pose"):
+            current = arm_positions(live, time.monotonic())
+            lp = self._tray().load_pose
+            if action == "teach_load_pose":
+                data = dict(x=current["x"], r=current["r"], work_z=current["z"],
+                            safe_z=max(limits["z"]["safe"], lp.safe_z, current["z"]))
+            elif action == "teach_load_safe_z":
+                data = dict(asdict(lp), safe_z=current["z"])
+            else:
+                data = body.get("values", body.get("load_pose", body))
+            if not isinstance(data, dict):
+                raise ValueError("请输入完整的装料位")
+            pose = checked_load(data, limits)
+            if action == "teach_load_safe_z":
+                self._write_tray({"load_pose": {"safe_z": pose.safe_z, "saved": lp.saved}})
+            else:
+                self._write_tray({"load_pose": asdict(pose)})
+            return {}
+        if self._gate_feedback(time.monotonic()) not in (None, limits["z"]["safe"]):
+            raise RuntimeError("R 轴旋转门槛未同步")
+        poses = load_workcell_poses(WORKCELL_POSES_FILE, calibration_path=ARM_CAL_FILE,
+                                    selected="tray_turntable", live=live)
+
+        def stopped():
+            if cancel is not None and cancel.is_set():
+                return "user_stop"
+            return self._pose_motion_blocker()
+
+        send = partial(self._pose_send, linked=action != "move")
+        arm = ArmWorkcellExecutor(poses, send, self._static_read_arm_state,
+                                   self._read_servo_status, stop_requested=stopped)
+        try:
+            if action == "move":
+                target = (tick(body["pos"]) if body.get("pos") is not None
+                          else poses.tray_turntable.target(slot))
+                arm.rotate_tray(target, body.get("speed"))
+                if body.get("speed") is not None:
+                    self._write_tray({"speed": integer(body["speed"], "托盘速度", 4095)})
+                return dict(pos=target, slot=slot)
+            arm._position()
+            arm.tray_action(slot, action)
+            return dict(slot=slot)
+        except Exception:
+            arm.stop_issued_axes()
+            raise
+
+    def tray_command(self, body):
+        action = str(body.get("action", "move")).strip().lower()
+        self._tray_editable()
+        if integer(body.get("servo_id", 2), "托盘 ID", 253) != 2:
+            raise ValueError("托盘仅允许 ID=2")
+        slot = None if body.get("slot") is None else slot_index(body["slot"])
+        if action == "select_slot":
+            self.chassis_arm_servo.select_tray_slot(slot)
+        elif action == "set_slot":
+            pos = tick(body.get("pos", body.get("tick")))
+            self.tray_cal.set_slot(slot, pos)
+            return self._tray_reply(slot=slot, pos=pos)
+        elif action == "set_speed":
+            self._write_tray({"speed": integer(body.get("speed"), "托盘速度", 4095)})
+        elif action in ("move", "teach_load_pose", "teach_load_safe_z", "save_load_pose",
+                        "go_safe", "go_work", "test_place", "test_pick"):
+            self._ensure_tray_cal_exited()
+            info = self._pose_job(lambda: self._execute_tray(action, slot, body))
+            return self._tray_reply(**info)
+        else:
+            raise ValueError("未知托盘操作")
+        return self._tray_reply()
 
     def _stream_active(self) -> bool:
         return self._stream_proc_alive() or self._systemd_stream_active()
@@ -2523,16 +3825,13 @@ class BridgeNode(Node):
             return {"ok": True, "active": False, "managed": False}
 
     def ops_command(self, body: dict) -> dict:
-        request = OpsCommand.Request()
-        request.command = str(body.get("command", "")).strip()
-        response = self._call_service(
-            self.ops_client, request, timeout_s=4.0
-        )
-        if not response.success:
-            raise RuntimeError(response.message)
-        return {"ok": True, "message": response.message}
+        return self.ops_controls.single(str(body.get("command", "")).strip())
 
     def motor_command(self, body: dict) -> dict:
+        if body.get("action") == "position_scale":
+            return self.ops_controls.save(body, legacy=True)
+        if body.get("action") == "reinit":
+            return self.ops_controls.reinit()
         request = MotorDebug.Request()
         request.action = str(body.get("action", ""))
         request.wheel = int(body.get("wheel", 0))
@@ -2556,6 +3855,11 @@ class BridgeNode(Node):
     def snapshot(self) -> dict:
         now = time.monotonic()
         tray_cal_status = self.tray_cal.status()
+        ops_status = self.ops_controls.status() if hasattr(self, "ops_controls") else {}
+        try:
+            tray = self._tray_view(read_doc(WORKCELL_POSES_FILE), self._pose_limits())
+        except (ValueError, OSError, TypeError) as exc:
+            tray = dict(error=str(exc), enabled=False, selected_tray_slot=self._selected_slot())
         with self._lock:
             mission = self.mission_status
             odom = self.odom
@@ -2648,6 +3952,9 @@ class BridgeNode(Node):
                     if ros_yaw_deg is not None
                     else None
                 ),
+                "shell_yaw": (round((display_yaw_deg - ops_status.get("ops_mount_yaw_deg", 0.)
+                                     + 180.) % 360. - 180., 2)
+                              if display_yaw_deg is not None else None),
                 "uptime": round(now, 1),
                 "ops_ready": pose_valid,
                 "pose_valid": pose_valid,
@@ -2677,6 +3984,9 @@ class BridgeNode(Node):
                 else None
             )
             return {
+                "ops_calibration": ops_status,
+                "tray_turntable": tray,
+                "selected_tray_slot": tray["selected_tray_slot"],
                 "phase": phase,
                 "error": message if phase == "error" else "",
                 "zone": self.selected_zone or None,
@@ -2686,6 +3996,7 @@ class BridgeNode(Node):
                 "execution_ready": not execution_blocker,
                 "execution_blocker": execution_blocker,
                 "mission_options": {
+                    **getattr(self, "_mission_options", dict.fromkeys(ALIGN_PARAMETERS)),
                     "startup_scan_enabled": (
                         self.mission_startup_scan_enabled
                     ),
@@ -2699,10 +4010,12 @@ class BridgeNode(Node):
                         k: dict(v) if isinstance(v, dict) else v
                         for k, v in self.lower_status.items()
                     },
-                    "arm_auto_home": self.arm_auto_home.status(),
+                    "arm_auto_home": self._home_status(),
                     "chassis_arm_servo": self.chassis_arm_servo.status(),
                     "tray_cal": tray_cal_status,
+                    "tray_turntable": tray,
                     "gripper_cal_saved": dict(self._saved_gripper_cal),
+                    "rotate_min_z_feedback": self._gate_feedback(time.monotonic()),
                     "arm_cal_saved": {k: dict(v) for k, v in self._saved_arm_cal.items()},
                     "ops_lines": [],
                 },
@@ -2817,7 +4130,10 @@ class BridgeNode(Node):
 
     def destroy_node(self) -> bool:
         self._stop_owned_stream()
-        self._ensure_tray_cal_exited()
+        try:
+            self._ensure_tray_cal_exited()
+        except Exception as exc:
+            self._log(f"托盘锁力失败: {exc}")
         if self.mission_goal_handle is not None:
             self.cancel_mission()
         try:
@@ -2862,6 +4178,10 @@ class Handler(BaseHTTPRequestHandler):
             if url.path == "/api/state":
                 self._send_json(self.bridge.snapshot())
                 return
+            if url.path == "/api/control/ops_calibration":
+                return self._send_json(dict(ok=True, ops_calibration=self.bridge.ops_controls.status()))
+            if url.path == ALIGN_ROUTE:
+                return self._send_json(self.bridge.align_only_status())
             if url.path == "/api/stream/status":
                 self._send_json(self.bridge.stream_status())
                 return
@@ -2870,14 +4190,25 @@ class Handler(BaseHTTPRequestHandler):
                     {"ok": True, "plan": self.bridge.plan_document()}
                 )
                 return
+            if url.path == "/api/field/layout":
+                from .field_api import read
+                return self._send_json(read(self.bridge))
             if url.path == "/api/field":
                 self._send_json(self.bridge.field_document)
                 return
+            if url.path == "/api/stations/status":
+                self._send_json(self.bridge.station_controls.status())
+                return
+            if url.path == "/api/workcell/readiness":
+                return self._send_json(self.bridge.workcell_readiness(flat.get("color", 1)))
             if url.path == "/api/workcell/poses":
                 self._send_json(self.bridge.get_workcell_poses())
                 return
             if url.path == "/api/ring_calib/status":
-                self._send_json({"ok": True, **self.bridge.ring_calib.status()})
+                layer = flat.get("layer", "rings")
+                status = self.bridge._hand_session(layer).status()
+                status["calibrated"] = self.bridge.station_controls.status()["profiles"][layer]["ready"]
+                self._send_json({"ok": True, **status})
                 return
             if url.path in ("/api/board/manifest", "/api/board/actions"):
                 with self.bridge._lock:
@@ -2998,10 +4329,60 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_POST(self):
-        url = urllib.parse.urlsplit(self.path)
+        path = urllib.parse.urlsplit(self.path).path
+        controls = self.bridge.station_controls
+        # A stop or lease renewal must never queue behind a motion call.
+        # Keep non-motion endpoints (including video) available during a job.
+        if path in ("/api/control/stop", "/api/control/estop", "/api/control/disconnect"):
+            # Stop immediately even if the client has only sent the headers.
+            self.close_connection = True
+            return self._post({})
         try:
             body = self._body_json()
-            if url.path == "/api/screen/plan":
+            if not isinstance(body, dict):
+                raise ValueError("请求必须是 JSON 对象")
+        except (ValueError, OSError) as exc:
+            return self._send_json({"ok": False, "error": str(exc)}, 400)
+        if ((path in PICK_ROUTES and body.get("action") == "stop")
+                or path in ("/api/stations/pulse", "/api/stations/cancel", "/api/control/connect")
+                or path.startswith("/api/stream/")
+                or (path == "/api/control/arm" and body.get("op") in (3, "3"))
+                or (path == "/api/control/arm_auto_home" and body.get("action") == "stop")):
+            return self._post(body)
+        if not controls.http.acquire(blocking=False):
+            return self._send_json({"ok": False, "error": "已有控制请求执行中"}, 409)
+        try:
+            if controls.active:
+                return self._send_json({"ok": False, "error": "请先中止工位操作"}, 409)
+            if (path.startswith((ALIGN_ROUTE, "/api/ring_calib/", "/api/vision/mode", "/api/control/arm",
+                                 "/api/control/chassis_arm_servo", "/api/workcell/",
+                                 "/api/control/workcell_pose", "/api/control/ops", "/api/control/motor",
+                                 "/api/control/gripper", "/api/control/tray", "/api/control/rotate_limit"))
+                    and self.bridge._mission_busy()):
+                return self._send_json({"ok": False, "error": "比赛执行中或任务状态已过期"}, 409)
+            return self._post(body)
+        finally:
+            controls.http.release()
+
+    def _post(self, body):
+        url = urllib.parse.urlsplit(self.path)
+        try:
+            if url.path == ALIGN_ROUTE:
+                return self._send_json(self.bridge.set_align_only(body.get("enabled")))
+            if url.path in ("/api/field/layout", "/api/field/replan", "/api/field/reset"):
+                from .field_api import post
+                name = url.path.rsplit("/", 1)[-1]
+                result = post(self.bridge, "save" if name == "layout" else name, body)
+                return self._send_json(result, result.get("status", 200))
+            if url.path == "/api/workcell/camera_ops_extrinsic":
+                self._send_json(self.bridge.camera_ops_command(body))
+            elif url.path == "/api/stations/run":
+                self._send_json(self.bridge.station_controls.start(body))
+            elif url.path == "/api/stations/pulse":
+                self._send_json(self.bridge.station_controls.pulse(body.get("job")))
+            elif url.path == "/api/stations/cancel":
+                self._send_json(self.bridge.station_controls.cancel(body.get("job")))
+            elif url.path == "/api/screen/plan":
                 plan = self.bridge.select_zone(int(body.get("zone", 0)))
                 self._send_json({"ok": True, "plan": plan})
             elif url.path == "/api/screen/start":
@@ -3048,42 +4429,19 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(self.bridge.tray_cal_command(body))
             elif url.path == "/api/vision/mode":
                 self._send_json(self.bridge.set_vision_mode(body))
+            elif url.path in PICK_ROUTES:
+                self._send_json(self.bridge.workcell_pick_command(url.path.rsplit("/", 1)[1], body))
             elif url.path == "/api/workcell/poses":
                 self._send_json(self.bridge.save_workcell_poses(body))
-            elif url.path == "/api/ring_calib/quick":
-                res = self.bridge.ring_calib.quick_calibrate(
-                    spacing_mm=float(body.get("spacing_mm", 150.0)),
-                    samples=int(body.get("samples", 5)),
-                )
-                self.bridge._log(
-                    f"ring_calib quick: px/mm={res['px_per_mm']:.4f} "
-                    f"yaw={res['yaw_deg']:.2f}deg reload={res['reloaded']}"
-                )
-                self._send_json(res)
-            elif url.path == "/api/ring_calib/capture":
-                spacing_raw = body.get("spacing_mm")
-                res = self.bridge.ring_calib.capture_step(
-                    str(body.get("step") or ""),
-                    spacing_mm=(float(spacing_raw) if spacing_raw is not None else None),
-                    samples=int(body.get("samples", 5)),
-                    manual_disp=body.get("manual_disp"),
-                )
-                self.bridge._log(
-                    f"ring_calib step={res['step']} ({res['source']}): "
-                    f"disp={res['disp_mm_deg']} err={res['vision_err']}"
-                )
-                self._send_json(res)
-            elif url.path == "/api/ring_calib/solve":
-                res = self.bridge.ring_calib.solve_and_save()
-                self.bridge._log(
-                    f"ring_calib solve: rms_xy={res['metrics']['rms_xy_mm']:.3f}mm "
-                    f"reload={res['reloaded']}"
-                )
-                self._send_json(res)
-            elif url.path == "/api/ring_calib/verify":
-                self._send_json(self.bridge.ring_calib.verify())
-            elif url.path == "/api/ring_calib/reset":
-                self._send_json(self.bridge.ring_calib.reset())
+            elif url.path == "/api/control/workcell_pose":
+                self._send_json(self.bridge.workcell_pose_command(body))
+            elif url.path.startswith("/api/ring_calib/"):
+                query = urllib.parse.parse_qs(url.query, keep_blank_values=True)
+                if "layer" in query:
+                    if "layer" in body and body["layer"] != query["layer"][-1]:
+                        raise ValueError("标定图层参数不一致")
+                    body["layer"] = query["layer"][-1]
+                self._send_json(self.bridge.hand_push(url.path[len("/api/ring_calib/"):], body))
             elif url.path in ("/api/stream/start", "/api/stream/stop"):
                 self._send_json(
                     self.bridge.stream_command(url.path.rsplit("/", 1)[-1])
@@ -3105,6 +4463,10 @@ class Handler(BaseHTTPRequestHandler):
                         }
                     )
                 )
+            elif url.path == "/api/control/ops_calibration":
+                self._send_json(self.bridge.ops_controls.save(body))
+            elif url.path == "/api/control/ops_zero":
+                self._send_json(self.bridge.ops_controls.zero())
             elif url.path == "/api/control/ops":
                 self._send_json(self.bridge.ops_command(body))
             elif url.path == "/api/control/motor":
@@ -3120,8 +4482,11 @@ class Handler(BaseHTTPRequestHandler):
                 )
             else:
                 self.send_error(HTTPStatus.NOT_FOUND)
+        except OpsBusy as exc:
+            self._send_json({"ok": False, "error": str(exc)}, 409)
         except Exception as exc:
-            self._send_json({"ok": False, "error": str(exc)}, 400)
+            status = 409 if url.path in (*PICK_ROUTES, ALIGN_ROUTE) and isinstance(exc, RuntimeError) else 400
+            self._send_json({"ok": False, "error": str(exc)}, status)
 
     def _proxy_stream(self, query):
         camera = query.get("camera", "main")

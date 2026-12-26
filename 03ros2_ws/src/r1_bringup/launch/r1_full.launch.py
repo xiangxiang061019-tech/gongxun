@@ -35,8 +35,19 @@ def generate_launch_description():
     run_log_dir = LaunchConfiguration("run_log_dir")
     run_log_file = LaunchConfiguration("run_log_file")
     record_trajectory = LaunchConfiguration("record_trajectory")
+    corridor_controller = LaunchConfiguration("corridor_controller")
+    profile_tracking = LaunchConfiguration("profile_tracking")
     enable_station_ops = LaunchConfiguration("enable_station_ops")
     enable_visual_align = LaunchConfiguration("enable_visual_align")
+
+    # planner_server and controller_server own the global and local costmaps.
+    # The action-only nodes can stay down when F429 owns the complete route.
+    minimal_stack = [
+        "'", LaunchConfiguration("fast_executor"), "' == 'f429' and '",
+        LaunchConfiguration("ops_fast_route"), "' in ('true','True','1') and '",
+        corridor_controller, "' == 'ops' and '", profile_tracking,
+        "' not in ('true','True','1') and '", use_replay, "' not in ('true','True','1')",
+    ]
 
     def enabled(name):
         return IfCondition(
@@ -95,6 +106,18 @@ def generate_launch_description():
             ),
             DeclareLaunchArgument("run_log_file", default_value=""),
             DeclareLaunchArgument("record_trajectory", default_value="true"),
+            DeclareLaunchArgument(
+                "corridor_controller", default_value="mppi", choices=["ops", "mppi"],
+                description="Corridor controller. profile_tracking=true takes priority.",
+            ),
+            DeclareLaunchArgument("profile_tracking", default_value="false"),
+            DeclareLaunchArgument("ops_center_arcs", default_value="false"),
+            DeclareLaunchArgument("ops_fast_route", default_value="false"),
+            DeclareLaunchArgument("fast_executor", default_value="f429", choices=["f429","rk"]),
+            DeclareLaunchArgument("f429_speed_scale", default_value="0.75", choices=["0.75","0.85","0.90","1.0"]),
+            DeclareLaunchArgument("ops_qr_reverse_speed", default_value="0.0"),
+            DeclareLaunchArgument("ops_transport_length_m", default_value="0.0"),
+            DeclareLaunchArgument("ops_transport_width_m", default_value="0.0"),
             DeclareLaunchArgument("enable_station_ops", default_value="false"),
             DeclareLaunchArgument("enable_visual_align", default_value="true"),
             IncludeLaunchDescription(
@@ -126,7 +149,20 @@ def generate_launch_description():
                     {
                         "motion_enabled": ParameterValue(
                             motion_enabled, value_type=bool
-                        )
+                        ),
+                        "max_vx_m_s": ParameterValue(PythonExpression([
+                            "1.0 if ('", LaunchConfiguration("fast_executor"), "' == 'f429' and '",
+                            LaunchConfiguration("ops_fast_route"), "' in ('true','True','1')) else 0.60",
+                        ]), value_type=float),
+                        "max_wz_rad_s": ParameterValue(
+                            PythonExpression([
+                                "3.2 if ('", LaunchConfiguration("fast_executor"), "' == 'f429' and '",
+                                LaunchConfiguration("ops_fast_route"), "' in ('true','True','1')) else ",
+                                "2.7 if ('", corridor_controller, "' == 'ops' and '",
+                                profile_tracking, "' not in ('true', 'True', '1')) else 1.57",
+                            ]),
+                            value_type=float,
+                        ),
                     },
                 ],
             ),
@@ -152,15 +188,19 @@ def generate_launch_description():
                 PythonLaunchDescriptionSource(
                     PathJoinSubstitution(
                         [
-                            FindPackageShare("r1_navigation"),
+                            FindPackageShare(PythonExpression([
+                                "'r1_bringup' if ", *minimal_stack, " else 'r1_navigation'"])),
                             "launch",
-                            "navigation.launch.py",
+                            PythonExpression(["'f429_costmaps.launch.py' if ", *minimal_stack,
+                                              " else 'navigation.launch.py'"]),
                         ]
                     )
                 ),
                 condition=enabled("start_navigation"),
                 launch_arguments={
-                    "publish_static_map_odom": publish_static_map_odom
+                    "publish_static_map_odom": publish_static_map_odom,
+                    "corridor_controller": corridor_controller,
+                    "profile_tracking": profile_tracking,
                 }.items(),
             ),
             IncludeLaunchDescription(
@@ -181,6 +221,15 @@ def generate_launch_description():
                     "run_log_dir": run_log_dir,
                     "run_log_file": run_log_file,
                     "record_trajectory": record_trajectory,
+                    "corridor_controller": corridor_controller,
+                    "ops_center_arcs": LaunchConfiguration("ops_center_arcs"),
+                    "ops_fast_route": LaunchConfiguration("ops_fast_route"),
+                    "fast_executor": LaunchConfiguration("fast_executor"),
+                    "f429_speed_scale": LaunchConfiguration("f429_speed_scale"),
+                    "ops_qr_reverse_speed": LaunchConfiguration("ops_qr_reverse_speed"),
+                    "ops_transport_length_m": LaunchConfiguration("ops_transport_length_m"),
+                    "ops_transport_width_m": LaunchConfiguration("ops_transport_width_m"),
+                    "profile_tracking": profile_tracking,
                     "enable_station_ops": enable_station_ops,
                     "enable_visual_align": enable_visual_align,
                     "enable_motion_on_start": PythonExpression(

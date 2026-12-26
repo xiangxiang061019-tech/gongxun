@@ -4,6 +4,8 @@ import math
 from dataclasses import dataclass
 from typing import NamedTuple
 
+from .ops_settings import mount_deg
+
 
 TRACK_VY = 0.10
 LATERAL_LIMIT = 0.12
@@ -30,14 +32,27 @@ def in_body(dx, dy, yaw):
     return c * dx + s * dy, -s * dx + c * dy
 
 
+def shell_yaw(field, ops_yaw):
+    """Pose, twists and camera registrations stay in the OPS frame."""
+    alpha = getattr(field, "ops_mount_yaw_deg", 0.)
+    return wrap(ops_yaw - math.radians(alpha)) if alpha else ops_yaw
+
+
+def projected_extents(field, ops_yaw):
+    angle = shell_yaw(field, ops_yaw)
+    c, s = abs(math.cos(angle)), abs(math.sin(angle))
+    return (field.half_x*c + field.half_y*s, field.half_x*s + field.half_y*c)
+
+
 class Field:
-    def __init__(self, data, width, height, resolution, origin, half_extents):
+    def __init__(self, data, width, height, resolution, origin, half_extents, *, ops_mount_yaw_deg=0.):
         if (
             len(data) != width * height or min(width, height) <= 0
             or not 0 < resolution <= 0.05 or abs(origin.yaw) > 1e-6
         ):
             raise ValueError("invalid axis-aligned costmap")
         self.half_x, self.half_y = half_extents
+        self.ops_mount_yaw_deg = mount_deg(ops_mount_yaw_deg)
         self.radius = math.hypot(*half_extents)
         self.resolution = resolution
         self.x0, self.y0 = origin[:2]
@@ -69,8 +84,23 @@ class Field:
             for run in runs:
                 active.setdefault(run, row)
 
+    def braking_region(self, pose, travel, initial):
+        """Filter only boxes provably farther than the starting clearance.
+
+        For any yaw the entire footprint fits in the circumscribed circle.
+        A centre path of length <= travel cannot reach an excluded box.
+        """
+        reach = self.radius + travel + max(0.,initial) + 1e-8
+        region = object.__new__(Field)
+        region.__dict__.update(self.__dict__)
+        region.boxes = tuple(box for box in self.boxes
+                             if abs(pose.x-box[0]) <= reach+box[2]
+                             and abs(pose.y-box[1]) <= reach+box[3])
+        return region
+
     def clearance(self, pose):
         x, y, yaw = pose
+        yaw = shell_yaw(self, yaw)
         c, s = math.cos(yaw), math.sin(yaw)
         ac, asc = abs(c), abs(s)
         hx, hy = self.half_x, self.half_y
@@ -80,10 +110,13 @@ class Field:
         for bx, by, rx, ry in self.boxes:
             dx, dy = x - bx, y - by
             a, b = abs(dx) - ex - rx, abs(dy) - ey - ry
-            if max(a, b) >= best:
+            if a >= best or b >= best:
                 continue
+            # The gap between enclosing axis-aligned boxes is a lower
+            # bound on Euclidean clearance, exact for orthogonal corners.
+            # Retain the two oriented axes when the enclosures overlap.
             best = min(best, max(
-                a, b,
+                math.hypot(max(0.,a),max(0.,b)), a, b,
                 abs(c * dx + s * dy) - hx - ac * rx - asc * ry,
                 abs(-s * dx + c * dy) - hy - asc * rx - ac * ry,
             ))

@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from statistics import median
+import math
 import time
 
 from .arm_executor import ArmWorkcellExecutor
+from .below_grab import DescentCheck, TurntableMovedAbort, wait_below
 from .task_code import BatchPlan, COLOR_NAMES
 from .visual_align import (
-    AlignStepResult,
     RingAlignController,
     StationAlignConfig,
     TurntableAlignController,
@@ -17,7 +17,7 @@ from .visual_align import (
 PICKUP_SLOT_NAMES = ("left", "right", "down")
 
 
-class StationOpsRunner:
+class _StationWorkflow:
     """Executes raw-turntable, rough-processing, and storage/stacking station workflows."""
 
     def __init__(
@@ -40,9 +40,13 @@ class StationOpsRunner:
         pickup_timeout_s: float = 30.0,
         on_visual_aligned=None,
         align_settle_s: float = 0.15,
+        session_factory=None,
     ) -> None:
         self._set_vision_mode = set_vision_mode
-        self._publish_twist = publish_twist
+        # Kept as an argument for older arm-only hosts. This class no longer
+        # owns a velocity publisher. Every motorised correction goes via OPS.
+        self.session_factory = session_factory
+        self._static_stop = lambda: publish_twist(0., 0., 0.)
         self._read_turntable = read_turntable
         self._read_pickup = read_pickup
         self._read_rings = read_rings
@@ -87,84 +91,100 @@ class StationOpsRunner:
         if not ok:
             raise RuntimeError(f"failed switching vision mode -> {mode}: {msg}")
 
-    def _run_align_loop(
-        self,
-        controller,
-        read_obs,
-        timeout_s: float,
-        label: str,
-        *,
-        radius_samples: list[float] | None = None,
-        stop_on_fine_phase: bool = False,
-        reset_controller: bool = True,
-    ) -> AlignStepResult:
-        if reset_controller:
-            controller.reset()
-        deadline = self._now() + max(0.5, float(timeout_s))
-        try:
-            while self._now() < deadline:
-                self._check_stop()
-                obs = read_obs()
-                if radius_samples is not None and obs and obs.get("detected"):
-                    r_px = float(obs.get("radius_px") or 0.0)
-                    if r_px > 50.0:
-                        radius_samples.append(r_px)
-                res = controller.step(obs, self._now())
-                self._publish_twist(res.vx_mps, res.vy_mps, res.wz_rps)
-                if res.aligned or (stop_on_fine_phase and getattr(controller, "phase", None) == "fine"):
-                    self._publish_twist(0.0, 0.0, 0.0)
-                    if not stop_on_fine_phase and self._align_settle_s > 0.0:
-                        self._sleep(self._align_settle_s)
-                    self._log(f"{label} visual align done: {res.detail}")
-                    return res
-                self._sleep(0.04)
-            raise RuntimeError(f"{label} visual alignment timed out after {timeout_s:.1f}s")
-        finally:
-            self._publish_twist(0.0, 0.0, 0.0)
+    def _run_align_loop(self, controller, read_obs, timeout_s, label, **kwargs):
+        """Legacy arm-only qualification for a target already in tolerance.
 
-    def _run_ring_station_align(self, stage_label: str, mode: str) -> AlignStepResult:
-        coarse_z = self.align_cfg.rings.coarse_view_z_mm
-        fine_z = self.align_cfg.rings.fine_view_z_mm
-        self._switch_mode(mode, True)
-        try:
-            if coarse_z is not None and fine_z is not None:
-                self.arm.move_z(float(coarse_z))
-                res = self._run_align_loop(
-                    self.ring_align,
-                    self._read_rings,
-                    self.align_cfg.rings.timeout_s,
-                    f"{stage_label}_COARSE",
-                    stop_on_fine_phase=True,
-                )
-                if not res.aligned:
-                    self.arm.move_z(float(fine_z))
-                    self._switch_mode(mode, True)
-                    self.ring_align.force_phase("fine")
-                    res = self._run_align_loop(
-                        self.ring_align,
-                        self._read_rings,
-                        self.align_cfg.rings.timeout_s,
-                        stage_label,
-                        reset_controller=False,
-                    )
-                elif self._align_settle_s > 0.0:
-                    self._sleep(self._align_settle_s)
+        It can observe and veto but cannot command the chassis. Competition
+        and the Web UI always supply a StationSession.
+        """
+        controller.reset()
+        until = self._now() + timeout_s
+        while self._now() < until:
+            self._check_stop()
+            obs = read_obs()
+            res = controller.step(obs, self._now())
+            if res.aligned:
+                self._static_stop()
                 return res
-            return self._run_align_loop(
-                self.ring_align,
-                self._read_rings,
-                self.align_cfg.rings.timeout_s,
-                stage_label,
-            )
-        finally:
+            if any((res.vx_mps, res.vy_mps, res.wz_rps)):
+                raise RuntimeError(f"{label} 需要 OPS 闭环对准，禁止盲抓放")
+            self._sleep(.04)
+        raise RuntimeError(f"{label} 静态观测未达标")
+
+    def _arrive(self, stage, stacked=False):
+        factory = getattr(self, "session_factory", None)
+        if factory is not None:
+            session = factory(stage)
+            result = session.align_station()
+            if not result.aligned and not result.fallback:
+                raise RuntimeError(f"{stage} 未对准")
+            if getattr(session, "align_only", False):
+                return session, result.radius
+            if not stage.startswith("RAW_") and getattr(getattr(self.arm, "poses", None), "hand_eye", None):
+                poses = self.arm.poses
+                if (not getattr(session, "_direct", None) and getattr(session, "store", None)
+                        and hasattr(session.store, "read")):
+                    for layer in (("rings", "stacking") if stacked else ("rings",)):
+                        if session.store.read(layer) != poses.visual_docs.get(layer):
+                            raise ValueError("三环基准已改变，请重新启动任务")
+                self.arm._rings = {stacked: getattr(result, "ring_pixels", ())}
+                # Validate all three before taking the first item off the tray.
+                if hasattr(session, "begin_ring_work"):
+                    session.begin_ring_work(stacked, self.arm._rings[stacked])
+                else:
+                    # A standalone arm host cannot approve a chassis maneuver.
+                    for idx in range(1, 4):
+                        self.arm._ring_target(idx, stacked)
+            elif not stage.startswith("RAW_") and getattr(getattr(self.arm, "poses", None), "limits", None):
+                poses = self.arm.poses
+                if not all(poses.ring_slots_saved.values()):
+                    raise ValueError("请先完成自动手眼标定")
+            return session, result.radius
+
+        # Backwards-compatible static observation for standalone arm tests.
+        raw = stage.startswith("RAW_PICK_")
+        if raw:
+            self.arm.move_to_turntable_view()
+        else:
+            self.arm.move_to_place_view(stacked=stacked)
+        radius = 0.
+        if self.enable_visual_align:
+            mode = "turntable" if raw else ("ring_stacking" if stacked else "ring_station")
+            self._switch_mode(mode, True)
             try:
+                result = self._run_align_loop(
+                    self.turntable_align if raw else self.ring_align,
+                    self._read_turntable if raw else self._read_rings,
+                    (self.align_cfg.turntable if raw else self.align_cfg.rings).timeout_s, stage)
+                if self._on_visual_aligned is not None:
+                    self._on_visual_aligned(stage, result)
+            finally:
                 self._switch_mode("idle", False)
-            except Exception:
-                pass
+        if raw:
+            obs = self._read_turntable()
+            if obs and obs.get("detected"):
+                radius = float(obs.get("radius_px") or 0.)
+        return None, radius
+
+    def _depart(self, session):
+        if session is None:
+            self.arm.move_to_travel()
+        else:
+            session.travel()
+
+    def run_align_only(self, stage: str) -> None:
+        session, _ = self._arrive(stage)
+        self._depart(session)
 
     def _find_target_uv(self, target_color: int) -> tuple[float, float] | None:
         items = self._read_materials() or ()
         hits = [m for m in items if int(m.get("color_id") or 0) == target_color]
+        if self.session_factory:
+            # Optional arm hand-eye refinement must use the current pickup
+            # window. A valid calibrated slot still works without a centroid.
+            hits = [item for item in hits if item.get("stable")
+                    and self._pickup_begin < item.get("captured", 0.) <= self._now()
+                    and self._now() - item["captured"] < .60]
         if not hits:
             return None
         best = max(hits, key=lambda m: (1 if m.get("stable") else 0, float(m.get("area_px") or 0.0)))
@@ -173,11 +193,16 @@ class StationOpsRunner:
     def _wait_pickup_slot(self, target_color: int) -> str:
         deadline = self._now() + self.pickup_timeout_s
         self._switch_mode("material_pickup", True)
+        started = self._pickup_begin = self._now()
         seen_ready_stamp = None
         while self._now() < deadline:
             self._check_stop()
             obs = self._read_pickup()
-            if obs and obs.get("ready"):
+            if (obs and obs.get("ready") and
+                    (getattr(self, "session_factory", None) is None or
+                     (obs.get("detected") and obs.get("calibrated") and
+                      started < obs.get("captured", 0.) <= self._now() and
+                      self._now()-obs["captured"] < .6))):
                 stamp = obs.get("stamp_mono")
                 slots = tuple(int(v) for v in (obs.get("slot_colors") or (0, 0, 0))[:3])
                 if target_color in slots:
@@ -191,202 +216,71 @@ class StationOpsRunner:
                         f"({COLOR_NAMES.get(target_color, '?')}), re-arming"
                     )
                     self._switch_mode("material_pickup", True)
+                    started = self._pickup_begin = self._now()
             self._sleep(0.04)
         raise RuntimeError(f"timed out waiting for color {target_color}({COLOR_NAMES.get(target_color, '?')}) on turntable")
 
-    def _run_arm_assisted_turntable_align(
-        self, stage_label: str, radius_samples: list[float]
-    ) -> AlignStepResult:
-        """
-        机械臂辅助视觉对圆。
-        当相机看不到转盘圆心时（机器人太近/角度问题），先将机械臂沿X轴移动
-        让相机能看到圆心，检测圆心位置后计算底盘补偿量，最后底盘移动到位。
-
-        补偿公式：
-            chassis_move = vision_offset - arm_offset
-        其中：
-            vision_offset  = image_to_body_mm * [du_px, dv_px]  (圆心相对目标的底盘坐标偏移)
-            arm_offset     = 机械臂移动量在底盘坐标系的投影
-        """
-        cfg = self.align_cfg.turntable
-        arm_shift_x_mm = float(getattr(cfg, "arm_scan_shift_x_mm", 110.0))
-        scan_timeout_s = float(getattr(cfg, "arm_scan_timeout_s", 5.0))
-
-        self._log(f"arm-assisted align: shifting arm X by {arm_shift_x_mm:.0f}mm to expose turntable center")
-
-        # 步骤1：机械臂X轴移动（让相机能看到圆心）
-        try:
-            self.arm.move_x(arm_shift_x_mm)
-        except Exception as e:
-            self._log(f"arm move_x failed: {e}, aborting arm-assisted align")
-            return AlignStepResult(0.0, 0.0, 0.0, False, False, float("inf"), 0.0, f"arm_move_failed:{e}")
-
-        # 步骤2：等待检测到转盘圆心
-        self._log("waiting for turntable detection after arm shift...")
-        deadline = self._now() + scan_timeout_s
-        obs = None
-        while self._now() < deadline:
-            self._check_stop()
-            obs = self._read_turntable()
-            if obs and obs.get("detected"):
-                break
-            self._sleep(0.04)
-
-        if not obs or not obs.get("detected"):
-            self._log("turntable not detected even after arm shift, returning arm and skipping align")
-            try:
-                self.arm.move_x(-arm_shift_x_mm)
-            except Exception:
-                pass
-            return AlignStepResult(0.0, 0.0, 0.0, True, False, float("inf"), 0.0, "arm_scan_no_detection")
-
-        # 步骤3：取多帧平均减少噪声
-        cx_samples, cy_samples, r_samples = [], [], []
-        sample_deadline = self._now() + 0.5
-        while self._now() < sample_deadline:
-            self._check_stop()
-            s = self._read_turntable()
-            if s and s.get("detected"):
-                cx_samples.append(float(s.get("center_x_px") or s.get("center", {}).get("x", 0)))
-                cy_samples.append(float(s.get("center_y_px") or s.get("center", {}).get("y", 0)))
-                r_samples.append(float(s.get("radius_px") or 0.0))
-            self._sleep(0.04)
-
-        if not cx_samples:
-            cx_samples = [float(obs.get("center_x_px") or obs.get("center", {}).get("x", 0))]
-            cy_samples = [float(obs.get("center_y_px") or obs.get("center", {}).get("y", 0))]
-            r_samples  = [float(obs.get("radius_px") or 0.0)]
-
-        cx_px = sum(cx_samples) / len(cx_samples)
-        cy_px = sum(cy_samples) / len(cy_samples)
-        r_px  = sum(r_samples)  / len(r_samples)
-        if r_px > 50.0:
-            radius_samples.append(r_px)
-
-        self._log(f"turntable center detected at ({cx_px:.0f}, {cy_px:.0f})px r={r_px:.0f}px ({len(cx_samples)} samples)")
-
-        # 步骤4：计算底盘补偿
-        #   像素偏移（圆心距目标参考点）
-        du_px = cx_px - cfg.ref_x_px
-        dv_px = cy_px - cfg.ref_y_px
-        m = cfg.image_to_body_mm
-        #   圆心相对目标点的底盘偏移 (mm)
-        cam_dx_mm = m[0][0] * du_px + m[0][1] * dv_px
-        cam_dy_mm = m[1][0] * du_px + m[1][1] * dv_px
-        #   底盘需要移动 = 相机偏移 - 机械臂偏移
-        chassis_dx_mm = cam_dx_mm - arm_shift_x_mm
-        chassis_dy_mm = cam_dy_mm
-
-        self._log(
-            f"chassis compensation: pixel_err=({du_px:.0f},{dv_px:.0f})px "
-            f"cam_offset=({cam_dx_mm:.1f},{cam_dy_mm:.1f})mm "
-            f"arm_offset=({arm_shift_x_mm:.1f},0)mm "
-            f"-> chassis_move=({chassis_dx_mm:.1f},{chassis_dy_mm:.1f})mm"
-        )
-
-        # 步骤5：底盘移动补偿
-        import math as _math
-        total_mm = _math.hypot(chassis_dx_mm, chassis_dy_mm)
-        max_chassis_move_mm = float(getattr(cfg, "arm_scan_max_chassis_move_mm", 200.0))
-        if total_mm > max_chassis_move_mm:
-            self._log(
-                f"chassis move {total_mm:.0f}mm exceeds limit {max_chassis_move_mm:.0f}mm, clamping"
-            )
-            scale = max_chassis_move_mm / total_mm
-            chassis_dx_mm *= scale
-            chassis_dy_mm *= scale
-            total_mm = max_chassis_move_mm
-
-        v_mps = cfg.max_v_mps
-        move_duration_s = (total_mm / 1000.0) / v_mps if v_mps > 0 and total_mm > 1.0 else 0.0
-
-        if move_duration_s > 0.05:
-            vx = -(chassis_dx_mm / 1000.0) / move_duration_s
-            vy = -(chassis_dy_mm / 1000.0) / move_duration_s
-            # 匀速移动
-            deadline = self._now() + move_duration_s
-            while self._now() < deadline:
-                self._check_stop()
-                self._publish_twist(vx, vy, 0.0)
-                self._sleep(0.04)
-            self._publish_twist(0.0, 0.0, 0.0)
-            self._sleep(0.1)
-            self._log(f"chassis moved {total_mm:.1f}mm in {move_duration_s:.2f}s")
-        else:
-            self._log("chassis move too small, skipping")
-
-        # 步骤6：机械臂归位
-        self._log("returning arm to original X position")
-        try:
-            self.arm.move_x(-arm_shift_x_mm)
-        except Exception as e:
-            self._log(f"arm return failed: {e}")
-
-        # 步骤7：再次精对齐（如果现在能看到转盘）
-        self._sleep(0.2)
-        obs2 = self._read_turntable()
-        if obs2 and obs2.get("detected"):
-            self._log("running fine alignment after arm-assisted coarse align")
-            res = self._run_align_loop(
-                self.turntable_align, self._read_turntable,
-                cfg.timeout_s, stage_label,
-                radius_samples=radius_samples,
-            )
-            return res
-
-        self._log("arm-assisted align done (no fine stage)")
-        return AlignStepResult(0.0, 0.0, 0.0, True, True, float(total_mm), 0.0, "arm_assisted_aligned")
+    def _locked_circle(self, session, aligned_radius):
+        # StationSession has just checked this mapping against the view,
+        # and already released the camera to idle.
+        circle = getattr(session, "locked_circle", None)
+        if circle and len(circle) == 3 and all(map(math.isfinite, circle)) and circle[2] > 20.:
+            return circle
+        if session and getattr(session, "store", None) is not None:
+            mapping = session.store.load("turntable", session.view)
+            circle = (*mapping.ref, aligned_radius if aligned_radius > 20 else mapping.radius)
+            if all(map(math.isfinite, circle)) and circle[2] > 20:
+                return circle
+        obs = self._read_turntable() if self._read_turntable else None
+        if obs and obs.get("detected") and 0 <= self._now() - obs.get("captured", -math.inf) < .6:
+            circle = (obs["center_x_px"], obs["center_y_px"], obs["radius_px"])
+            if all(map(math.isfinite, circle)) and circle[2] > 20:
+                return circle
+        raise RuntimeError("转盘对准后缺少有效圆心或半径，禁止解算抓取")
 
     def run_raw_pick(self, batch: BatchPlan) -> None:
         self._log(f"raw_pick batch {batch.batch_index}: colors={batch.colors}")
-        self.arm.move_to_turntable_view()
-        radii: list[float] = []
-        if self.enable_visual_align:
-            self._switch_mode("turntable", True)
-            stage_label = f"RAW_PICK_{batch.batch_index}"
-
-            # 步骤1: 尝试检测转盘（机械臂已在标准观测位置）
-            self._log("Attempting turntable detection from standard view...")
-            obs = self._read_turntable()
-            detected_initial = obs and obs.get("detected", False)
-
-            if detected_initial:
-                # 转盘在标准视图中可见，进行精对齐
-                self._log(f"Turntable detected at standard view, running fine alignment")
-                res = self._run_align_loop(
-                    self.turntable_align, self._read_turntable,
-                    self.align_cfg.turntable.timeout_s, stage_label,
-                    radius_samples=radii,
-                )
-                if self._on_visual_aligned is not None:
-                    self._on_visual_aligned(stage_label, res)
-            else:
-                # 步骤2: 转盘在标准视图不可见，使用机械臂辅助对齐
-                self._log("Turntable not detected at standard view, using arm-assisted alignment...")
-                res = self._run_arm_assisted_turntable_align(stage_label, radii)
-                if self._on_visual_aligned is not None:
-                    self._on_visual_aligned(stage_label, res)
-        else:
-            obs = self._read_turntable()
-            if obs and obs.get("detected") and float(obs.get("radius_px") or 0.0) > 50.0:
-                radii.append(float(obs["radius_px"]))
-
-        if radii:
-            med_r = float(median(radii))
+        session, med_r = self._arrive(f"RAW_PICK_{batch.batch_index}")
+        poses = getattr(self.arm, "poses", None)
+        cfg = getattr(poses, "below_grab", None)
+        # Standalone, uncalibrated legacy benches have neither an aligned
+        # station session nor a soft-limit map / exposure-time material stream.
+        below = cfg is not None and cfg.enabled and (session is not None or bool(poses.limits))
+        if not below and med_r > 50.:
             est_h = self.arm.update_table_height_from_radius(med_r)
             if est_h is not None:
                 self._log(f"estimated turntable height={est_h:.1f}mm (median radius={med_r:.1f}px)")
 
         try:
+            circle = None
             for tray_idx, target_color in enumerate(batch.colors):
-                slot_name = self._wait_pickup_slot(target_color)
-                target_uv = self._find_target_uv(target_color)
+                self._check_stop()
+                if tray_idx:
+                    self.arm.move_to_turntable_view()
+                if below:
+                    if circle is None:
+                        circle = self._locked_circle(session, med_r)
+                    self._switch_mode("material", True)
+                    hit = wait_below(poses, circle, target_color, self._read_materials,
+                                     self._check_stop, self._now, self._sleep, COLOR_NAMES[target_color])
+                    slot_name = f"下方 ({hit['u']:.1f},{hit['v']:.1f})"
+                else:
+                    slot_name = self._wait_pickup_slot(target_color)
+                    target_uv = self._find_target_uv(target_color)
                 self._switch_mode("idle", False)
                 self._log(
                     f"picking color={target_color}({COLOR_NAMES.get(target_color, '?')}) "
                     f"from {slot_name} -> tray[{tray_idx}]"
                 )
-                self.arm.pick_turntable_slot_to_tray(slot_name, tray_idx, target_uv=target_uv)
+                if session:
+                    session.wait_arm()
+                self._check_stop()
+                if below:
+                    if not 0 <= self._now() - hit["captured"] < .6:
+                        raise RuntimeError(f"{COLOR_NAMES[target_color]}色物料在等待机械臂时画面过期，已取消抓取")
+                    self.arm.pick_below_uv_to_tray(hit["u"], hit["v"], tray_idx)
+                else:
+                    self.arm.pick_turntable_slot_to_tray(slot_name, tray_idx, target_uv=target_uv)
                 self.grab_ok += 1
                 self._emit_progress()
         finally:
@@ -394,42 +288,106 @@ class StationOpsRunner:
                 self._switch_mode("idle", False)
             except Exception:
                 pass
-        self.arm.move_to_travel()
+        self._depart(session)
+
+    @staticmethod
+    def _ring_args(session, ring_id):
+        if getattr(session, "ring_targets", None):
+            return dict(ring_hit=session.resolve_ring(ring_id))
+        return {}
 
     def run_rough_station(self, batch: BatchPlan) -> None:
         self._log(f"rough_station batch {batch.batch_index}: rings={batch.rough_rings}")
-        self.arm.move_to_travel()
-        if self.enable_visual_align:
-            stage_label = f"ROUGH_{batch.batch_index}"
-            res = self._run_ring_station_align(stage_label, "ring_station")
-            if self._on_visual_aligned is not None:
-                self._on_visual_aligned(stage_label, res)
+        session, _ = self._arrive(f"ROUGH_{batch.batch_index}")
 
         for tray_idx, ring_id in enumerate(batch.rough_rings):
-            self.arm.place_tray_to_ring(tray_idx, ring_id, stacked=False)
+            self.arm.place_tray_to_ring(tray_idx, ring_id, stacked=False,
+                                        **self._ring_args(session, ring_id))
             self.place_ok += 1
             self._emit_progress()
 
         for tray_idx, ring_id in enumerate(batch.rough_rings):
-            self.arm.pick_ring_to_tray(ring_id, tray_idx)
+            self.arm.pick_ring_to_tray(ring_id, tray_idx, **self._ring_args(session, ring_id))
             self.grab_ok += 1
             self._emit_progress()
 
-        self.arm.move_to_travel()
+        self._depart(session)
 
     def run_storage_station(self, batch: BatchPlan) -> None:
-        mode = "ring_stacking" if batch.stacked else "ring_station"
-        self._log(f"storage_station batch {batch.batch_index}: rings={batch.storage_rings} stacked={batch.stacked}")
-        self.arm.move_to_travel()
-        if self.enable_visual_align:
-            stage_label = f"STORAGE_{batch.batch_index}"
-            res = self._run_ring_station_align(stage_label, mode)
-            if self._on_visual_aligned is not None:
-                self._on_visual_aligned(stage_label, res)
+        session, _ = self._arrive(f"STORAGE_{batch.batch_index}", stacked=batch.stacked)
 
         for tray_idx, ring_id in enumerate(batch.storage_rings):
-            self.arm.place_tray_to_ring(tray_idx, ring_id, stacked=batch.stacked)
+            self.arm.place_tray_to_ring(tray_idx, ring_id, stacked=batch.stacked,
+                                        **self._ring_args(session, ring_id))
             self.place_ok += 1
             self._emit_progress()
 
-        self.arm.move_to_travel()
+        self._depart(session)
+
+
+class StationOpsRunner(_StationWorkflow):
+    """Keep calibrated-slot operation separate from exposure-gated picks."""
+
+    def run_raw_pick(self, batch: BatchPlan) -> None:
+        poses = getattr(self.arm, "poses", None)
+        cfg = getattr(poses, "below_grab", None)
+        if (cfg is None or not cfg.enabled or
+                (self.session_factory is None and not poses.limits)):
+            return super().run_raw_pick(batch)
+
+        self._log(f"raw_pick batch {batch.batch_index}: colors={batch.colors}")
+        session, med_r = self._arrive(f"RAW_PICK_{batch.batch_index}")
+        try:
+            circle = self._locked_circle(session, med_r)
+            for tray_idx, target_color in enumerate(batch.colors):
+                self._check_stop()
+                if tray_idx:
+                    self.arm.move_to_turntable_view()
+                self._pick_fresh(session, circle, target_color, tray_idx,
+                                 return_to_view=tray_idx != len(batch.colors)-1)
+                self.grab_ok += 1
+                self._emit_progress()
+        finally:
+            try:
+                self._switch_mode("idle", False)
+            except Exception as exc:
+                self._log(f"vision release failed: {exc}")
+        self._depart(session)
+
+    def _pick_fresh(self, session, circle, color, tray_idx, *, return_to_view):
+        label = COLOR_NAMES[color]
+        for attempt in range(3):
+            self._check_stop()
+            self._switch_mode("material", True)
+            hit = wait_below(self.arm.poses, circle, color, self._read_materials,
+                             self._check_stop, self._now, self._sleep, label,
+                             require_motion_first=True, min_timeout_s=35., status=self._log)
+            self._log(f"picking color={color}({label}) from 下方 ({hit['u']:.1f},{hit['v']:.1f}) "
+                      f"-> tray[{tray_idx}] motion_reason={hit['motion_reason']} "
+                      f"wait_s={hit['wait_s']:.3f} dwell_s={hit['dwell_s']:.3f} frames={hit['frames']}")
+            if session:
+                session.wait_arm()
+            self._check_stop()
+            if not 0 <= self._now()-hit["captured"] < .6:
+                raise RuntimeError(f"{label}色物料在等待机械臂时画面过期，已取消抓取")
+            check = DescentCheck(self.arm, hit, color, self._read_materials, self._check_stop,
+                                 self._now, self._sleep, lambda: self._switch_mode("idle", False))
+            try:
+                check.before_move()
+                self.arm.pick_below_uv_to_tray(hit["u"], hit["v"], tray_idx,
+                                               pre_descent_check=check, return_to_view=return_to_view)
+            except TurntableMovedAbort as exc:
+                self._check_stop()
+                detail = f"pre-descent abort color={color} tray={tray_idx} reason={exc}"
+                if attempt == 2:
+                    self._log(f"{detail} retries exhausted 2/2")
+                    raise RuntimeError(f"{label}色落爪前复检连续失败，已重试 2 次，停止抓取") from exc
+                self._log(f"{detail} retry {attempt+1}/2")
+                self._switch_mode("idle", False)
+                self._check_stop()
+                if session:
+                    session.wait_arm()
+                self.arm.move_to_turntable_view()
+                continue
+            self._log(f"tray={tray_idx} pre-descent={check.verdict} return_to_view={return_to_view}")
+            return

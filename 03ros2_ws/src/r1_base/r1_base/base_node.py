@@ -23,6 +23,8 @@ from rclpy.node import Node
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup, ReentrantCallbackGroup
 from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from std_msgs.msg import Bool, String
+from r1_interfaces.msg import SegmentCommand, SegmentStatus
+from .segment_link import SegmentSession, upload_frames, parse_report
 from std_srvs.srv import Trigger
 import serial
 from tf2_ros import TransformBroadcaster
@@ -33,6 +35,7 @@ from .conversions import (
     clamp,
     odom_delta_to_body_velocity,
     ops_pose_to_odom,
+    ops_velocity_dt,
 )
 from .rk_protocol import (
     MSG_ARM_STATUS,
@@ -41,6 +44,7 @@ from .rk_protocol import (
     MSG_GRIPPER_CAL_STATUS,
     MSG_GRIPPER_STATUS,
     MSG_NAV_STATUS,
+    MSG_SEGMENT_STATUS,
     NAV_CMD_ACK,
     NAV_CMD_STOP,
     MSG_OPS_TEXT,
@@ -98,6 +102,7 @@ class R1Base(Node):
         self._last_status_seq: int | None = None
         self._last_pose: Pose2D | None = None
         self._last_pose_at = 0.0
+        self._odom_sample = None
         self._last_ops_text_at = 0.0
         self._last_ops_sequence: int | None = None
         self._ops_pose_frames = 0
@@ -105,6 +110,7 @@ class R1Base(Node):
         self._invalid_ops_text_frames = 0
         self._previous_pose: Pose2D | None = None
         self._previous_pose_at = 0.0
+        self._previous_pose_sequence: int | None = None
         self._twist = Twist2D(0.0, 0.0, 0.0)
         self._command = (Twist(), float("-inf"))
         self._tx = SerialTx()
@@ -117,9 +123,13 @@ class R1Base(Node):
         self._nav_status_event = threading.Event()
         self._rotate_lock = threading.Lock()
         self._nav_busy = False
+        self._segment_session = None
         self._next_route_id_value = 1
         self._io_group = ReentrantCallbackGroup()
         self._serial_group = MutuallyExclusiveCallbackGroup()
+        self._segment_pub = self.create_publisher(SegmentStatus, "/r1/base/segment_status", 10)
+        self.create_subscription(SegmentCommand, "/r1/base/segments", self._on_segments, 10,
+                                 callback_group=self._serial_group)
 
         self._odom_pub = self.create_publisher(Odometry, self.odom_topic, 20)
         self._diagnostics_pub = self.create_publisher(
@@ -137,6 +147,9 @@ class R1Base(Node):
         )
         self._diag_status_pub = self.create_publisher(
             String, "/r1/lower/diag_status", 10
+        )
+        self._ops_encoder_raw_pub = self.create_publisher(
+            String, "/r1/base/ops_encoder_raw", 20
         )
         self._pose_valid_pub = self.create_publisher(
             Bool, "/r1/base/pose_valid", 10
@@ -370,6 +383,7 @@ class R1Base(Node):
 
     def _close_serial(self) -> None:
         with self._write_lock:
+            self._finish_segments("底盘串口已断开")
             port, self._serial = self._serial, None
             self._command = (Twist(), float("-inf"))
             self._tx.reset()
@@ -409,6 +423,8 @@ class R1Base(Node):
                 for _ in range(4):
                     if not self._tx.pump(write, time.monotonic()):
                         break
+                    if self._segment_session:
+                        self._segment_session.transmitted(self._tx.last_frame)
         except serial.SerialTimeoutException:
             self._tx.would_block += 1
         except (OSError, serial.SerialException) as exc:
@@ -420,6 +436,8 @@ class R1Base(Node):
         if not self.allow_debug_commands:
             return False, "debug commands are disabled"
         with self._write_lock:
+            if self._segment_session is not None:
+                return False, "运动段执行中"
             if self._serial is None:
                 return False, "lower-controller serial is not open"
             if not self._tx.put_request(frame):
@@ -442,6 +460,8 @@ class R1Base(Node):
             if not enabled or not self.motion_enabled:
                 self._command = (Twist(), float("-inf"))
             self.motion_enabled = enabled
+            if not enabled:
+                self._finish_segments("运动已禁用")
             if not enabled and self._serial is not None:
                 self._tx.put_stop(build_velocity_frame(0, 0, 0, 0, False))
         response.success = True
@@ -526,6 +546,7 @@ class R1Base(Node):
         self, _request: Trigger.Request, response: Trigger.Response
     ) -> Trigger.Response:
         with self._write_lock:
+            self._finish_segments("急停")
             self.motion_enabled = False
             self._command = (Twist(), float("-inf"))
             response.success = self._serial is not None
@@ -618,21 +639,26 @@ class R1Base(Node):
                         self._diag_status_pub.publish(
                             String(data=payload.hex())
                         )
+                    elif message_type == MSG_SEGMENT_STATUS:
+                        self._segment_report(payload)
                     elif message_type == MSG_NAV_STATUS:
                         self._handle_nav_status(payload)
                     elif message_type == NAV_CMD_ACK:
+                        with self._write_lock:
+                            session = self._segment_session
+                            if session and (code := session.rejection(payload)):
+                                self._finish_segments(error=code)
                         self.get_logger().info(
                             f"NAV ACK {payload.hex()}"
                         )
                 if latest_ops_pose is not None:
                     now = time.monotonic()
-                    self._last_ops_text_at = now
-                    self._last_ops_sequence = latest_ops_pose.sequence
                     self._apply_ops_pose(
                         latest_ops_pose.x_mm,
                         latest_ops_pose.y_mm,
                         latest_ops_pose.yaw_deg,
                         now,
+                        sequence=latest_ops_pose.sequence,
                     )
         except serial.SerialException as exc:
             # pyserial may raise when in_waiting changed between the readiness
@@ -653,9 +679,81 @@ class R1Base(Node):
         self._stream_motion(time.monotonic())
         self._flush_serial_tx()
 
+    def _finish_segments(self, detail="", *, error=0):
+        """Caller holds _write_lock. A STOP also invalidates unsent parts and pulses."""
+        session = getattr(self, "_segment_session", None)
+        if session is None:
+            return
+        self._segment_session = None
+        self._command = (Twist(), float("-inf"))
+        if self._serial is not None:
+            self._tx.put_stop(build_velocity_frame(0, 0, 0, 0, False))
+        self._nav_busy = False
+        if detail or error:
+            self._segment_pub.publish(SegmentStatus(
+                token=session.token, state=SegmentStatus.ERROR, error=error, detail=detail))
+
+    def _on_segments(self, req):
+        now = time.monotonic()
+        with self._write_lock:
+            session = self._segment_session
+            if req.action == SegmentCommand.CANCEL:
+                if session and session.token == req.token:
+                    self._finish_segments("任务取消")
+                return
+            if not 0 <= time.monotonic_ns() - req.sent_ns <= 180_000_000:
+                return
+            if req.action == SegmentCommand.UPLOAD:
+                if session and session.token == req.token:
+                    return
+                blocker = self._motion_inhibit_reason(now)
+                if self._nav_busy or not self.motion_enabled:
+                    blocker = "底盘忙或运动已禁用"
+                if not blocker and not self._last_status.safe_stopped:
+                    blocker = "底盘尚未确认静止"
+                if not blocker:
+                    try:
+                        frames = upload_frames(req, self)
+                    except (ValueError, OverflowError) as exc:
+                        blocker = str(exc)
+                    else:
+                        if len(self._tx.requests)+len(frames) > self._tx.capacity:
+                            blocker = "运动段发送队列已满"
+                if blocker:
+                    self._segment_pub.publish(SegmentStatus(
+                        token=req.token, state=SegmentStatus.ERROR, detail=blocker))
+                    return
+                self._segment_session = SegmentSession(req, now)
+                self._nav_busy = True
+                self._tx.velocity = None
+                self._command = (Twist(), float("-inf"))
+                for frame in frames:
+                    self._tx.put_request(frame)
+            elif session:
+                frame = session.control(req, now)
+                if frame and not self._tx.put_request(frame):
+                    self._finish_segments("运动段控制队列已满")
+
+    def _segment_report(self, payload):
+        msg = parse_report(payload, SegmentStatus)
+        with self._write_lock:
+            session = self._segment_session
+            if msg is None or session is None or not session.report(msg):
+                return
+            if msg.state in (msg.DONE, msg.STOPPED, msg.ERROR):
+                self._finish_segments()
+            self._segment_pub.publish(msg)
+
     def _stream_motion(self, now: float) -> None:
         """Stream the newest command and let 02Lower own hardware readiness."""
         with self._write_lock:
+            session = getattr(self, "_segment_session", None)
+            if session is not None:
+                blocked = self._motion_inhibit_reason(now)
+                if blocked or not self.motion_enabled or now-session.last_request > .18:
+                    self._finish_segments(blocked or ("底盘运动已禁用" if not self.motion_enabled
+                        else f"运动段心跳中断，距上次请求 {(now-session.last_request)*1000:.0f} ms"))
+                return
             if self._nav_busy or self._serial is None:
                 return
             command, received_at = self._command
@@ -671,7 +769,7 @@ class R1Base(Node):
                 self._tx.put_stop(build_velocity_frame(0, 0, 0, 0, False))
                 return
             vx = clamp(command.linear.x, self.max_vx_m_s)
-            vy = clamp(command.linear.y, self.max_vy_m_s) * self.command_y_sign
+            vy = clamp(clamp(command.linear.y, self.max_vy_m_s) * self.command_y_sign, .60)
             wz = clamp(command.angular.z, self.max_wz_rad_s) * self.command_yaw_sign
             frame = build_velocity_frame(
                 0, round(vx * 1000), round(vy * 1000), round(math.degrees(wz) * 1000), True
@@ -1091,6 +1189,10 @@ class R1Base(Node):
         self, payload: bytes, *, apply_pose: bool = True
     ) -> OpsPose | None:
         text = payload.decode("ascii", "ignore")
+        if payload.startswith(b"E9,"):
+            if len(payload) == 93 and payload.isascii():
+                self._ops_encoder_raw_pub.publish(String(data=payload.decode("ascii")))
+            return None
         if text.startswith("STATE="):
             self._ops_status_frames += 1
             return None
@@ -1103,13 +1205,12 @@ class R1Base(Node):
         self._ops_pose_frames += 1
         if apply_pose:
             now = time.monotonic()
-            self._last_ops_text_at = now
-            self._last_ops_sequence = pose.sequence
             self._apply_ops_pose(
                 pose.x_mm,
                 pose.y_mm,
                 pose.yaw_deg,
                 now,
+                sequence=pose.sequence,
             )
         return pose
 
@@ -1119,7 +1220,11 @@ class R1Base(Node):
         y_mm: float,
         yaw_ops_deg: float,
         now: float,
+        *,
+        sequence: int | None = None,
     ) -> None:
+        if sequence is not None and not 0 <= sequence <= 0xFFFFFFFF:
+            return
         pose = ops_pose_to_odom(
             x_mm,
             y_mm,
@@ -1132,36 +1237,46 @@ class R1Base(Node):
             y_offset_m=self.odom_y_offset_m,
             swap_xy=True,
         )
+        # Reject duplicates even after a timeout. A frozen counter cannot
+        # keep /odom fresh. A sustained gap can establish a new boot epoch.
+        raw_dt = None
         if self._previous_pose is not None:
-            dt = now - self._previous_pose_at
-            alpha = max(0.0, min(1.0, self.twist_filter_alpha))
-            if dt > self.maximum_pose_dt_s:
-                raw_twist = Twist2D(0.0, 0.0, 0.0)
-                self._twist = Twist2D(
-                    alpha * raw_twist.vx + (1.0 - alpha) * self._twist.vx,
-                    alpha * raw_twist.vy + (1.0 - alpha) * self._twist.vy,
-                    alpha * raw_twist.wz + (1.0 - alpha) * self._twist.wz,
-                )
-            elif dt >= 0.008:
-                raw_twist = odom_delta_to_body_velocity(
-                    self._previous_pose, pose, dt
-                )
-                raw_twist = Twist2D(
-                    clamp(raw_twist.vx, 2.5),
-                    clamp(raw_twist.vy, 2.5),
-                    clamp(raw_twist.wz, 6.0),
-                )
-                self._twist = Twist2D(
-                    alpha * raw_twist.vx + (1.0 - alpha) * self._twist.vx,
-                    alpha * raw_twist.vy + (1.0 - alpha) * self._twist.vy,
-                    alpha * raw_twist.wz + (1.0 - alpha) * self._twist.wz,
-                )
+            previous = self._previous_pose_sequence
+            receipt_dt = now - self._previous_pose_at
+            if receipt_dt <= 0. or (sequence is not None and sequence == previous):
+                return
+            if receipt_dt <= self.maximum_pose_dt_s:
+                raw_dt = ops_velocity_dt(receipt_dt, previous, sequence)
+                if not 0. < raw_dt <= self.maximum_pose_dt_s:
+                    return
+        if raw_dt is None:
+            self._twist = Twist2D(0., 0., 0.)
         else:
-            self._twist = Twist2D(0.0, 0.0, 0.0)
+            raw_twist = odom_delta_to_body_velocity(self._previous_pose, pose, raw_dt)
+            # Keep the last compressed pair for post-run diagnostics, even
+            # when a slower diagnostic timer misses the affected sample.
+            if (sequence is not None and previous is not None
+                    and raw_dt - receipt_dt > .030001):
+                self._last_ops_burst = (previous, sequence, round(receipt_dt * 1000., 3),
+                                        round(raw_dt * 1000., 3))
+            alpha = max(0., min(1., self.twist_filter_alpha))
+            self._twist = Twist2D(
+                alpha * clamp(raw_twist.vx, 2.5) + (1.-alpha) * self._twist.vx,
+                alpha * clamp(raw_twist.vy, 2.5) + (1.-alpha) * self._twist.vy,
+                alpha * clamp(raw_twist.wz, 6.0) + (1.-alpha) * self._twist.wz,
+            )
+        if sequence is not None:
+            self._last_ops_text_at = now
+            self._last_ops_sequence = sequence
+        self._ops_derivative_dt = raw_dt
         self._previous_pose = pose
         self._previous_pose_at = now
+        self._previous_pose_sequence = sequence
         self._last_pose = pose
         self._last_pose_at = now
+        # The serial and odometry timers run independently. Keep one immutable
+        # sample across repeated publications, including its receipt time.
+        self._odom_sample = (pose, self._twist, self.get_clock().now().to_msg())
 
     def _publish_odometry(self) -> None:
         now_mono = time.monotonic()
@@ -1169,11 +1284,13 @@ class R1Base(Node):
         stamp = self.get_clock().now().to_msg()
         # Keep odom->base_link present during a lower-controller cold start
         # so Nav2 can configure. /r1/base/pose_valid still requires fresh OPS.
-        pose = self._last_pose or Pose2D(0.0, 0.0, 0.0)
-        twist = self._twist if pose_fresh else Twist2D(0.0, 0.0, 0.0)
+        sample = self._odom_sample
+        pose, twist, measured_at = sample or (Pose2D(0., 0., 0.), Twist2D(0., 0., 0.), stamp)
+        if not pose_fresh:
+            twist = Twist2D(0., 0., 0.)
 
         message = Odometry()
-        message.header.stamp = stamp
+        message.header.stamp = measured_at
         message.header.frame_id = self.odom_frame
         message.child_frame_id = self.base_frame
         message.pose.pose.position.x = pose.x
@@ -1193,7 +1310,8 @@ class R1Base(Node):
         self._odom_pub.publish(message)
 
         transform = TransformStamped()
-        transform.header = message.header
+        transform.header.frame_id = self.odom_frame
+        transform.header.stamp = stamp
         transform.child_frame_id = self.base_frame
         transform.transform.translation.x = pose.x
         transform.transform.translation.y = pose.y
@@ -1257,6 +1375,8 @@ class R1Base(Node):
             "ops_status_frames": self._ops_status_frames,
             "ops_text_invalid": self._invalid_ops_text_frames,
             "ops_sequence": self._last_ops_sequence,
+            "ops_derivative_dt_s": getattr(self, "_ops_derivative_dt", None),
+            "ops_last_burst": getattr(self, "_last_ops_burst", None),
             "pose_valid": pose_valid,
             "motion_ready": blocker == "",
             "motion_blocker": blocker,

@@ -32,9 +32,9 @@ r1_base:
 
     command_y_sign: -1.45
     command_yaw_sign: 0.78
-    max_vx_m_s: 0.60
+    max_vx_m_s: 1.00
     max_vy_m_s: 0.50
-    max_wz_rad_s: 1.57
+    max_wz_rad_s: 3.20
     safety_stop_mask: 0x15
     require_ops_ready: true
     motion_enabled: true

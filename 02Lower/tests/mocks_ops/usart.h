@@ -11,7 +11,7 @@ void __disable_irq(void);
 void __set_PRIMASK(uint32_t mask);
 HAL_StatusTypeDef HAL_UARTEx_ReceiveToIdle_DMA(UART_HandleTypeDef *, uint8_t *, uint16_t);
 HAL_StatusTypeDef HAL_UART_Transmit_DMA(UART_HandleTypeDef *, uint8_t *, uint16_t);
-HAL_StatusTypeDef HAL_UART_AbortReceive(UART_HandleTypeDef *);
-HAL_StatusTypeDef HAL_UART_AbortTransmit(UART_HandleTypeDef *);
+HAL_StatusTypeDef HAL_UART_AbortReceive_IT(UART_HandleTypeDef *);
+HAL_StatusTypeDef HAL_UART_AbortTransmit_IT(UART_HandleTypeDef *);
 #define __HAL_UART_CLEAR_OREFLAG(uart) ((void)(uart))
 #endif

@@ -1,7 +1,9 @@
 from pathlib import Path
+import ast
 import json
 import runpy
 
+import pytest
 import yaml
 
 
@@ -75,3 +77,39 @@ def test_turntable_is_occupied_across_the_allowed_placement_range():
     assert cell(2350, 900) == 254
     assert cell(1200, 2270) == 0
     assert cell(2250, 150) == cell(150, 150) == 254
+
+
+@pytest.mark.parametrize("controller,profile,accelerated", (
+    ("ops", "false", True), ("ops", "true", False),
+    ("ops", "1", False), ("mppi", "false", False),
+))
+def test_ops_velocity_profile_keeps_legacy_modes_on_the_params_file(controller, profile, accelerated):
+    source = Path(__file__).resolve().parents[1] / "launch/navigation.launch.py"
+    tree = ast.parse(source.read_text(encoding="utf-8"))
+    method = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                  and node.name == "_velocity_smoother")
+
+    class Configuration:
+        def __init__(self, name):
+            self.name = name
+
+        def perform(self, context):
+            return context[self.name]
+
+    namespace = {"LaunchConfiguration": Configuration, "Node": lambda **kwargs: kwargs}
+    exec(compile(ast.Module(body=[method], type_ignores=[]), str(source), "exec"), namespace)
+    (node,) = namespace[method.name](
+        {"corridor_controller": controller, "profile_tracking": profile}, [("/tf", "tf")],
+    )
+    assert node["name"] == "velocity_smoother"
+    assert node["parameters"][0].name == "params_file"
+    assert node["remappings"][-1] == ("cmd_vel_smoothed", "cmd_vel")
+    if accelerated:
+        assert node["parameters"][1] == {
+            "max_velocity": [0.60, 0.10, 2.70],
+            "min_velocity": [-0.60, -0.10, -2.70],
+            "max_accel": [1.20, 0.50, 4.00],
+            "max_decel": [-1.50, -0.50, -4.50],
+        }
+    else:
+        assert len(node["parameters"]) == 1

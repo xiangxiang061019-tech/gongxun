@@ -16,6 +16,7 @@ class DrivingTrack:
     poses: tuple[Pose, ...]
     arc_count: int = 0
     departure: tuple[int, int] | None = None  # end of inward shift, end of bend
+    arc_spans: tuple[tuple[int, int], ...] = ()  # inclusive tangent point indices
 
 
 def _straight(start, end):
@@ -61,7 +62,7 @@ def round_tracks(field, segments, radius):
         return ()
     tracks = []
     current = [segments[0][0]]
-    arc_count = 0
+    spans = []
     for index, (_, end) in enumerate(segments):
         arc = (
             _fillet(field, segments[index], segments[index + 1], radius)
@@ -69,14 +70,15 @@ def round_tracks(field, segments, radius):
         )
         if arc:
             current.extend(_straight(current[-1], arc[0]))
+            entry = len(current) - 1
             current.extend(arc[1:])
-            arc_count += 1
+            spans.append((entry, len(current) - 1))
         else:
             current.extend(_straight(current[-1], end))
-            tracks.append(DrivingTrack(tuple(current), arc_count))
+            tracks.append(DrivingTrack(tuple(current), len(spans), arc_spans=tuple(spans)))
             if index + 1 < len(segments):
                 current = [segments[index + 1][0]]
-                arc_count = 0
+                spans = []
     return tuple(tracks)
 
 

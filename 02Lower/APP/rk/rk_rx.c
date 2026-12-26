@@ -8,6 +8,7 @@
 #include "main.h"
 #include "rk/rk_protocol.h"
 #include "nav/nav_track.h"
+#include "system/uart_abort.h"
 #include "ops/ops_link.h"
 #include "servo/servo_bus.h"
 #include "chassis/chassis_control.h"
@@ -40,6 +41,7 @@ typedef struct
     volatile uint16_t tail;
     volatile uint32_t overruns;
     volatile uint8_t recover_pending;
+    uart_abort_t abort_rx;
 
     uint8_t frame[RK_PROTOCOL_MAX_FRAME_SIZE];
     uint16_t frame_used;
@@ -62,9 +64,10 @@ static uint8_t command_source = RK_LINK_SOURCE_PRIMARY;
 static volatile uint32_t command_stream_generation;
 static rk_link_stats_t link_stats;
 static uint8_t chassis_motion_allowed, motion_fence_valid;
-static uint8_t blocked_velocity, nav_active;
+static uint8_t require_zero_after_nav_stop, nav_active;
 static uint32_t motion_ready_ms;
 static volatile uint32_t nav_epoch;
+static uint32_t segment_epoch;
 
 #define MOTION_OWNER_NONE 0xFFU
 static uint8_t motion_owner = MOTION_OWNER_NONE;
@@ -119,8 +122,6 @@ void rk_link_set_chassis_motion_allowed(uint8_t allowed)
         } else {
             ++command_stream_generation;
             ++nav_epoch;
-            if (command_valid && command_starts_motion(&latest_command))
-                blocked_velocity = 1U;
             command_valid = 0U;
             motion_owner = MOTION_OWNER_NONE;
         }
@@ -135,7 +136,7 @@ void rk_link_set_nav_active(uint8_t active)
     if (nav_active != active) {
         uint8_t was_active = nav_active;
         nav_active = active;
-        blocked_velocity = 1U;
+        require_zero_after_nav_stop = 1U;
         command_valid = 0U;
         motion_owner = MOTION_OWNER_NONE;
         ++command_stream_generation;
@@ -154,7 +155,6 @@ static uint8_t source_commands_live(uint8_t source, uint32_t now)
 {
     const rk_rx_channel_t *ch = &rx_ch[source];
     return command_valid && command_source == source &&
-           ch->recover_pending == 0U &&
            (uint32_t)(now - ch->last_command_ms) <= RK_LINK_TIMEOUT_MS;
 }
 
@@ -209,7 +209,7 @@ static void enqueue_nav(uint8_t source, uint8_t op, uint16_t seq,
             command_valid = 0U;
             motion_owner = MOTION_OWNER_NONE;
             nav_owner = NAV_OWNER_NONE;
-            blocked_velocity = 1U;
+            require_zero_after_nav_stop = 1U;
             if (op == NAV_CMD_ESTOP)
                 safety_request_estop(0U);
             else
@@ -221,7 +221,8 @@ static void enqueue_nav(uint8_t source, uint8_t op, uint16_t seq,
         uint8_t next = (uint8_t)((nav_head + 1U) % NAV_INBOX_DEPTH);
         if (next == nav_tail)
             code = NAV_BUSY;
-        else if (op == NAV_CMD_START && !motion_frame_allowed(source))
+        else if ((op == NAV_CMD_START || op == ROUTE_BEGIN || op == ROUTE_START) &&
+                 !motion_frame_allowed(source))
             code = NAV_INHIBITED;
         else {
             nav_inbox[nav_head].op = op;
@@ -291,6 +292,56 @@ void rk_link_service_nav(uint8_t stationary, uint8_t allow_start,
     }
 }
 
+/* Production S2 consumes only typed motion segments. The separate sampled
+ * route service above is retained for the legacy host test fixture. */
+uint8_t rk_link_segments_current(void)
+{
+    return nav_active && segment_epoch==nav_epoch &&
+           nav_owner==RK_LINK_SOURCE_PRIMARY && !rx_ch[RK_LINK_SOURCE_PRIMARY].recover_pending;
+}
+
+void rk_link_service_segments(uint8_t stationary, uint8_t allowed)
+{
+    if (segment_route_busy() && (!allowed || !rk_link_segments_current()))
+        segment_route_cancel(NAV_INHIBITED);
+    rk_link_set_nav_active(segment_route_busy());
+    for (uint8_t budget=0; budget<8U && nav_tail!=nav_head; ++budget) {
+        uint8_t i=nav_tail, op=nav_inbox[i].op, source=nav_inbox[i].source;
+        uint32_t epoch=nav_inbox[i].epoch, received=nav_inbox[i].received_ms;
+        uint8_t code=NAV_INHIBITED;
+        uint32_t now=HAL_GetTick();
+        uint8_t valid=allowed && source==RK_LINK_SOURCE_PRIMARY &&
+            op>=ROUTE_BEGIN && op<=ROUTE_PULSE && epoch==nav_epoch &&
+            !rx_ch[source].recover_pending && now-received<=RK_LINK_TIMEOUT_MS;
+        if (valid && op==ROUTE_PULSE && !segment_route_busy() && stationary &&
+            epoch==segment_epoch && nav_inbox[i].len==4U) {
+            /* The RK pulses until it receives DONE. An in-flight heartbeat
+             * for that exact completed route is a no-op, never a new lease.
+             * Leave the terminal snapshot and its original tick untouched. */
+            route_report_t done;
+            segment_route_snapshot(&done);
+            if (done.state==NAV_DONE && now-done.tick<=1000U &&
+                done.token==rk_protocol_read_u32(nav_inbox[i].data))
+                code=NAV_OK;
+        } else if (valid && (op==ROUTE_BEGIN || rk_link_segments_current())) {
+            code=segment_route_command(op,nav_inbox[i].data,nav_inbox[i].len,received,stationary);
+            if (op==ROUTE_BEGIN && code==NAV_OK) {
+                segment_epoch=epoch;
+                rk_link_set_nav_active(1U);
+            }
+            if (segment_route_busy() && !rk_link_segments_current())
+                segment_route_cancel(NAV_INHIBITED);
+        }
+        if (!segment_route_busy()) {
+            rk_link_set_nav_active(0U);
+            nav_owner=NAV_OWNER_NONE;
+        }
+        if (code!=NAV_OK)
+            rk_tx_nav_ack_from(source,nav_inbox[i].seq,op,code);
+        nav_tail=(uint8_t)((i+1U)%NAV_INBOX_DEPTH);
+    }
+}
+
 static uint16_t ring_next(uint16_t index)
 {
     return (uint16_t)((index + 1U) % RK_RX_RING_SIZE);
@@ -318,17 +369,14 @@ static void recover_uart_receive(uint8_t source)
     UART_HandleTypeDef *uart = source_uart(source);
     if (ch->recover_pending == 0U)
         return;
-    if (HAL_UART_AbortReceive(uart) == HAL_OK) {
+    if (uart_abort_step(&ch->abort_rx, uart, HAL_UART_AbortReceive_IT,
+                        HAL_GetTick(), RK_FRAME_TIMEOUT_MS) == HAL_OK) {
         uint32_t irq = __get_PRIMASK();
         __disable_irq();
         ch->tail = ch->head;
-        ch->sequence_valid = 0U;
         ch->frame_used = 0U;
         ch->frame_expected = 0U;
         ch->dma_armed = 0U;
-        if (source == RK_LINK_SOURCE_PRIMARY || nav_owner == source)
-            ++nav_epoch;
-        invalidate_source(source);
         __HAL_UART_CLEAR_OREFLAG(uart);
         ch->recover_pending = 0U;
         __set_PRIMASK(irq);
@@ -349,8 +397,6 @@ static uint8_t accept_sequence(uint8_t source, uint16_t sequence,
     rk_rx_channel_t *ch = &rx_ch[source];
     uint16_t delta;
     if ((uint32_t)(HAL_GetTick() - received_ms) > RK_LINK_TIMEOUT_MS) {
-        ch->sequence_valid = 0U;
-        invalidate_source(source);
         link_stats.stale_frames++;
         return 0U;
     }
@@ -391,7 +437,7 @@ static void publish_command(rk_velocity_command_t *candidate,
     candidate->stream_generation = command_stream_generation;
     latest_command = *candidate;
     command_source = source;
-    motion_owner = source;
+    motion_owner = command_starts_motion(candidate) ? source : MOTION_OWNER_NONE;
     record_sequence(source, candidate->sequence);
     command_valid = 1U;
     ch->last_command_ms = received_ms;
@@ -427,14 +473,17 @@ static void accept_velocity(uint8_t source, const uint8_t *p,
             !command_valid || command_source == source ||
             c.emergency_stop;
         if (can_stop) {
-            if (nav_active || command_valid ||
+            if (nav_active || nav_owner!=NAV_OWNER_NONE || command_valid ||
                 (c.emergency_stop &&
                  !latest_command.emergency_stop)) {
                 ++nav_epoch;
                 ++command_stream_generation;
-                chassis_post_stop(c.emergency_stop);
+                if (c.emergency_stop)
+                    safety_request_estop(0U);
+                else
+                    chassis_post_stop(0U);
             }
-            blocked_velocity = 0U;
+            require_zero_after_nav_stop = 0U;
             command_valid = 0U;
             motion_owner = MOTION_OWNER_NONE;
             record_sequence(source, sequence);
@@ -443,27 +492,20 @@ static void accept_velocity(uint8_t source, const uint8_t *p,
         return;
     }
 
-    if (command_starts_motion(&c)) {
-        uint32_t now = HAL_GetTick();
-        uint8_t owner_live =
-            motion_owner != MOTION_OWNER_NONE &&
-            source_commands_live(motion_owner, now);
-        if (nav_active || !motion_frame_allowed(source) ||
-            blocked_velocity ||
-            (owner_live && motion_owner != source) ||
-            c.vx_mm_s < -600 || c.vx_mm_s > 600 ||
-            c.vy_mm_s < -600 || c.vy_mm_s > 600 ||
-            c.yaw_mdeg_s < -360000 ||
-            c.yaw_mdeg_s > 360000) {
-            blocked_velocity = 1U;
-            __set_PRIMASK(irq);
-            return;
-        }
-    } else if (!nav_active &&
-               (motion_owner == MOTION_OWNER_NONE ||
-                motion_owner == source)) {
-        blocked_velocity = 0U;
+    if (nav_active || (motion_owner != MOTION_OWNER_NONE && motion_owner != source &&
+        source_commands_live(motion_owner, HAL_GetTick()))) {
+        __set_PRIMASK(irq);
+        return;
     }
+    if (command_starts_motion(&c) &&
+        (!motion_frame_allowed(source) || require_zero_after_nav_stop ||
+         c.vx_mm_s < -1000 || c.vx_mm_s > 1000 ||
+         c.vy_mm_s < -600 || c.vy_mm_s > 600 ||
+         c.yaw_mdeg_s < -183347 || c.yaw_mdeg_s > 183347)) {
+        __set_PRIMASK(irq);
+        return;
+    }
+    if (!command_starts_motion(&c)) require_zero_after_nav_stop = 0U;
     publish_command(&c, source,
                     rx_ch[source].last_parser_byte_ms);
     __set_PRIMASK(irq);
@@ -498,11 +540,23 @@ static void process_frame(uint8_t source)
         rk_tx_nav_ack_from(
             source, sequence, ch->frame[3],
             chassis_request_service_reset() ? NAV_OK : NAV_BUSY);
+    } else if (ch->frame[3]>=ROUTE_BEGIN && ch->frame[3]<=ROUTE_PULSE) {
+        uint32_t irq=__get_PRIMASK();
+        __disable_irq();
+        if (source==RK_LINK_SOURCE_PRIMARY && motion_owner==MOTION_OWNER_NONE &&
+            accept_sequence(source,sequence,ch->last_parser_byte_ms)) {
+            record_sequence(source,sequence);
+            ch->last_command_ms=ch->last_parser_byte_ms;
+            enqueue_nav(source,ch->frame[3],sequence,payload,payload_length);
+        }
+        __set_PRIMASK(irq);
     } else if ((ch->frame[3] >= NAV_CMD_ALIGN &&
                 ch->frame[3] <= NAV_CMD_STOP) ||
                ch->frame[3] == NAV_CMD_ESTOP) {
-        enqueue_nav(source, ch->frame[3], sequence,
-                    payload, payload_length);
+        if (nav_active && ch->frame[3]<NAV_CMD_STOP)
+            rk_tx_nav_ack_from(source,sequence,ch->frame[3],NAV_BUSY);
+        else
+            enqueue_nav(source, ch->frame[3], sequence,payload,payload_length);
     } else if (ch->frame[3] == RK_MSG_OPS_CMD &&
                payload_length > 0U &&
                payload_length <= RK_OPS_CMD_MAX) {
@@ -568,6 +622,15 @@ static void process_frame(uint8_t source)
             servo_set_torque(1U);
             (void)servo_set_position(
                 (uint16_t)gpos, rk_protocol_read_u16(payload + 8U), 0U);
+        } else if (payload[0] == RK_ARM_OP_TRAY_SERVO) {
+            uint8_t sid = (payload[1] == 0U) ? (uint8_t)SERVO_TRAY_ID : payload[1];
+            int32_t tpos = rk_protocol_read_i32(payload + 4U);
+            if (tpos < 0)
+                tpos = 0;
+            if (tpos > (int32_t)SERVO_POS_MAX)
+                tpos = (int32_t)SERVO_POS_MAX;
+            (void)servo_set_aux_position(
+                sid, (uint16_t)tpos, rk_protocol_read_u16(payload + 8U), 0U);
         } else if (payload[0] == RK_ARM_OP_GRIPPER_APPLY) {
             (void)servo_calibration_apply(
                 payload[1], rk_protocol_read_u16(payload + 8U));
@@ -591,10 +654,14 @@ static void process_frame(uint8_t source)
         } else if (payload[0] == RK_ARM_OP_GRIPPER_TORQUE) {
             servo_calibration_status_t cal;
             servo_calibration_get_status(&cal);
-            if (cal.active != 0U)
-                servo_set_torque(payload[1] != 0U);
-            else
+            if (cal.active != 0U) {
+                if (payload[1] == 2U)
+                    servo_calibrate_midpoint();
+                else
+                    servo_set_torque(payload[1] != 0U);
+            } else {
                 servo_calibration_reject(SERVO_CAL_ERROR_MODE);
+            }
         } else {
             arm_command(payload[0], payload[1],
                         rk_protocol_read_i32(payload + 4U),
@@ -694,7 +761,7 @@ void rk_link_init(void)
     command_source = RK_LINK_SOURCE_PRIMARY;
     command_stream_generation = 0U;
     chassis_motion_allowed = motion_fence_valid =
-        blocked_velocity = nav_active = 0U;
+        require_zero_after_nav_stop = nav_active = 0U;
     motion_owner = MOTION_OWNER_NONE;
     nav_owner = NAV_OWNER_NONE;
     memset(&latest_command, 0, sizeof(latest_command));
@@ -752,7 +819,6 @@ static void handle_uart_error(uint8_t source)
     rk_rx_channel_t *ch = &rx_ch[source];
     ++uart_errors[source];
     ch->recover_pending = 1U;
-    invalidate_source(source);
     if (source == RK_LINK_SOURCE_PRIMARY || nav_owner == source)
         ++nav_epoch;
     if (link_rx_task_id != NULL)
@@ -767,6 +833,13 @@ void rk_link_uart_error(void)
 void rk_link_debug_uart_error(void)
 {
     handle_uart_error(RK_LINK_SOURCE_DEBUG);
+}
+
+void rk_link_rx_aborted(uint8_t source)
+{
+    rx_ch[source].abort_rx.completed = 1U;
+    if (link_rx_task_id != NULL)
+        (void)osThreadFlagsSet(link_rx_task_id, RK_RX_EVENT_FLAG);
 }
 
 void rk_link_poll(void)

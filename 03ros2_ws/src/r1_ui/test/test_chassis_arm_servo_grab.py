@@ -275,7 +275,41 @@ class _FakeServoEnv:
         self.step_physics(seconds)
         self.clock.sleep(seconds)
 
+    def teach_tray(self, x, r, work, speed=500):
+        from r1_mission.servo_tray import TrayLoadPose
+        self.tray.speed = speed
+        self.tray.load_pose = TrayLoadPose(x, r, work, self.runner.config.safe_z_mm, True)
+        return self.tray.load_pose
+
+    def tray_action(self, slot, action, cancel):
+        from r1_mission.arm_executor import ArmWorkcellExecutor, WorkcellPoses
+        cfg = self.runner.config
+        if not self.tray.load_pose.saved:
+            raise RuntimeError("请先示教装盘位")
+        if action == "check":
+            self.tray.target(slot)
+            return
+        limits = {k: dict(min_limit=lo, max_limit=hi, safe=75.) for k, lo, hi in
+                  (("z", 0, 160), ("x", 0, 100), ("r", -180, 360))}
+        def feedback():
+            return {str(k): dict(pos=v, state_name="READY", moving=False, homed=True, rx_mono=self.clock.now())
+                    for k, v in enumerate((self.z, self.x, self.r))}
+        def send(op, axis, target, speed, accel):
+            assert op == 28 and axis == 2 and target == self.tray.target(slot)
+            self.rotate_tray_slot(slot, speed)
+            return True, "ok"
+        ex = ArmWorkcellExecutor(WorkcellPoses(limits=limits, tray_turntable=self.tray),
+            send, feedback, None, stop_requested=cancel.is_set, now_fn=self.clock.now,
+            sleep_fn=self.sleep_with_physics)
+        speed, accel = self.runner._axis_speed_accel(0, cfg.z_speed, cfg.z_accel)
+        ex.move_z = lambda z: self.move_axis(0, z, speed, accel, 1., 8., cancel)
+        ex.move_xr = lambda x, r, z: self.runner._move_xzr_tuned(x, z, r, cfg)
+        ex.gripper_open = lambda: self.move_gripper("open", cfg.grip_speed)
+        ex.tray_action(slot, action)
+
     def make_runner(self) -> ChassisArmServoRunner:
+        from r1_mission.servo_tray import TrayTurntableConfig
+        self.tray = TrayTurntableConfig(captured_mask=7)
         runner = ChassisArmServoRunner(
             read_arm_state=self.read_arm_state,
             read_gripper_state=self.read_gripper_state,
@@ -290,13 +324,14 @@ class _FakeServoEnv:
             move_axis=self.move_axis,
             move_xzr=self.move_xzr,
             move_gripper=self.move_gripper,
-            rotate_tray_slot=self.rotate_tray_slot,
+            tray_action=self.tray_action,
             stop_arm_axes=self.stop_arm_axes,
             read_arm_tuning=lambda: self.arm_tuning,
             sleep_fn=self.sleep_with_physics,
             now_fn=self.clock.now,
         )
         runner.configure(turntable_ref_taught=True, turntable_ref_u=960, turntable_ref_v=300, align_fence_mm=250, align_max_vel_mm_s=100, kp_align_xy=1.2)
+        self.runner = runner
         return runner
 
 
@@ -395,11 +430,8 @@ class ChassisArmServoGrabTest(unittest.TestCase):
         runner = env.make_runner()
         runner.configure(confirm_grab_mode=False)  # 本用例覆盖旧的极坐标/雅可比路径
         runner.configure(
-            tray_x_mm=32.9,
-            tray_r_deg=222.4,
-            tray_place_z_mm=91.98,
-            tray_pose_taught=True,
         )
+        env.teach_tray(32.9, 222.4, 91.98)
 
         # Inject mid-descent lateral drift once Z starts moving above blind_z
         orig_step = env.step_physics
@@ -743,11 +775,11 @@ class ChassisArmServoGrabTest(unittest.TestCase):
         env = _FakeServoEnv(z=91.98, x=32.9, r=222.4)
         runner = env.make_runner()
 
-        st_tray = runner.teach_tray_pose()
-        self.assertTrue(st_tray["config"]["tray_pose_taught"])
-        self.assertAlmostEqual(st_tray["config"]["tray_x_mm"], 32.9, places=2)
-        self.assertAlmostEqual(st_tray["config"]["tray_r_deg"], 222.4, places=2)
-        self.assertAlmostEqual(st_tray["config"]["tray_place_z_mm"], 91.98, places=2)
+        taught = env.teach_tray(env.x, env.r, env.z)
+        self.assertTrue(taught.saved)
+        self.assertAlmostEqual(taught.x, 32.9, places=2)
+        self.assertAlmostEqual(taught.r, 222.4, places=2)
+        self.assertAlmostEqual(taught.work_z, 91.98, places=2)
 
         with env.lock:
             env.z = 150.0
@@ -935,11 +967,8 @@ class ChassisArmServoGrabTest(unittest.TestCase):
             max_vy_mm_s=900.0,
             max_vx_mm_s=700.0,
             max_yaw_deg_s=180.0,
-            tray_x_mm=17.99,
-            tray_r_deg=224.33,
-            tray_place_z_mm=95.0,
-            tray_pose_taught=True,
         )
+        env.teach_tray(17.99, 224.33, 95.0)
         self.assertEqual(st_cfg["config"]["align_max_vel_mm_s"], 800.0)
         self.assertEqual(st_cfg["config"]["max_vy_mm_s"], 900.0)
         self.assertEqual(st_cfg["config"]["max_vx_mm_s"], 700.0)
@@ -1040,6 +1069,15 @@ class ChassisArmServoGrabTest(unittest.TestCase):
         self.assertEqual(env.axis_moves, [])
 
     def test_grab_all_loops_observe_center_grab_place_return_until_3_slots_full(self):
+        self.check_three_slots([0, 1, 2])
+
+    def test_three_slots_from_second(self):
+        self.check_three_slots([1, 2, 0])
+
+    def test_three_slots_from_third(self):
+        self.check_three_slots([2, 0, 1])
+
+    def check_three_slots(self, sequence):
         env = _FakeServoEnv(z=150.0, x=10.0, r=20.0)
         env.arm_tuning = {
             "0": {"speed_mm_s": 500, "accel_mm_s2": 2000},
@@ -1079,10 +1117,6 @@ class ChassisArmServoGrabTest(unittest.TestCase):
         runner = env.make_runner()
         runner.configure(confirm_grab_mode=False)  # 本用例覆盖旧的极坐标/雅可比路径
         runner.configure(
-            tray_x_mm=17.99,
-            tray_r_deg=224.33,
-            tray_place_z_mm=95.0,
-            tray_pose_taught=True,
             observe_x_mm=0.0,
             observe_r_deg=70.0,
             observe_z_mm=150.0,
@@ -1097,20 +1131,22 @@ class ChassisArmServoGrabTest(unittest.TestCase):
             return_to_observe_after_place=True,
             use_arm_jacobian=False,   # 覆盖旧解析解算路径
         )
+        env.teach_tray(17.99, 224.33, 95.0)
 
-        runner.start(mode="grab_all", color=4, tray_slot=0, grab_count=3)
+        runner.select_tray_slot(sequence[0])
+        runner.start(mode="grab_all", color=4, grab_count=3)
         st = _wait_done(runner, timeout_s=6.0)
 
         self.assertEqual(st["state"], "done")
         self.assertEqual(st["reason"], "completed")
         self.assertEqual(st["grabbed_count"], 3)
-        self.assertEqual(st["tray_slot"], 0)
+        self.assertEqual(st["tray_slot"], sequence[0])
         self.assertEqual(
             env.vision_modes_seen,
             ["turntable", "material", "turntable", "material", "turntable", "material"],
         )
         self.assertEqual([c for c in chassis_cmds_after_first_align if c != (0.0, 0.0, 0.0)], [])
-        self.assertEqual(env.tray_rotations, [(0, 500), (1, 500), (2, 500)])
+        self.assertEqual(env.tray_rotations, [(slot, 500) for slot in sequence])
         # 3 轮循环，每轮 = 回观测位 + 抓料位 + 入盘位，最后再回一次观测位。
         # 抓料位由实时解算给出，这里只校验结构、行程与观测/托盘位，不硬编码解算值。
         self.assertEqual(len(env.xzr_moves), 10)
@@ -1149,10 +1185,6 @@ class ChassisArmServoGrabTest(unittest.TestCase):
         runner = env.make_runner()
         runner.configure(confirm_grab_mode=False)  # 本用例覆盖旧的极坐标/雅可比路径
         runner.configure(
-            tray_x_mm=17.99,
-            tray_r_deg=224.33,
-            tray_place_z_mm=95.0,
-            tray_pose_taught=True,
             observe_x_mm=25.0,
             observe_r_deg=70.0,
             observe_z_mm=150.0,
@@ -1163,6 +1195,7 @@ class ChassisArmServoGrabTest(unittest.TestCase):
             return_to_observe_after_place=True,
             use_arm_jacobian=False,   # 覆盖旧解析解算路径
         )
+        env.teach_tray(17.99, 224.33, 95.0)
 
         runner.start(mode="grab_all", colors=[4, 1, 2], tray_slot=0, grab_count=3)
         st = _wait_done(runner, timeout_s=6.0)
@@ -1207,11 +1240,6 @@ class ChassisArmServoGrabTest(unittest.TestCase):
             observe_z_mm=149.99,
             safe_z_mm=145.0,
             grab_z_mm=50.88,
-            tray_x_mm=17.99,
-            tray_r_deg=224.33,
-            tray_place_z_mm=95.0,
-            tray_pose_taught=True,
-            tray_speed=3000,
             turntable_ref_u=587.7,
             turntable_ref_v=129.6,
             target_u=787.17,
@@ -1225,6 +1253,7 @@ class ChassisArmServoGrabTest(unittest.TestCase):
             still_dwell_s=0.05,
             use_arm_jacobian=False,   # 覆盖旧解析解算路径
         )
+        env.teach_tray(17.99, 224.33, 95.0, 3000)
         runner.start(mode="grab_all", color=4, tray_slot=0, grab_count=3)
         st = _wait_done(runner, timeout_s=6.0)
 
@@ -1303,13 +1332,10 @@ class ChassisArmServoGrabTest(unittest.TestCase):
             observe_z_mm=145.0,
             safe_z_mm=145.0,
             grab_z_mm=50.88,
-            tray_x_mm=17.99,
-            tray_r_deg=224.33,
-            tray_place_z_mm=95.0,
-            tray_pose_taught=True,
             still_dwell_s=0.04,
             align_hold_s=0.03,
         )
+        env.teach_tray(17.99, 224.33, 95.0)
 
         # Solve preview must not touch chassis motion enable
         runner.start(mode="solve_preview", color=4)

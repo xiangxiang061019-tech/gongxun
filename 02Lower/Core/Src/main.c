@@ -205,7 +205,8 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
     ops_link_uart_error();
   else if (huart->Instance == USART3)
   {
-    motor_bus_x42s_uart_error();
+    if ((huart->ErrorCode & HAL_UART_ERROR_DMA) != 0U)
+      motor_bus_x42s_uart_error();
     motor_bus_x42s_uart_rx_error();
   }
 #if SERVO_ENABLE
@@ -227,6 +228,28 @@ void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart)
 #if SERVO_ENABLE
   else if (huart->Instance == USART6)
     servo_tx_complete();
+#endif
+}
+
+void HAL_UART_AbortTransmitCpltCallback(UART_HandleTypeDef *huart)
+{
+  if (huart->Instance == USART3) motor_bus_x42s_uart_tx_aborted();
+  else if (huart->Instance == UART4) rk_tx_uart_aborted(RK_LINK_SOURCE_PRIMARY);
+  else if (huart->Instance == USART1) rk_tx_uart_aborted(RK_LINK_SOURCE_DEBUG);
+  else if (huart->Instance == USART2) ops_link_tx_aborted();
+#if SERVO_ENABLE
+  else if (huart->Instance == USART6) servo_tx_aborted();
+#endif
+}
+
+void HAL_UART_AbortReceiveCpltCallback(UART_HandleTypeDef *huart)
+{
+  if (huart->Instance == USART3) motor_bus_x42s_uart_rx_aborted();
+  else if (huart->Instance == UART4) rk_link_rx_aborted(RK_LINK_SOURCE_PRIMARY);
+  else if (huart->Instance == USART1) rk_link_rx_aborted(RK_LINK_SOURCE_DEBUG);
+  else if (huart->Instance == USART2) ops_link_rx_aborted();
+#if SERVO_ENABLE
+  else if (huart->Instance == USART6) servo_rx_aborted();
 #endif
 }
 

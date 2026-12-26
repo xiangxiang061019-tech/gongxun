@@ -7,6 +7,8 @@ import json
 import math
 from pathlib import Path
 
+from .look_and_move import LookAndMoveAligner
+
 DEFAULT_ALIGN_CONFIG_PATH = Path.home() / ".config" / "r1_mission" / "station_align.json"
 
 
@@ -45,10 +47,6 @@ class TurntableAlignConfig:
     confirm_frames: int = 3
     obs_timeout_s: float = 0.6
     timeout_s: float = 12.0
-    # Arm-assisted alignment: shift arm X so camera can see turntable center
-    arm_scan_shift_x_mm: float = 110.0       # how far to shift arm X (positive = right)
-    arm_scan_timeout_s: float = 5.0          # wait this long for detection after arm shift
-    arm_scan_max_chassis_move_mm: float = 200.0  # safety clamp on chassis compensation
 
 
 @dataclass
@@ -320,19 +318,36 @@ class RingAlignController:
         )
 
 
-def _mat2(val, default):
-    if isinstance(val, (list, tuple)) and len(val) == 2:
-        return (
-            (float(val[0][0]), float(val[0][1])),
-            (float(val[1][0]), float(val[1][1])),
-        )
-    return default
+def check_matrix(value, size):
+    try:
+        if (not isinstance(value, (list, tuple)) or len(value) != size or
+                any(not isinstance(row, (list, tuple)) or len(row) != size
+                    or any(isinstance(a, bool) for a in row) for row in value)):
+            raise ValueError
+        rows = tuple(tuple(float(v) for v in row) for row in value)
+        if not all(math.isfinite(v) for row in rows for v in row):
+            raise ValueError
+        a, b = rows[:2]
+        det = a[0]*b[1]-a[1]*b[0]
+        if size == 3:
+            c = rows[2]
+            det = det*c[2]+(a[1]*b[2]-a[2]*b[1])*c[0]+(a[2]*b[0]-a[0]*b[2])*c[1]
+        if abs(det) < 1e-8 or not math.isfinite(det):
+            raise ValueError
+        return rows
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{size}×{size} 标定矩阵缺失、奇异或含非有限值，请重标") from exc
 
 
-def _mat3(val, default):
-    if isinstance(val, (list, tuple)) and len(val) == 3:
-        return tuple(tuple(float(val[r][c]) for c in range(3)) for r in range(3))
-    return default
+def check_scale(value):
+    """Both singular values of a pixel-to-mm mapping, allowing mirror optics."""
+    rows = check_matrix(value, 2)
+    (a, b), (c, d) = rows
+    u, v = math.hypot(a+d, c-b), math.hypot(a-d, c+b)
+    lo, hi = abs(u-v)/2., (u+v)/2.
+    if not .10-1e-7 <= lo <= hi <= .80+1e-7:
+        raise ValueError(f"标定尺度 {lo:.3f}–{hi:.3f} mm/px 超出 0.10–0.80，请重标")
+    return rows
 
 
 def load_align_config(path: str | Path = DEFAULT_ALIGN_CONFIG_PATH) -> StationAlignConfig:
@@ -347,7 +362,7 @@ def load_align_config(path: str | Path = DEFAULT_ALIGN_CONFIG_PATH) -> StationAl
     turntable = TurntableAlignConfig(
         ref_x_px=float(t_raw.get("ref_x_px", t_def.ref_x_px)),
         ref_y_px=float(t_raw.get("ref_y_px", t_def.ref_y_px)),
-        image_to_body_mm=_mat2(t_raw.get("image_to_body_mm"), t_def.image_to_body_mm),
+        image_to_body_mm=check_scale(t_raw.get("image_to_body_mm", t_def.image_to_body_mm)),
         kp_xy=float(t_raw.get("kp_xy", t_def.kp_xy)),
         max_v_mps=float(t_raw.get("max_v_mps", t_def.max_v_mps)),
         min_v_mps=float(t_raw.get("min_v_mps", t_def.min_v_mps)),
@@ -356,16 +371,13 @@ def load_align_config(path: str | Path = DEFAULT_ALIGN_CONFIG_PATH) -> StationAl
         confirm_frames=max(1, int(t_raw.get("confirm_frames", t_def.confirm_frames))),
         obs_timeout_s=float(t_raw.get("obs_timeout_s", t_def.obs_timeout_s)),
         timeout_s=float(t_raw.get("timeout_s", t_def.timeout_s)),
-        arm_scan_shift_x_mm=float(t_raw.get("arm_scan_shift_x_mm", t_def.arm_scan_shift_x_mm)),
-        arm_scan_timeout_s=float(t_raw.get("arm_scan_timeout_s", t_def.arm_scan_timeout_s)),
-        arm_scan_max_chassis_move_mm=float(t_raw.get("arm_scan_max_chassis_move_mm", t_def.arm_scan_max_chassis_move_mm)),
     )
 
     r_def = RingAlignConfig()
     coarse_z = r_raw.get("coarse_view_z_mm", r_def.coarse_view_z_mm)
     fine_z = r_raw.get("fine_view_z_mm", r_def.fine_view_z_mm)
     rings = RingAlignConfig(
-        chassis_image_to_motion=_mat3(r_raw.get("chassis_image_to_motion"), r_def.chassis_image_to_motion),
+        chassis_image_to_motion=check_matrix(r_raw.get("chassis_image_to_motion", r_def.chassis_image_to_motion), 3),
         kp_xy=float(r_raw.get("kp_xy", r_def.kp_xy)),
         kp_yaw=float(r_raw.get("kp_yaw", r_def.kp_yaw)),
         max_v_mps=float(r_raw.get("max_v_mps", r_def.max_v_mps)),
@@ -401,7 +413,9 @@ def load_align_config(path: str | Path = DEFAULT_ALIGN_CONFIG_PATH) -> StationAl
 def save_align_config(cfg: StationAlignConfig, path: str | Path = DEFAULT_ALIGN_CONFIG_PATH) -> Path:
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".tmp")
-    tmp.write_text(json.dumps(asdict(cfg), indent=2, sort_keys=True), encoding="utf-8")
-    tmp.replace(p)
+    from .calibrate_ring_station import atomic_write_json
+    saved = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+    for section, values in asdict(cfg).items():
+        saved.setdefault(section, {}).update(values)
+    atomic_write_json(saved, p)
     return p

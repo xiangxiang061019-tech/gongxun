@@ -26,8 +26,10 @@ from itertools import combinations
 
 try:  # 板端包内相对导入（python3 -m r1_vision.stacked_detect）
     from .ring_detect import RingCfg, load_ring_cfg
+    from .stacked_tops import solid_centers, top_triplet
 except ImportError:  # 直接 python3 stacked_detect.py 跑自检
     from ring_detect import RingCfg, load_ring_cfg
+    from stacked_tops import solid_centers, top_triplet
 
 RingStationConfig = RingCfg  # 参考实现的类型注解别名（注解不会在运行时求值）
 
@@ -1145,7 +1147,7 @@ class StackedRingDetector:
     def __init__(self, config: StackedRingConfig, ring_config: RingStationConfig):
         self.config = config
         self.ring_config = ring_config
-        self._samples = deque(maxlen=ring_config.stable_frame_count)
+        self._samples = deque(maxlen=max(3, ring_config.stable_frame_count))
         self._middle_seed = None
         self._line_seeds = None
         self._camera_signature = None
@@ -1279,16 +1281,33 @@ class StackedRingDetector:
         started = time.perf_counter()
         if frame is None or frame.ndim != 3 or frame.shape[2] != 3:
             raise StackedRingDetectionError("码垛视觉输入必须是 BGR 图像")
-        if not bool(getattr(self.ring_config, "calibrated", False)):
-            self._samples.clear()
-            self._line_seeds = None
-            self.search_observation = None
-            return StackedRingDetection(
-                processing_ms=(time.perf_counter() - started) * 1000.0,
-                detail="圆环工位未标定：需要 ~/.config/r1_vision/ring_station.json 里的 3 个参考圆心和图像到工位仿射矩阵",
-            )
+        calibrated = bool(getattr(self.ring_config, "calibrated", False))
         try:
-            raw = self._raw_detection(frame)
+            info = {}
+            raw = top_triplet(frame, self.ring_config, diagnostics=info)
+            if raw is None:
+                count = info["count"]
+                detail = ("未见三个实心物料(候选=0，请确认三环已放好第一层物料)"
+                          if not count else
+                          f"未见完整三件共线物料(候选={count}，原因={info['reason']})")
+                if not calibrated:
+                    raise StackedRingDetectionError(detail + "，二层尚未标定")
+                # Preserve the calibrated outer-arc/line path for merged
+                # silhouettes, but never override conflicting triples or
+                # accept bare printed targets as the first layer.
+                if count >= 3:
+                    raise StackedRingDetectionError(detail)
+                try:
+                    raw = self._raw_detection(frame)
+                except StackedRingDetectionError as exc:
+                    raise StackedRingDetectionError(f"{detail}，外环复核失败 {exc}") from exc
+                if not solid_centers(frame, raw["centers"]):
+                    raise StackedRingDetectionError(detail)
+            # Avoid combining a cap and an outer silhouette in one stable vote.
+            if self._samples and (raw.get("source") != self._samples[-1].get("source")
+                                  or (raw.get("source") == "tops" and
+                                      not 1/1.28 <= raw["radius"]/self._samples[-1]["radius"] <= 1.28)):
+                self._samples.clear()
         except (StackedRingDetectionError, cv2.error, np.linalg.LinAlgError) as error:
             self._samples.clear()
             self._line_seeds = None
@@ -1319,9 +1338,10 @@ class StackedRingDetector:
                 maximum_jitter = max(maximum_jitter, math.hypot(dx, dy))
         stable = bool(
             sample_count == self._samples.maxlen
-            and maximum_jitter <= self.ring_config.maximum_center_jitter_px
+            and maximum_jitter <= min(1.5, self.ring_config.maximum_center_jitter_px)
         )
-        if self.config.search_calibration is not None:
+        tops = raw.get("source") == "tops"
+        if self.config.search_calibration is not None and not tops:
             stable = stable and calibration_samples_stable(self._samples, self.ring_config)
         yaw_errors = [
             _normalize_angle(sample["yaw"] - self.ring_config.reference_yaw_deg)
@@ -1331,6 +1351,12 @@ class StackedRingDetector:
         station_yaw = _normalize_angle(
             self.ring_config.reference_yaw_deg + angle_error
         )
+        if not calibrated:
+            return StackedRingDetection(detected=True, stable=stable, centers_px=centers,
+                confidence=raw["confidence"], middle_center_px=middle,
+                middle_radius_px=raw["radius"], station_yaw_deg=station_yaw,
+                processing_ms=(time.perf_counter()-started)*1000.,
+                detail="三个实心物料，仅输出像素，待二层标定")
         affine = np.asarray(self.ring_config.image_to_station_affine)
         # 图像像素偏差乘2x2标定矩阵，得到工位平面上的毫米偏差。
         metric_errors = []
@@ -1359,6 +1385,8 @@ class StackedRingDetector:
             detail = "中环与基准线已达到验收精度"
         else:
             detail = "中环与基准线偏差超出验收精度"
+        if tops:
+            detail = "三件实心物料 · " + detail.replace("中环与基准线", "2 号位与 1–3 连线")
         return StackedRingDetection(
             detected=True,
             stable=stable,
@@ -1716,7 +1744,7 @@ def make_detector(document=None, ring_config=None):
     document = document or default_document()
     config = config_from_document(document)
     if ring_config is None:
-        ring_config = load_ring_cfg()
+        ring_config = load_ring_cfg("~/.config/r1_vision/ring_station_stack.json")
     return StackedRingDetector(config, ring_config)
 
 
