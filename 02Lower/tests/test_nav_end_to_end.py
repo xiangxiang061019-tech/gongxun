@@ -156,7 +156,7 @@ def replay(board, field, route, zone, station_indices=()):
         assert min(x,y,SIZE-x,SIZE-y) + 5.000 >= HALF*(abs(ca)+abs(sa)), (field.rotation,zone,i,x,y,yaw)
         assert all(rectangle_separation(x,y,ca,sa,b) >= 0 for b in field.boxes), (field.rotation,zone,i,x,y,yaw)
         board.ms+=20
-        # The nav layer mirrors OPS display Y into field +X.
+        # OPS_COORD_USE_DISPLAY=0. Supply the raw field X/Y displacement.
         board.sample(x-start.x,y-start.y,wrap(yaw-start.yaw))
         stopped=max(abs(forward),abs(left),abs(omega))<0.35
         request=board.cycle(stationary=stopped)
@@ -172,8 +172,10 @@ def replay(board, field, route, zone, station_indices=()):
         if (not (request.forward or request.left or request.yaw) or board.ms-last_send>=60):
             last_command=request;last_send=board.ms
         forward+=0.40*(last_command.forward*0.91-forward)
-        left+=0.40*(last_command.left*0.77-left)
-        omega+=0.40*(-last_command.yaw*0.90-omega)
+        # The wire field named left is chassis vy (+right) on this board.
+        # NAV_LATERAL_COMMAND_SIGN=-1, NAV_YAW_COMMAND_SIGN=+1.
+        left+=0.40*(-last_command.left*0.77-left)
+        omega+=0.40*(last_command.yaw*0.90-omega)
         # Field yaw 0 faces +Y; left is +90. Forward=(-sin, cos),
         # left=(-cos, -sin).
         x+=dt*(-sa*forward-ca*left)
@@ -310,9 +312,9 @@ def main():
     assert field.fits(Pose(1200,750,90)) and not field.fits(Pose(1200,750,45))
     assert not field.sweep(start,Pose(start.x,start.y,90))
 
-    # Field yaw 0 faces +Y. A target to the right must command negative
-    # body-left; a target above must command positive body-forward.
-    for target, axis, sign in (((250,150), 'left', -1), ((150,250), 'forward', 1)):
+    # Field yaw 0 faces +Y. Chassis vy is positive to the right.
+    # The legacy structure kept the old field name, see output_world().
+    for target, axis, sign in (((250,150), 'left', 1), ((150,250), 'forward', 1)):
         points=[Node(Pose(150,150,0),0,True), Node(Pose(210,150,0),55,False),
                 Node(Pose(target[0],target[1],0),5,True)]
         if target[1] != 150:

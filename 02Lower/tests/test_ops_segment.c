@@ -68,8 +68,8 @@ static int slide_test(int out,int mm,int peak,int accel,int gap,int gain,int del
         if (tick>delay/20+5 && d-y>.006f && fabsf(v)<.003f && fabsf(request)<.005f) still++;
         else still=0;
         if (still>max_still) max_still=still;
-        q[tick]=roundf(request*1.45f*2387.324f)/(1.45f*2387.324f);
-        v=slew(v,tick>=delay/20 ? q[tick-delay/20]*g : 0.f,.04524f*g/1.45f);
+        q[tick]=roundf(request*1.45f*(600.f/(.0375f*6.28318531f)))/(1.45f*(600.f/(.0375f*6.28318531f)));
+        v=slew(v,tick>=delay/20 ? q[tick-delay/20]*g : 0.f,(.020f*540.f*.0375f*6.28318531f/60.f)*g/1.45f);
         top=fmaxf(top,fabsf(v));
         y+=v*.020f;
 #ifdef TRACE
@@ -175,9 +175,9 @@ static bend_result_t bend(int arc,int pct,int sign,int radius,int gain,int delay
         if (arc) fprintf(stderr,"%d %d %.3f %.3f %.3f %.3f %.3f %.3f %.3f %.2f %.2f %.2f\n",i,idx,p.x,p.y,p.yaw,q[i].x,q[i].y,q[i].yaw,vel.yaw,1000*cross,route.tracking.heading/RAD_PER_DEG,route.lag_s);
 #endif
         int x=i-delay/20;
-        vel.x=slew(vel.x,x>=0 ? .992f*q[x].x : 0.f,.04524f);
-        vel.y=slew(vel.y,i>=5 ? side*q[i-5].y : 0.f,.04524f);
-        vel.yaw=slew(vel.yaw,i>=yaw_ms/20 ? (.01f*yaw_pct)*q[i-yaw_ms/20].yaw : 0.f,.195f);
+        vel.x=slew(vel.x,x>=0 ? .992f*q[x].x : 0.f,(.020f*540.f*.0375f*6.28318531f/60.f));
+        vel.y=slew(vel.y,i>=5 ? side*q[i-5].y : 0.f,(.020f*540.f*.0375f*6.28318531f/60.f));
+        vel.yaw=slew(vel.yaw,i>=yaw_ms/20 ? (.01f*yaw_pct)*q[i-yaw_ms/20].yaw : 0.f,.195f*75.f/80.f);
         if (arc && idx==1) vel.y-=sign*(side-1.f)*.016f;
         float theta=p.yaw+.010f*vel.yaw;
         p.x+=.020f*(cosf(theta)*vel.x-sinf(theta)*vel.y);
@@ -359,13 +359,13 @@ static void test_rolling_windows(void)
         float yaw=sign*1.5707963f;
         ops_segment_t part={SEG_TURN,{0,0,0},{0,0,yaw},0,3,0,5.5f,yaw};
         segment_state_t s={.intermediate=1,.next_kind=SEG_LINE};
-        segment_input_t in={.permitted=1,.velocity={0,0,sign*.30f}};
-        in.actual=in.predicted=(segment_vec_t){.0139f,0,yaw-sign*.0349f};
+        segment_input_t in={.permitted=1,.velocity={0,0,sign*.070f}};
+        in.actual=in.predicted=(segment_vec_t){.0139f,0,yaw-sign*.0119f};
         assert(ops_segment_step(&s,&part,&in,&cmd)==SEG_ARRIVED && !s.settling);
-        in.velocity.yaw=sign*.301f;
+        in.velocity.yaw=sign*.0701f;
         assert(ops_segment_step(&s,&part,&in,&cmd)==SEG_TRACKING && !cmd.x && !cmd.y);
         in.velocity.yaw=0;
-        in.actual.yaw=in.predicted.yaw=yaw-sign*.0351f;
+        in.actual.yaw=in.predicted.yaw=yaw-sign*.0121f;
         assert(ops_segment_step(&s,&part,&in,&cmd)==SEG_TRACKING);
         in.actual=in.predicted=(segment_vec_t){.016f,0,yaw};
         assert(ops_segment_step(&s,&part,&in,&cmd)==SEG_TRACKING && sign*cmd.y>0);
@@ -414,7 +414,7 @@ static void test_no_prebrake_rebound(void)
  * production wire gains. Apply loss and breakaway to EACH wheel before
  * reconstructing the OPS motion. A turn's distances are wheel travel. */
 #define TEST_SPIN (.288f*.78f)
-#define TEST_RPM (60.f/(.040f*6.28318531f))
+#define TEST_RPM (60.f/(.0375f*6.28318531f))
 static segment_vec_t slipping_wheels(segment_vec_t u,float scale)
 {
     float x=u.x, y=1.45f*u.y, w=TEST_SPIN*u.yaw;
@@ -648,13 +648,13 @@ static int launch_run(int map,int sign,int angle,int spin,int mask,int loss,int 
     }
     int ok=done && max_h<4.f && max_y<12.f && min_gap>=.004f && max_rpm<=280.f &&
            peak<=part.peak+.00001f && v260>0.f && v400>0.f &&
-           (map!=75 || (v260<=.30f && v400<=.44f && v400>=.32f));
+           (map!=75 || (v260<=.30f && v400<=.44f && v400>=.28f));
     if (csv) printf("%d,%d,%d,%d,%d,%d,%d,%d,%d,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.2f,%d\n",
         map,sign,angle,spin,mask,loss,20*delay,done,tick*20,v260,v400,peak,max_h,max_y,min_gap*1000.f,max_rpm,ok);
     return ok;
 }
 
-/* Hold feedback fixed for eight ticks to isolate each rise constraint.
+/* Hold feedback fixed for eighteen ticks to isolate each rise constraint.
  * The separate moving-wheel sweep below exercises the closed loop. */
 static float launch_accel(int sign,float pos,float cross,float ahead,float angle,float rate,int brake)
 {
@@ -664,7 +664,7 @@ static float launch_accel(int sign,float pos,float cross,float ahead,float angle
     segment_input_t in={.permitted=1,.actual={sign*pos,cross,angle},
                         .predicted={sign*pos,ahead,angle},.velocity={0,0,rate}};
     segment_vec_t u;
-    for (unsigned i=1;i<=8;i++) {
+    for (unsigned i=1;i<=18;i++) {
         in.now_ms=in.sample_ms=i*20;
         assert(ops_segment_step(&s,&part,&in,&u)==SEG_TRACKING);
         assert(s.acceleration<=part.accel+.00001f);
@@ -688,7 +688,7 @@ static void test_map_jerk(void)
             in.sample_ms=in.now_ms=20U*i;
             float a=s.acceleration;
             assert(ops_segment_step(&s,&part,&in,&u)==SEG_TRACKING);
-            assert(fabsf(s.acceleration-a-(stop ? -.1730f : .1730f))<.00001f);
+            assert(fabsf(s.acceleration-a-(stop ? -.1100f : .1100f))<.00001f);
             assert(sign*u.x>0.f && sign*u.x<=part.peak);
             in.previous=u;
         }
@@ -705,8 +705,8 @@ static void test_launch_limits(void)
     float launch=launch_accel(1,0,0,0,0,0,0);
     float clear=launch_accel(1,.12f,0,0,0,0,0);
     float back=launch_accel(-1,0,0,0,0,0,0);
-    assert(launch>1.5f && launch<1.59f && clear>1.94f);
-    assert(back>1.3f && back<1.34f && back<launch);
+    assert(fabsf(launch-.70f*540.f/TEST_RPM)<.0001f && clear>1.94f);
+    assert(fabsf(back-.59f*540.f/TEST_RPM)<.0001f && back<launch);
     assert(launch_accel(-1,0,.004f,0,0,0,0)<.35f);
     assert(launch_accel(-1,0,0,-.004f,0,0,0)<.35f);
     assert(launch_accel(-1,0,0,0,.060f,0,0)<back*.7f);

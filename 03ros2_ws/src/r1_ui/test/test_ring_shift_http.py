@@ -65,7 +65,7 @@ def test_eyes_over_http(cell, monkeypatch):
         materials.append(True)
         stamp = time.monotonic()
         return [dict(color_id=i, captured=stamp, center_x=960., center_y=v,stable=True)
-                for i,v in [(5,945.),(3,540.-937.5*40./(375.-60.07))]]
+                for i,v in [(5,945.),(3,540.-937.5*40./(375.-28.))]]
     n._pick_materials = read
     scan = c.post("hand_eye", "scan_rings")["hand_eye_scan"]
     assert records[::3] == [(0.,90.,83.), (0.,90.,55.), (0.,80.,83.), (0.,100.,83.), (25.,90.,83.)]

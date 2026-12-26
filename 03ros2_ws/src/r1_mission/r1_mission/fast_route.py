@@ -294,7 +294,7 @@ class FastLeg:
 
 def plan_fast(network, field, actual, goal, stage, reverse_speed=0., *, split_stations=True, f429=False, speed_scale=1.):
     """Build only known station connections. An obstructed connection needs replanning."""
-    if f429 and speed_scale not in (.75, .85, .90, 1.):
+    if f429 and speed_scale not in (.75, .85, .90, .95, 1.):
         raise ValueError('Unsupported F429 speed scale')
     if not 0 <= reverse_speed <= (.90 if f429 else .45):
         raise ValueError('QR reverse limit exceeds the active profile')

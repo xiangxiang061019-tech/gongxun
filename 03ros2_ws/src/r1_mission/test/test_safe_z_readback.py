@@ -64,6 +64,13 @@ class Arm:
 ])
 def test_ready_safe_target_no_repeated_z(tmp_path, action, goal, live):
     a = Arm(tmp_path, live)
+    if action == "xr" and live < a.poses.limits["z"]["safe"]:
+        # L92 honours the R5.12 absolute motor gate even at a confirmed waypoint.
+        for _ in range(2):
+            with pytest.raises(RuntimeError, match="Z 旋转联锁"):
+                a.move(action)
+        assert a.calls == [(2, 0, round(goal*100))]
+        return
     a.move(action)
     a.move(action)
     assert [v for op, axis, v in a.calls if op == 2 and axis == 0] == [round(goal*100)]
@@ -83,7 +90,7 @@ def test_failed_safe_lift_blocks_followups(tmp_path, action, goal, live):
     with pytest.raises(RuntimeError) as exc:
         a.move(action)
     assert f"live={live:.2f}mm" in str(exc.value) and f"safe={goal:.2f}mm" in str(exc.value)
-    assert a.calls == [(2, 0, round(goal*100))]
+    assert a.calls == [(2, 0, round(goal*100))] + ([(3, 0, 0)] if goal-live > 1.5 else [])
 
 
 def test_travel_and_load_targets_stay_strict(tmp_path):
@@ -115,8 +122,9 @@ def test_nearby_position_requires_confirmed_safe_command(tmp_path, target):
     a.axes[0].update(pos=69.99, target=target)
     if target is None:
         del a.axes[0]["target"]
-    a.move("xr")
-    assert a.calls[0] == (2, 0, 7000)
+    with pytest.raises(RuntimeError, match="Z 旋转联锁"):
+        a.move("xr")
+    assert a.calls == [(2, 0, 7000)]
 
 
 @pytest.mark.parametrize("defect", ["moving", "target", "home_active"])
@@ -133,7 +141,7 @@ def test_unconfirmed_z_cannot_use_tolerance_after_lift(tmp_path, defect):
     a.executor._send_arm_cmd = missing
     with pytest.raises(RuntimeError, match="live=69.98mm"):
         a.move("xr")
-    assert a.calls == [(2, 0, 7000)]
+    assert a.calls == [(2, 0, 7000)] + ([(3, 0, 0)] if defect == "home_active" else [])
 
 
 @pytest.mark.parametrize("defect", [{}, dict(arrived=False), dict(moving=True), dict(home_active=True),

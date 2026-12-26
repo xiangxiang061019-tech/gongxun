@@ -78,12 +78,15 @@ from r1_mission.workcell_config import (
 )
 
 from r1_mission.hand_eye import (
-    calibrate, calibrate_single_drop, scan_rings, solve_from_scan_and_ring, validate_scan,
+    calibrate, calibrate_single_drop, calibrate_three_ring_drop, fine_reference,
+    scan_rings, solve_from_scan_and_ring, validate_scan,
 )
 from r1_mission.workcell_geometry import (
     Z_KEYS, preview as ring_preview, resolved_doc, model_for, work_heights,
     calibration_warnings, station_docs, work_z_patch,
 )
+from r1_mission.speed_accuracy import controls as speed_controls, control_patch
+from r1_mission.ring_assist import parking_advice
 from . import qr_maker
 from .arm_auto_home import ArmAutoHomer
 from .chassis_arm_servo_grab import (
@@ -2535,8 +2538,14 @@ class BridgeNode(Node):
         except (ValueError, TypeError) as exc:
             errors["hand_eye"] = str(exc)
         layout = getattr(self, "layout", None)
+        observed = {stacked:self._ring_pixels(poses, stacked) for stacked in (False, True)}
         solutions = {str(1+int(stacked)): ring_preview(
-            poses, stacked, self._ring_pixels(poses, stacked), layout=layout) for stacked in (False, True)}
+            poses, stacked, observed[stacked], layout=layout) for stacked in (False, True)}
+        try:
+            parking = parking_advice(poses, observed[False], layout) if eye_ok else {}
+        except (ValueError, RuntimeError, TypeError, KeyError, OSError) as exc:
+            parking = {}
+            errors["parking"] = str(exc)
         warnings = calibration_warnings(poses, poses.visual_docs)
         errors.update(warnings)
         for layer in ("rings", "stacking", "turntable"):
@@ -2568,7 +2577,7 @@ class BridgeNode(Node):
             missing.append("4个工作 Z")
         preview = preview_below(poses, circle, self._pick_materials(), color, time.monotonic())
         preview["circle_source"] = source
-        message = "还差" + "、".join(missing) if missing else "已就绪，可切 stations-75"
+        message = "还差" + "、".join(missing) if missing else "已就绪，可切 stations-75 分档试验，默认 stations-95"
         if warnings or errors.get("ring_slots"):
             message = "。".join([message, *warnings.values(), *([errors["ring_slots"]] if errors.get("ring_slots") else [])])
         return dict(ok=True, ready=not missing, checks=ready, errors=errors, color=color, camera_ops=camera,
@@ -2577,6 +2586,8 @@ class BridgeNode(Node):
                     warnings=warnings, z_limits=poses.limits["z"],
                     lamps=lamps, work_z=poses.work_z, auto_safe_z=poses.auto_safe_z,
                     hand_eye=poses.hand_eye, hand_eye_scan=scan, solutions=solutions, progress=getattr(self, "_eye_step", ""),
+                    speed_accuracy=speed_controls(doc), parking=parking,
+                    three_ring_drop=(poses.hand_eye_reference or {}).get("three_ring_drop") if eye_ok else None,
                     message=message,
                     below_grab=asdict(cfg), ring_slots=rings, ring_slots_saved=poses.ring_slots_saved,
                     below_wait=getattr(self, "_below_wait", ""),
@@ -2611,6 +2622,34 @@ class BridgeNode(Node):
             raise ValueError("未知示教类型")
         if self._mission_busy():
             raise RuntimeError("比赛执行中或任务状态已过期")
+
+        if (kind, action) == ("ring_slot", "outer_view"):
+            if not self._mission_command_lock.acquire(blocking=False):
+                raise RuntimeError("启动、示教或前往请求正在处理")
+            try:
+                with self._workcell_lock:
+                    if self._mission_busy() or self._pose_owner is not None:
+                        raise RuntimeError("比赛或示教执行中")
+                    poses = load_workcell_poses(WORKCELL_POSES_FILE, calibration_path=ARM_CAL_FILE,
+                                                live=self._static_read_arm_state())
+                    if not camera_status(poses).get("outer_for_stack"):
+                        raise ValueError("仅直接模式且两层同观测位可使用外圈")
+                return self.set_vision_mode(dict(mode="ring_station", reset_history=True))
+            finally:
+                self._mission_command_lock.release()
+        if (kind, action) == ("hand_eye", "save_accuracy"):
+            if not self._mission_command_lock.acquire(blocking=False):
+                raise RuntimeError("启动、示教或前往请求正在处理")
+            try:
+                with self._workcell_lock:
+                    before = read_doc(WORKCELL_POSES_FILE)
+                    patch = control_patch(before, body.get("values"))
+                    if self._mission_busy() or self._pose_owner is not None:
+                        raise RuntimeError("比赛或示教执行中，暂不可改参数")
+                    update_file(WORKCELL_POSES_FILE, patch, expected=before)
+                    return dict(ok=True, speed_accuracy=speed_controls({**before, **patch}))
+            finally:
+                self._mission_command_lock.release()
 
         if (kind, action) in (("below_grab", "save_config"), ("ring_slot", "save")):
             # Saving parameters needs the command mutex, but no arm or bus lease.
@@ -2709,7 +2748,10 @@ class BridgeNode(Node):
             if getattr(self, "vision_mode", None) != "ring_station":
                 return saved
         obs = self._read_hand_rings()
-        if (obs.get("layer") != ("stacking" if stacked else "rings")
+        from r1_mission.camera_ops_extrinsic import OuterRings
+        outer = (stacked and camera["enabled"] and camera.get("outer_for_stack")
+                 and obs.get("layer") == "rings")
+        if (obs.get("layer") != ("stacking" if stacked and not outer else "rings")
                 or not obs.get("stable") or not obs.get("detected") or obs.get("partial")
                 or not 0 <= time.monotonic()-obs.get("captured", 0.) < .6):
             return saved
@@ -2722,6 +2764,8 @@ class BridgeNode(Node):
                 any(abs(live[k]-getattr(poses.place_view, k)) > .8 for k in "xr"))):
             return saved
         pixels = tuple(obs.get("centres", ()))
+        if outer and len(pixels) == 3:
+            return OuterRings(pixels)
         return pixels if len(pixels) == 3 else saved
 
     def _eye_job(self, action, body):
@@ -2748,7 +2792,7 @@ class BridgeNode(Node):
                     raise RuntimeError(reason)
                 update_file(WORKCELL_POSES_FILE, patch)
                 return dict(ok=True, key=key, z=z)
-            if action not in ("calibrate", "scan_rings", "single_drop", "bind_ring"):
+            if action not in ("calibrate", "scan_rings", "single_drop", "bind_ring", "calibrate_three_ring_drop"):
                 raise ValueError("未知手眼操作")
             poses = load_workcell_poses(WORKCELL_POSES_FILE, calibration_path=ARM_CAL_FILE, live=live)
             initial_view = {k: getattr(poses.place_view, k) for k in "xrz"}
@@ -2760,6 +2804,7 @@ class BridgeNode(Node):
         arm = ArmWorkcellExecutor(poses, partial(self._pose_send, linked=True),
                                    self._static_read_arm_state, self._read_servo_status,
                                    stop_requested=self._pose_motion_blocker)
+        arm.require_live_gripper = True
         def mode(name):
             reply = self.set_vision_mode(dict(mode=name, reset_history=name != "idle")) or {}
             active = reply.get("active_mode", reply.get("mode"))
@@ -2770,6 +2815,8 @@ class BridgeNode(Node):
         def progress(n, label):
             if action == "scan_rings":
                 self._eye_step = f"① {label}"
+            elif action == "calibrate_three_ring_drop":
+                self._eye_step = f"三环精校 {n}/6 · {label}"
             elif action == "single_drop":
                 self._eye_step = f"② {n}/3 · {label}"
             else:
@@ -2789,7 +2836,8 @@ class BridgeNode(Node):
                 scan = scan_rings(arm, self._read_hand_rings, mode, progress)
                 with self._workcell_lock:
                     check_save()
-                    update_file(WORKCELL_POSES_FILE, {"hand_eye_scan": scan})
+                    update_file(WORKCELL_POSES_FILE, {"hand_eye_scan": scan}, expected=before,
+                                replace_keys=("hand_eye_scan",))
                 self._eye_step = "① 扫描已保存，请选择单次放料或空爪对环"
                 return dict(ok=True, hand_eye_scan=scan)
             if action == "calibrate":
@@ -2798,7 +2846,12 @@ class BridgeNode(Node):
             else:
                 validate_scan(scan, poses)
                 reference = dict(view_pose=initial_view, ring_centers_px=scan["ring_centers_px"])
-                if action == "single_drop":
+                if action == "calibrate_three_ring_drop":
+                    model, report = calibrate_three_ring_drop(
+                        arm, scan, color, self._pick_materials, mode, progress,
+                        read_rings=self._read_hand_rings, tray_idx=body.get("tray_idx", 0))
+                    reference = fine_reference(poses, model, report)
+                elif action == "single_drop":
                     model = calibrate_single_drop(arm, scan, color, self._pick_materials, mode, progress)
                 else:
                     # Read only. Do not invoke the executor's TIMEOUT recovery on a bind.
@@ -2839,7 +2892,11 @@ class BridgeNode(Node):
                 patch = {"hand_eye": poses.hand_eye}
                 if reference or "hand_eye_reference" in before:
                     patch["hand_eye_reference"] = reference
-                update_file(WORKCELL_POSES_FILE, patch)
+                update_file(WORKCELL_POSES_FILE, patch, expected=before,
+                            replace_keys=("hand_eye", "hand_eye_reference"), before_replace=arm._check_stop)
+            if action == "calibrate_three_ring_drop":
+                self._eye_step = f"三环已保存 · 独立验放最大偏差 {report['max_mm']:.2f} mm"
+                return dict(ok=True, hand_eye=poses.hand_eye, rings=solutions, three_ring_drop=report)
             self._eye_step = "点 4/4 · 拟合已保存" if not reference else "② 夹爪中心已解算并保存"
             return dict(ok=True, hand_eye=poses.hand_eye, rings=solutions)
         except Exception as exc:
@@ -2878,6 +2935,7 @@ class BridgeNode(Node):
             raise RuntimeError("R 轴旋转门槛未同步")
         arm = ArmWorkcellExecutor(poses, partial(self._pose_send, linked=True), self._static_read_arm_state,
                                    self._read_servo_status, stop_requested=self._pose_motion_blocker)
+        arm.require_live_gripper = True
         try:
             arm._position()
             if coarse:
@@ -3062,6 +3120,7 @@ class BridgeNode(Node):
                                     live=live, selected=name, require_saved=True)
         arm = ArmWorkcellExecutor(poses, self._pose_send, self._static_read_arm_state,
                                    self._read_servo_status, stop_requested=self._pose_motion_blocker)
+        arm.require_live_gripper = True
         try:
             if action == "legacy_view":
                 # Private compatibility endpoint for earlier, explicitly saved snapshots.
@@ -3676,6 +3735,7 @@ class BridgeNode(Node):
         send = partial(self._pose_send, linked=action != "move")
         arm = ArmWorkcellExecutor(poses, send, self._static_read_arm_state,
                                    self._read_servo_status, stop_requested=stopped)
+        arm.require_live_gripper = True
         try:
             if action == "move":
                 target = (tick(body["pos"]) if body.get("pos") is not None

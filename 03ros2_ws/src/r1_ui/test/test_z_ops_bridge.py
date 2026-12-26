@@ -20,6 +20,7 @@ from test_workcell_pick import cell, http
 def test_quantised_feedback_at_ui_command_gate(cell, action, landing):
     c = cell
     wc.update_file(c.p, {"ground_layer2_z":75.})
+    c.refresh()
     if action == "tray":
         c.send("save_load_pose", x=25., r=-40., work_z=20., safe_z=100.)
     else:

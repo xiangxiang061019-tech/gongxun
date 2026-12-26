@@ -9,9 +9,9 @@ import math
 from statistics import median
 
 from .camera_ops_extrinsic import (ANGLE_DEG, MAX_MM, Extrinsic, Fix, KEY, MODE, map_pixels,
-                                   principal_point, register, solve_extrinsic)
+                                   outer_for_stack, principal_point, register, solve_extrinsic)
 from .drive_plan import Pose, SWEEP_MARGIN, distance, wrap
-from .look_and_move import Alignment, NoTarget, IncompleteStack
+from .look_and_move import Alignment, CaptureError, NoTarget, IncompleteStack
 from .ops_calibration import pose_mm
 from .ring_assist import RingTarget, RingUnreachable, check_envelope
 from .station_calibration import CalibrationError, FIXED, view_pose
@@ -122,7 +122,7 @@ def measure_mount(session):
         session._release(static=True)
 
 
-def _move(session, label, *, forward=0., yaw=0., goal=None):
+def _move(session, label, *, forward=0., yaw=0., goal=None, departure=False):
     """Issue a fixed-axis move, or a bounded coarse move after both path checks."""
     drive = session.motion
     session._check_saved()
@@ -135,7 +135,10 @@ def _move(session, label, *, forward=0., yaw=0., goal=None):
     session._limit(goal)
     checked_path(drive.field, start, goal)
     if coarse:
-        drive.move_coarse(goal)
+        if departure and getattr(session.arm.poses, "fast_departure", True):
+            drive.move_coarse(goal, speed=.12)
+        else:
+            drive.move_coarse(goal)
     elif yaw:
         drive.turn_in_place(yaw)
     else:
@@ -309,17 +312,35 @@ def _fallback(session):
 def direct_align(session):
     drive, ext = session.motion, session._direct
     stacked = session.layer == "stacking"
+    outer = stacked and session.stage == "STORAGE_2" and outer_for_stack(session.arm.poses)
+    if outer:
+        session._capture_layer = "rings"
     try:
-        if stacked:
+        if stacked and not outer:
             principal_point(ext, getattr(session.arm.poses, "hand_eye_scan", None))
         session._enter(calibration=True)  # bypass legacy offsets and reference search
+        outer = outer and session._capture_layer == "rings"
         session.enable()
         begin = drive.now()
         drive.deadline = min(drive.deadline, begin+32.)
         recovering = False
         while True:
+            fit = None
+            if outer:
+                # Bounded independent detector first. Never run the legacy CPU
+                # recovery on the ROS worker while the floor circles suffice.
+                try:
+                    frame = session.align.capture("rings", count=3, direct=True, timeout=1.2)
+                    fit = register(ext, session.stage, frame.points, stacked=False, image_order=True)
+                except (CaptureError, CalibrationError) as exc:
+                    session.event(dict(type="outer_fallback", reason=str(exc)))
+                    principal_point(ext, getattr(session.arm.poses, "hand_eye_scan", None))
+                    session._capture_layer = "stacking"
+                    session._observe_mode()
+                    outer = False
             try:
-                frame = session.align.capture(session.layer, count=3, allow_partial=not stacked, direct=True)
+                if fit is None:
+                    frame = session.align.capture(session.layer, count=3, allow_partial=not stacked, direct=True)
             except (NoTarget, IncompleteStack) as exc:
                 if isinstance(exc, NoTarget) and stacked:
                     if (fallback := _fallback(session)) is not None:
@@ -335,14 +356,15 @@ def direct_align(session):
             if frame.partial:
                 _partial(session, frame.points[0])
                 continue
-            fit = register(ext, session.stage, frame.points, stacked=stacked, image_order=True,
-                           scan=getattr(session.arm.poses, "hand_eye_scan", None))
+            if fit is None:
+                fit = register(ext, session.stage, frame.points, stacked=stacked, image_order=True,
+                               scan=getattr(session.arm.poses, "hand_eye_scan", None))
             truth = fit.true_pose
             actual = drive.wait()
             check_envelope(session.nominal, truth)
             checked_path(drive.field, truth, truth)
             dx, dy, yaw = displacement(truth, session.nominal)
-            session.event(dict(type="registration", true_pose=pose_mm(truth), ops_before=pose_mm(actual),
+            session.event(dict(type="registration", outer_rings=outer, true_pose=pose_mm(truth), ops_before=pose_mm(actual),
                                max_mm=fit.max_mm, angle_deg=fit.angle_deg,
                                parking_mm=math.hypot(dx, dy), parking_deg=yaw))
             cfg = session.ops_limits
@@ -363,7 +385,7 @@ def direct_align(session):
 
             session._verified()
             result = Alignment(session.stage, session.align.moves, fit.max_mm, fit.angle_deg,
-                               ring_pixels=fit.ground, true_pose=truth)
+                               ring_pixels=fit.ground, true_pose=truth, outer_rings=outer)
             session.update(session.stage, result)
             session._direct_origin = truth
             session.event(dict(type="aligned", steps=result.steps, xy_mm=result.xy_mm,
@@ -397,7 +419,7 @@ def _return_to_window(session):
         session._lock_view(locked)
         session._ring_lock = True
         drive.reset_rest()
-        drive.deadline = min(drive.deadline, drive.now()+26.)
+        drive.deadline = min(drive.deadline, drive.now()+18.)
         actual = drive.wait(before_move=True)
         if _connected(session, actual):
             return
@@ -410,7 +432,7 @@ def _return_to_window(session):
         for _ in range(2):
             if _connected(session, actual):
                 return
-            actual = _move(session, "收臂回发车窗口", goal=_coarse_goal(actual, target))
+            actual = _move(session, "收臂回发车窗口", goal=_coarse_goal(actual, target), departure=True)
         if not _connected(session, actual):
             raise MotionError("回程实测位置、航向或扫掠净空不满足下一段要求")
     finally:
@@ -437,3 +459,65 @@ def depart(session):
                        yaw_deg=displacement(session.nominal, actual)[2]))
     session.ring_targets = {}
     session._direct_origin = None
+
+
+def reobserve(session, actual):
+    """Refresh the image reference at rest without changing global TF or the shift budget."""
+    from .station_calibration import check_ring_geometry
+    from .ring_assist import transformed_uv
+    drive, arm = session.motion, session.arm
+    if drive.deadline-drive.now() < .75:
+        session.event(dict(type="ring_reobserve_skipped", reason="工位剩余时间不足"))
+        return actual
+    view = view_pose(arm.poses, "rings")
+    session.wait_arm()
+    session._check_saved()
+    arm.require_shift_gripper(wait_s=1.2)
+    if arm._position()["z"] < arm._safe_height():
+        raise MotionError("补行程复拍要求机械臂处于安全高度")
+    arm.move_to_place_view(stacked=False)
+    session._lock_view(view)
+    try:
+        session._capture_layer = "rings"
+        drive.reset_rest()
+        at_view = drive.wait()
+        session._observe_mode()
+        session.align._captured_at = session.align.moves
+        try:
+            frame = session.align.capture("rings", count=2, timeout=.48, direct=True, quick=True)
+        except CaptureError as exc:
+            # A healthy stopped OPS solution is still required by resolve_ring.
+            session.event(dict(type="ring_reobserve_skipped", reason=str(exc)))
+            return drive.wait()
+        session._verified()
+        origin = drive.wait()
+        if distance(origin, at_view) > .002 or abs(displacement(at_view, origin)[2]) > .35:
+            raise MotionError("复拍期间车位移动，禁止抓放")
+        if session._direct:
+            fit = register(session._direct, session.stage, frame.points, stacked=False, image_order=True)
+            check_envelope(session.nominal, fit.true_pose)
+            checked_path(drive.field, fit.true_pose, fit.true_pose)
+            if distance(origin, fit.true_pose) > .015 or abs(displacement(origin, fit.true_pose)[2]) > 3.5:
+                raise MotionError("复拍与停稳 OPS 不一致，禁止抓放")
+            pixels = fit.ground
+        else:
+            pixels = check_ring_geometry(frame.points)
+        fresh = {}
+        residuals = []
+        for i, old in session.ring_targets.items():
+            anchor = old.image_origin if old.image_origin is not None else session._ring_origin
+            expected = transformed_uv(arm.poses, session.stage, i, session.nominal, old.uv,
+                                      displacement(anchor, origin))
+            residuals.append(math.dist(expected,pixels[i-1])/old.model.ppm)
+            new = RingTarget(arm.poses, i, old.stacked, pixels, ground_plane=True)
+            new.image_origin = origin
+            new.source = "补行程地面复拍"
+            fresh[i] = new
+        if max(residuals) > 18.:
+            raise MotionError("复拍环号或位移异常，禁止使用不一致的像素")
+        session.ring_targets = fresh
+        session.event(dict(type="ring_reobserve", frames=len(frame.stamps),
+                           residuals_mm=residuals, anchor=pose_mm(origin)))
+        return origin
+    finally:
+        session._release(static=True)

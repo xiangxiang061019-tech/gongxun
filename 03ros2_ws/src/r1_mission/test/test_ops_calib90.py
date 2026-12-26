@@ -373,7 +373,7 @@ def test_align_only_eight_stations_force_rough_departure(r1_tour, tmp_path, monk
     assert [p["stage"] for p in t.legs]==list(STAGES)
     events = json.loads(t.report.read_text(encoding="utf-8"))["station_events"]
     assert any(e.get("action")=="离站直行回发车窗口" and e["stage"]=="ROUGH_1" for e in events)
-    assert history and all((z,live,x)==(travel,149.98 if travel==150. else travel,0.)
+    assert history and all((z,live,x)==(travel,149.98 if travel==150. else travel,2.)
                            for z,live,x in history)
     assert all(op==2 or (op,axis)==(20,2) for op,axis,_ in t.wire)
     p = n._workcell_poses
@@ -400,7 +400,7 @@ def test_z_feedback_target_and_floor(tmp_path,monkeypatch,floor,target,live,ok):
     b.p.limits["z"].update(max_limit=150.,safe=70.)
     b.p.auto_safe_z = floor
     b.axes["0"].update(pos=live,target=target)
-    b.axes["1"].update(pos=0.,target=0.)
+    b.axes["1"].update(pos=2.,target=2.)  # Already parked at the L92 buffer
     assert ring_z_ready(b.p,live,target) is ok
     s._lock_view({k:b.axes[str(i)]["target"] for i,k in enumerate("zxr")})
     s._ring_lock = True
@@ -428,7 +428,7 @@ def test_z_lift_when_view_below_floor(tmp_path,monkeypatch,floor,park):
     b.axes["0"].update(pos=100.,target=100.)
     b.axes["1"].update(pos=22.,target=22.)
     assert b.arm.park_for_ring_shift()["z"]==park
-    assert b.timeline[:2]==[("arm",2,0,round(park*100)),("arm",2,1,0)]
+    assert b.timeline[:2]==[("arm",2,0,round(park*100)),("arm",2,1,200)]
 
 
 def stopped_diag():

@@ -258,7 +258,7 @@ def guard_rig():
 def test_before_xr_requires_visible_same_target(why):
     h = guard_rig()
     h.s.samples = [(0., dict(lost=frame(1., stamp=21),
-                    drift=frame(1., row(h.u+14.01, h.v), stamp=21),
+                    drift=frame(1., row(h.u+20.01, h.v), stamp=21),
                     clock=frame(.89, row(h.u, h.v), stamp=21),
                     ros=frame(1., row(h.u,h.v), stamp=19),
                     stale=frame(.63, row(h.u,h.v), stamp=21),
@@ -291,7 +291,7 @@ def test_after_xr_never_confuses_old_or_malformed_images_with_occlusion(bad):
     h = guard_rig()
     h.check.before_move()
     h.s.t = 2.
-    images = dict(moved=frame(2., row(h.jaw[0]+28.001,h.jaw[1]), stamp=22),
+    images = dict(moved=frame(2., row(h.jaw[0]+85.001,h.jaw[1]), stamp=22),
                   old_uv=frame(2., row(h.u,h.v), stamp=22), unavailable=[],
                   stale=frame(1.65, stamp=22), too_early=frame(1.849, stamp=22),
                   future=frame(3., stamp=22), same_ros=frame(2., stamp=20),

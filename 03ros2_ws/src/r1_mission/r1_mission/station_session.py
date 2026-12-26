@@ -57,6 +57,7 @@ class StationSession:
         self.ring_targets = {}
         self._direct = self._direct_origin = self.next_leg = None
         self._calibrating_camera = False
+        self._capture_layer = None
         self._recentering = False
         self.local_bench = False
         self.recover_view = None
@@ -143,13 +144,13 @@ class StationSession:
         if self._calibrating_camera or (self._direct and not self._ring_lock):
             self.arm.require_shift_gripper()
         if self._ring_lock:
-            self.arm.require_shift_gripper()
+            self.arm.require_shift_gripper(moving_check=moving)
             try:
                 target_z = number(axes["z"][1].get("target"), "Z 目标")
             except (TypeError, ValueError, OverflowError) as exc:
                 raise MotionError("直行补行程 Z 目标无效，已停机") from exc
             if (not ring_z_ready(self.arm.poses, axes["z"][0], target_z)
-                    or abs(axes["x"][0]) > 1. or
+                    or not -.5 <= axes["x"][0] <= 4. or
                     any(info["state_name"] != "READY" or info.get("moving") is not False
                         or info.get("home_active") or info.get("arrived") is False
                         for _, info in axes.values())):
@@ -181,10 +182,12 @@ class StationSession:
             if abs(target-expected) > 1e-7:
                 raise MotionError(f"{name}目标改变 {arm_detail(k, info, self._lock)}")
             delta = abs(pos-lock)
-            if delta > 2.+1e-9:
+            if delta > (2.5 if self._ring_lock and k == "x" else 2.)+1e-9:
                 raise MotionError(f"{name}偏离观测位 {arm_detail(k, info, self._lock, 2.)}")
             pull = info.get("moving") or info["state_name"] == "MOVING"
-            tol = 1. if self._ring_lock and k == "x" else (.50 if k == "r" else .80)
+            tol = (.50 if k == "r" else .80) if (self._calibrating_camera or self.motion.calibrating) else 1.5
+            if self._ring_lock and k == "x":
+                tol = 2.5 if pos <= 2. else 2.
             if moving and (self._calibrating_camera or self._direct) and (pull or delta > tol+1e-9):
                 raise MotionError(f"{name}移动中失去观测锁定 {arm_detail(k, info, self._lock, tol)}")
             if pull:
@@ -239,8 +242,14 @@ class StationSession:
                 (live.get("hand_eye_reference") or {}) != poses.hand_eye_reference or
                 live.get("auto_safe_z") != poses.auto_safe_z or
                 live.get("assist_margin_mm", 2.) != poses.assist_margin_mm or
+                not self._same_trim(live, poses) or
                 any(live.get(k) != z for k, z in poses.work_z.items())):
             raise CalibrationError("手眼、余量或工作高度已变更，禁止补行程及抓放")
+
+    @staticmethod
+    def _same_trim(live, poses):
+        from .speed_accuracy import trims
+        return trims(live.get("ring_trim", {})) == trims(getattr(poses, "ring_trim", {}))
 
     def _mode(self, name):
         ok, reason = self.vision(name, True)
@@ -250,7 +259,7 @@ class StationSession:
     def _observe_mode(self):
         if self.layer != "qr":
             self._mode({"rings": "ring_station", "stacking": "ring_stacking",
-                        "turntable": "turntable"}[self.layer])
+                        "turntable": "turntable"}[self._capture_layer or self.layer])
 
     def _lock_view(self, pose):
         # A skipped near-zero move retains its actual command echo. Pin that
@@ -266,6 +275,7 @@ class StationSession:
         self._lock = pose
 
     def _enter(self, *, calibration=False):
+        self.motion.calibrating = self._calibrating_camera or (calibration and not self._direct)
         self.wait_arm()
         pose = self.motion.wait()
         self._check_saved()
@@ -280,12 +290,23 @@ class StationSession:
         self._lock_view(self.view)
         self.motion.reset_rest()
         self.motion.wait()
-        self._observe_mode()
+        if self._capture_layer == "rings" and self.layer == "stacking":
+            ok, why = self.vision("ring_station", True)
+            if not ok:
+                self.event(dict(type="outer_fallback", reason=str(why)))
+                from .camera_ops_extrinsic import principal_point
+                principal_point(self._direct, self.arm.poses.hand_eye_scan)
+                self._capture_layer = "stacking"
+                self._observe_mode()
+        else:
+            self._observe_mode()
         if not calibration:
             self.enable()
             self.motion.deadline = self.motion.now()+13.
             dx, dy = self.store.offset(self.stage)
             pose = self.motion.wait()
+            if self.stage in RAW and self.align.raw_lock is not None:
+                return  # try the settled view before any yaw or lane preset
             if self.stage in RAW or self.layer == "qr":
                 if abs(wrap(pose.yaw-self.nominal.yaw)) > math.radians(.4):
                     pose = self.align.go(pose._replace(yaw=self.nominal.yaw), "OPS 锁定车道航向", exact=True)
@@ -304,6 +325,8 @@ class StationSession:
                     self.event(dict(type="offset_skipped", reason="已偏离进站点，先静态观测"))
 
     def _release(self, *, static=False):
+        self._capture_layer = None
+        self.motion.calibrating = False
         if not static:
             self.motion.stop()
         self.motion.deadline = math.inf
@@ -332,6 +355,13 @@ class StationSession:
             if active(getattr(self.arm, "poses", {})) is not None:
                 raise CalibrationError("看图直抓模式在运行期间改变，请重新开始")
         mapping = self.store.load(self.layer, self.view)
+        self.align.raw_lock = None
+        poses = getattr(self.arm, "poses", None)
+        if (self.stage in RAW and not self.align_only and getattr(poses, "quick_raw_lock", False)
+                and poses.below_grab.enabled and poses.hand_eye_scan):
+            from .below_grab import prepare_below, reachable_lower_window
+            solver = prepare_below(poses, require_3d=True)
+            self.align.raw_lock = lambda frame: reachable_lower_window(solver, frame)
         try:
             self._enter()
             begin = self.motion.now()
@@ -425,6 +455,7 @@ class StationSession:
             args = self.stage, self.motion.field, self.nominal, self._ring_origin
             for attempt in range(3):
                 self._check_saved()
+                self.motion.reset_rest()
                 start = self.motion.wait(before_move=True)
                 if ring is not None:
                     # Re-evaluate after arm parking. A sub-mm OPS shortfall
@@ -434,7 +465,7 @@ class StationSession:
                     step = hit["step_mm"]
                     if not step:
                         return start, bool(attempt)
-                    if attempt and abs(step) > 4.:
+                    if attempt and abs(step) > 10.:
                         raise MotionError("补行程实测偏差过大，停止作业")
                 else:
                     # Recompute after parking from a fresh, stationary OPS fix.
@@ -448,6 +479,7 @@ class StationSession:
                     raise MotionError("纯直行无法回到发车窗口，禁止横移")
                 safe_target(self.motion.field, start, goal, exact=True)
                 self.motion.move_forward(step, fine=bool(attempt))
+                self.motion.reset_rest()
                 end = self.motion.wait()
                 self._limit(end)
                 self.event(dict(type="ring_shift", reason=reason, forward_mm=step,
@@ -466,10 +498,12 @@ class StationSession:
         if self._ring_origin is None:
             return dict(ring.direct_hit(), ring_id=idx, stacked=ring.stacked)
         self._check_saved()
+        self.motion.reset_rest()
         actual = self.motion.wait()
         args = self.stage, self.motion.field, self.nominal, self._ring_origin
         hit = ring.plan(*args, actual)
         if hit["step_mm"]:
+            before_shift = actual
             self._park_z = None
             self._transferring = True
             try:
@@ -478,6 +512,11 @@ class StationSession:
                 self._transferring = False
                 self._park_z = None
             self._check_saved()
+            if (moved and getattr(self.arm.poses, "ring_shift_reobserve", True)
+                    and abs(displacement(before_shift, actual)[0]) >= 15.-1.e-8):
+                actual = camera_station.reobserve(self, actual)
+                ring = self.ring_targets[idx]
+                self._check_saved()
             # Never issue an arm command using the planned endpoint. If the
             # post-park fix was already direct, no move or trim is needed.
             hit = ring.plan(*args, actual, measured_only=moved)
@@ -519,7 +558,7 @@ class StationSession:
             self._lock_view(view_pose(self._poses(), "travel"))
             try:
                 self.motion.reset_rest()
-                self.motion.deadline = self.motion.now()+7.
+                self.motion.deadline = self.motion.now()+18.
                 self._recentering = True
                 try:
                     self.align.recenter(self.nominal)

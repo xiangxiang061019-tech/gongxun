@@ -62,6 +62,10 @@ def rig(tmp_path, monkeypatch):
             speeds.append(req.speed)
             n._guard_tray()
         calls.append((req.op, req.axis, req.target_cmm))
+        if req.op == 20 and req.axis in (0, 2):
+            cal = n.lower_status["gripper_cal"]
+            raw = ((cal.get("open_raw") or 1809) if req.axis == 2 else (cal.get("closed_raw") or 2726))
+            n.lower_status["gripper"].update(pos=raw, moving=False, speed=0, rx_mono=time.monotonic())
         if req.op in (21,22):
             n.lower_status["gripper_cal"].update(active=req.op==21,torque_enabled=req.op==22,rx_mono=time.monotonic())
         if req.op == 2:
@@ -75,6 +79,7 @@ def rig(tmp_path, monkeypatch):
     def streaming():
         if calls and calls[-1][0] in (9, 20):
             refresh()
+            n.lower_status["gripper"]["rx_mono"] = n._mission_rx
         return read_status()
     n._read_servo_status = streaming
     n._call_service = svc

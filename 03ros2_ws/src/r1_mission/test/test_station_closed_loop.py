@@ -133,7 +133,8 @@ class Rig:
 
     def command(self, _, values):
         if any(values):
-            assert self.arm_pose in (view_pose(VIEWS, self.layer), view_pose(VIEWS, "travel"))
+            travel = view_pose(VIEWS, "travel")
+            assert self.arm_pose in (view_pose(VIEWS, self.layer), travel, dict(travel,x=2.))
         self.vel_out = values
         self.commands.append((self.time+self.delay, values))
 

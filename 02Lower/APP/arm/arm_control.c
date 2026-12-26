@@ -346,18 +346,59 @@ static osMessageQueueId_t arm_cmd_q[ARM_AXIS_COUNT];
 static volatile uint32_t arm_cmd_dropped;
 static osMessageQueueId_t arm_multi_q;  /* 多轴命令队列：链路任务投递，armTask 消费 */
 
-/* Only the measured Z may straddle the threshold. */
-#define Z_ROTATE_READBACK_MM 1.0f
+/* Both configuration fields are in hundredths of a mm. Compare the
+ * signed encoder displacement by cross-multiplication. A rounded mm
+ * reading can otherwise round a sub-threshold count UP to the floor,
+ * or round a count that is exactly on the floor DOWN. */
+static uint8_t z_encoder_at_rotation_height(int32_t ticks)
+{
+    const int64_t z = (int64_t)ticks - g[ARM_AXIS_Z].zero_raw;
+    if (z < INT32_MIN || z > INT32_MAX) return 0U;
+    const int32_t pitch_cmm = (int32_t)roundf(g_mpr[ARM_AXIS_Z] * 100.f);
+    const int32_t floor_cmm = (int32_t)roundf(g_r_safe_z_mm * 100.f);
+    return pitch_cmm > 0 && z * g_cfg[ARM_AXIS_Z].dir_sign * pitch_cmm >=
+                            (int64_t)floor_cmm * (int32_t)ARM_TENTHS_PER_REV;
+}
 
+/* Never borrow the FD arrival or linear travel tolerances. The cached
+ * count must pass independently. Accept a lower floating display only
+ * when it exactly reproduces that same, already verified encoder count. */
 static uint8_t arm_z_safe_for_rotate(void)
 {
-    if (g[ARM_AXIS_Z].homed == 0U)
-        return 0U;
-    if (g[ARM_AXIS_Z].pos_mm < g_r_safe_z_mm - Z_ROTATE_READBACK_MM)
-        return 0U;
-    if (g[ARM_AXIS_Z].target_mm < g_r_safe_z_mm)
-        return 0U;
+    const arm_axis_rt_t *z = &g[ARM_AXIS_Z];
+    if (!z->homed || !(z->target_mm >= g_r_safe_z_mm) ||
+        !z_encoder_at_rotation_height(z->pos_tenths)) return 0U;
+    return z->pos_mm >= g_r_safe_z_mm ||
+           z->pos_mm == arm_tenths_to_mm(ARM_AXIS_Z,z->pos_tenths - z->zero_raw);
+}
+
+static uint8_t arm_can_start_r(void)
+{
+    int32_t ticks;
+    uint32_t age;
+    if (!arm_z_safe_for_rotate()) return 0U;
+    /* Reject a new low reading even before the READY cache refresh.
+     * An absent/stale sample cannot drive the motor: profile_move()
+     * waits for one, manual_r_height_ok() aborts before transmission. */
+    if (motor_bus_x42s_get_position(ARM_Z_MOTOR_ADDR, &ticks, &age) && age <= 400U)
+        return z_encoder_at_rotation_height(ticks);
     return 1U;
+}
+
+/* Manual modes do not enter profile_move(). Recheck the latest Z
+ * reply before sending a jog or velocity update and while it is active. */
+static uint8_t manual_r_height_ok(void)
+{
+    int32_t ticks;
+    uint32_t age;
+    if (!arm_z_safe_for_rotate()) return 0U;
+    if (!motor_bus_x42s_get_position(ARM_Z_MOTOR_ADDR, &ticks, &age) || age > 400U) {
+        (void)motor_bus_x42s_request_position(ARM_Z_MOTOR_ADDR);
+        return 0U;
+    }
+    if (age >= 80U && g[ARM_AXIS_Z].state == ARM_STATE_READY)
+        (void)motor_bus_x42s_request_position(ARM_Z_MOTOR_ADDR);
+    return z_encoder_at_rotation_height(ticks);
 }
 
 static uint8_t arm_r_is_rotating(void)
@@ -399,7 +440,7 @@ static void arm_run_multi(const arm_multi_cmd_t *cmd)
     }
     if (safety_is_estop() || r_stop_pending || motor_bus_chassis_moving()) return;
     if (has_r != 0U &&
-        (arm_z_safe_for_rotate() == 0U ||
+        (arm_can_start_r() == 0U ||
          (has_z != 0U && z_target_mm < g_r_safe_z_mm)))
     {
         g[ARM_AXIS_R].last_reject = ARM_REJECT_Z_LOW;
@@ -441,10 +482,10 @@ enum { FD_IDLE, FD_START, FD_ACK, FD_WAIT, R_STREAM };
 #define FD_FRESH_MS       120U
 #define FD_STALE_MS       800U
 #define FD_DWELL_GAP_MS    45U /* a missed sample is not evidence of stillness */
-#define FD_DWELL_MS        60U
-#define R_DWELL_MS        100U
-#define R_QUIET_DEG       .12f
-#define PROFILE_LIMIT_TOL 1.0f
+#define FD_DWELL_MS        35U
+#define R_DWELL_MS         50U
+#define R_QUIET_DEG       .25f
+#define PROFILE_LIMIT_TOL 1.5f /* linear feedback only, never a command allowance */
 
 typedef struct {
     uint8_t phase, owned, still, bad_status, mf;
@@ -528,37 +569,13 @@ static int32_t profile_goal_ticks(uint8_t axis, float goal)
  * Never increase a requested acceleration. Keep HOME, FE and jog separate. */
 static void linear_ramp(float d, float *v, float *a)
 {
-    if (d <= 0.f || *v <= 0.f || *a <= 0.f) return;
-    const float peak = sqrtf(d*(*a));
-    const float t = fminf(*v,peak)/(*a);
-    const float period = 1.f/ARM_R_ZVD_FN_HZ;
-    const uint8_t cruise = *v < peak;
-    float ratio = t < .48f ? .75f : .88f;
-    float fraction = t < .48f ? .85f : .95f;
-    if (!cruise && t > .86f*period && t < 1.15f*period) {
-        /* Already near the first ramp notch. Avoid pushing both edges
-         * out of the stop band together on short triangular moves. */
-        ratio = .92f;
-        fraction = .89f;
-    } else if (cruise && t < .90f*period) {
-        /* A speed-limited trapezoid can spread each edge over one
-         * modal cycle. Limit the change on very fast ramps. */
-        ratio = fminf(ratio,fmaxf(.55f,t/fminf(period,t+.11f)));
-    } else if (cruise && t >= .60f) {
-        fraction = .81f;
-    }
-    float acc = *a*ratio;
-    float vel = fminf(*v,fraction*sqrtf(d*acc));
-    const float old_time = t+d/fminf(*v,peak);
-    if (vel/acc+d/vel > old_time+.15f) {
-        /* Bound added time for long moves or custom slow limits.
-         * At unchanged speed the extra cruise+ramp time is <= 110 ms,
-         * including the transition to a triangle (before quantizing). */
-        acc = *a*t/(t+.11f);
-        vel = *v;
-    }
-    *a = acc;
-    *v = vel;
+    /* Native FD already makes short moves triangular. Do not add a low
+     * cruise plateau. Ease only the acceleration, continuously reaching
+     * the requested ramp at 20 mm. Leave slow precision requests alone. */
+    if (d <= 0.f || d >= 20.f || *v <= 0.f || *a <= 40.f) return;
+    const float x = d * .05f;
+    const float blend = x*x*(3.f-2.f*x);
+    *a = 40.f + (*a-40.f)*(.76f+.24f*blend);
 }
 
 static void profile_send(uint8_t axis, uint32_t now_ms, float d)
@@ -567,32 +584,31 @@ static void profile_send(uint8_t axis, uint32_t now_ms, float d)
     arm_profile_t *p = &profiles[axis];
     const float pitch = g_mpr[axis];
     const uint8_t trim = axis == ARM_AXIS_R && p->phase == R_STREAM;
-    /* Trim only outside the deadband. Use the existing 10 RPM/s hardware
-     * ramp floor (20 load deg/s² at nominal pitch) for sub-degree locks. */
-    /* The reserved final 0.6 deg at a limit is intentional travel. Keep
-     * its soft FD distinct from a small unplanned residual correction. */
+    /* Preserve the reserved final 0.6 degree FD at each R limit.
+     * The request still wins over both of the trim presets. */
     const uint8_t edge = trim && !rs.replanning && p->goal == r->target_mm &&
                          rs.curve.goal != r->target_mm;
-    const uint8_t fine_lock = d <= .30f || (d <= 1.f && !edge);
-    const float lock_speed = d <= .30f ? .4f : fine_lock ? 1.2f : edge ? 5.4f : 4.f;
-    float v_limit = fminf(r->move_speed_mm_s,axis == ARM_AXIS_Z ? 550.0f :
-                         axis == ARM_AXIS_X ? 320.0f : trim ? lock_speed : 18.f);
-    float a_limit = fminf(r->move_accel_mm_s2,axis == ARM_AXIS_Z ? 1200.0f :
-                         axis == ARM_AXIS_X ? 800.0f : trim ? (fine_lock ? 20.f : edge ? 48.f : 32.f) : 72.f);
+    const float lock_speed = d <= .30f ? 3.0f : 6.0f;
+    float v_limit = fminf(r->move_speed_mm_s,axis == ARM_AXIS_Z ? 600.0f :
+                         axis == ARM_AXIS_X ? 360.0f : trim ? lock_speed : 18.f);
+    float a_limit = fminf(r->move_accel_mm_s2,axis == ARM_AXIS_Z ? 1500.0f :
+                         axis == ARM_AXIS_X ? 800.0f : trim ? (edge ? 48.f : 40.f) : 72.f);
     if (axis != ARM_AXIS_R) linear_ramp(d,&v_limit,&a_limit);
     const int64_t raw = (int64_t)r->zero_raw + profile_goal_ticks(axis, r->target_mm);
     if (raw < INT32_MIN || raw > INT32_MAX) {
         profile_fault(axis, ARM_FAULT_LIMIT);
         return;
     }
-    if (r->move_speed_mm_s <= 0.0f || r->move_accel_mm_s2 <= 0.0f) {
+    /* Quantize down, never silently raise a request to a wire minimum.
+     * Zero denotes an invalid speed/ramp for the position mailbox. */
+    const float speed = v_limit * 600.0f / pitch;
+    const float accel = a_limit * 60.0f / pitch;
+    if (!(speed >= 1.f && accel >= 1.f)) {
         profile_motor_fault(axis, ARM_PROFILE_BAD_PARAM);
         return;
     }
-    const float speed = v_limit * 600.0f / pitch;
-    const float accel = a_limit * 60.0f / pitch;
-    const uint16_t rpm_x10 = (uint16_t)fmaxf(1.0f, fminf(speed, MOTOR_BUS_X42S_MAX_RPM * 10.0f));
-    const uint16_t acc_rpm_s = (uint16_t)fmaxf(10.0f, accel);
+    const uint16_t rpm_x10 = (uint16_t)fminf(speed, MOTOR_BUS_X42S_MAX_RPM * 10.0f);
+    const uint16_t acc_rpm_s = (uint16_t)fminf(65535.f,accel);
     if (motor_bus_arm_lock(g_cfg[axis].addr, (int32_t)raw, rpm_x10, acc_rpm_s) != HAL_OK) {
         profile_motor_fault(axis, ARM_PROFILE_LOCK_FAIL);
         return;
@@ -604,11 +620,27 @@ static void profile_send(uint8_t axis, uint32_t now_ms, float d)
     const float seconds = d <= v*v/a ? 2.0f*sqrtf(d/a) : d/v + v/a;
     const uint32_t timeout = (uint32_t)ceilf(2000.0f * seconds + 4000.0f);
     r->deadline_ms = now_ms + (timeout > ARM_MOVE_TIMEOUT_MS ? timeout : ARM_MOVE_TIMEOUT_MS);
-    /* A very slow FD can cross the dwell window before finishing. */
-    p->settle_ms = axis == ARM_AXIS_R ? (uint32_t)ceilf(1000.f*seconds) : 0U;
+    /* A slow X/Z FD can traverse less than the encoder spread in 35 ms.
+     * Gate fallback dwell on travel time, as for R. A genuine X/Z bit 1
+     * and subsequent in-band position still use the fast path. */
+    p->settle_ms = (uint32_t)ceilf(1000.f*seconds);
     p->goal = r->target_mm;
     p->phase = FD_ACK;
     r->move_issued = 1U;
+}
+
+/* Select a bounded jerk interval, not an extra wait. Ease short
+ * acceleration-limited strokes. A low speed request can collapse
+ * the ramp before reaching peak acceleration. */
+static float r_jerk_window(float d, float v, float a)
+{
+    const float ramp = sqrtf(d/a);
+    const float short_edge = .11f + fmaxf(0.f,.36f-ramp);
+    /* Lower requested accelerations leave time to soften the jerk
+     * transitions. Keep the fast 900 deg/s^2 stroke at 110 ms. */
+    const float gentle = .11f+.08f*fminf(1.f,(900.f-a)/360.f);
+    const float desired = fmaxf(gentle,fmaxf(short_edge,.16f*ramp));
+    return fminf(.22f,fmaxf(.08f,fminf(desired,v/a)));
 }
 
 static void r_plan(uint32_t now_ms)
@@ -620,10 +652,11 @@ static void r_plan(uint32_t now_ms)
     memset(&rs, 0, sizeof(rs));
     /* Plan at a realizable wire speed. Clipping a non-integral cruise
      * only when transmitting it would accumulate a distance deficit. */
-    const float requested = fminf(r->move_speed_mm_s,360.f);
+    const float requested = fminf(r->move_speed_mm_s,450.0f);
     const float wire_cap = fminf(MOTOR_BUS_X42S_MAX_RPM*10.f,floorf(requested*600.f/pitch));
     rs.v_max = wire_cap*pitch/600.f;
-    rs.a_max = fminf(r->move_accel_mm_s2, 540.0f);
+    const float requested_accel = fminf(r->move_accel_mm_s2,900.0f);
+    rs.a_max = fminf(65535.f,floorf(requested_accel*60.f/pitch))*pitch/60.f;
     if (!(rs.v_max > 0.0f && rs.a_max > 0.0f)) {
         profile_motor_fault(ARM_AXIS_R, ARM_PROFILE_BAD_PARAM);
         return;
@@ -633,21 +666,12 @@ static void r_plan(uint32_t now_ms)
         profile_fault(ARM_AXIS_R, ARM_FAULT_LIMIT);
         return;
     }
-    /* Scale the jerk interval with available acceleration time. A short
-     * move can collapse the flat segments in the analytic planner. */
-    /* A speed-limited ramp need not use the full long-stroke interval.
-     * Keep a full 3 Hz period available when distance permits. */
-    float window = fmaxf(.34f, .30f*rs.v_max/rs.a_max);
-    float u = fminf(.48f, fmaxf(.18f, fminf(window, .50f*sqrtf(d/rs.a_max))));
+    const float u = r_jerk_window(d,rs.v_max,rs.a_max);
     /* Leave the last fraction of a degree to closed-loop position mode
      * at a hard travel boundary. The target itself is never relaxed. */
     float stop = r->target_mm;
     if (stop > r->pos_mm) stop = fminf(stop, g_max_mm[ARM_AXIS_R]-.6f);
     else stop = fmaxf(stop, g_cfg[ARM_AXIS_R].min_mm+.6f);
-    /* The boundary always budgets a second, native position ramp. Avoid
-     * stretching an already speed-limited S curve past the RK deadline. */
-    if (stop != r->target_mm)
-        u = fminf(u,fmaxf(.18f,rs.v_max/rs.a_max));
     if (!arm_scurve_plan(&rs.curve, r->pos_mm, stop,
                          rs.v_max, rs.a_max, rs.a_max/u) ||
         !arm_shaper_init(&rs.shaper,&rs.curve)) {
@@ -696,7 +720,8 @@ static void r_stream(uint32_t now_ms, uint32_t sample_ms, uint8_t fresh,
             if (ack == HAL_BUSY) {
                 /* Only reached with a free mailbox after a lost ACK. */
                 if ((int32_t)(now_ms-rs.next) >= 0) {
-                    if (motor_bus_r_feed(0,10U) == HAL_ERROR)
+                    const float max_ramp = roundf(rs.a_max*60.f/g_mpr[ARM_AXIS_R]);
+                    if (motor_bus_r_feed(0,(uint16_t)fminf(10.f,max_ramp)) == HAL_ERROR)
                         profile_motor_fault(ARM_AXIS_R,ARM_PROFILE_LOCK_FAIL);
                     else rs.next = now_ms+R_SAMPLE_MS;
                 }
@@ -768,7 +793,7 @@ static void r_stream(uint32_t now_ms, uint32_t sample_ms, uint8_t fresh,
     const uint8_t terminal = t+R_LOOKAHEAD_S >= rs.shaper.total;
     if (terminal) speed = 0.f;
     const float pitch = g_mpr[ARM_AXIS_R];
-    /* 0.1 RPM wire resolution, with headroom for the drive's linear slew. */
+    /* Velocity and the drive ramp are both capped on the wire. */
     float cap = fminf(MOTOR_BUS_X42S_MAX_RPM*10.f, roundf(rs.v_max*600.f/pitch));
     /* Carry at most half a wire count through the main stroke. Discard
      * it near zero and at saturation, never dither the stationary drive. */
@@ -776,7 +801,7 @@ static void r_stream(uint32_t now_ms, uint32_t sample_ms, uint8_t fresh,
     if (demand < 10.f || demand > cap-1.f) rs.roundoff = 0.f;
     int16_t rpm = (int16_t)fminf(cap, floorf(demand+rs.roundoff+.5f));
     const float remainder = rs.roundoff + (demand-(float)rpm);
-    uint16_t ramp = (uint16_t)fminf(65535.f, fmaxf(10.f, rs.a_max*1.1f*60.f/pitch+.5f));
+    uint16_t ramp = (uint16_t)roundf(rs.a_max*60.f/pitch);
     if (dir*g_cfg[ARM_AXIS_R].dir_sign < 0) rpm = (int16_t)-rpm;
     /* Slew from the last setpoint over one 20 ms interval, instead of
      * applying the maximum slope to every small step (0.1 RPM / .02 s). */
@@ -786,7 +811,8 @@ static void r_stream(uint32_t now_ms, uint32_t sample_ms, uint8_t fresh,
     const int32_t delta_ramp = ((int32_t)rpm-rs.previous)*5 + rs.slew_left;
     uint32_t command = (uint32_t)(delta_ramp < 0 ? -delta_ramp : delta_ramp);
     int16_t left = command > ramp ? (int16_t)fminf(100.f,(float)(command-ramp)) : 0;
-    if (command < ramp) ramp = command < 10U ? 10U : (uint16_t)command;
+    if (command < 10U) command = 10U;
+    if (command < ramp) ramp = (uint16_t)command;
     HAL_StatusTypeDef status = motor_bus_r_feed(rpm, ramp);
     if (status == HAL_ERROR) profile_motor_fault(ARM_AXIS_R, ARM_PROFILE_LOCK_FAIL);
     if (status == HAL_OK) {
@@ -803,9 +829,8 @@ static void r_stream(uint32_t now_ms, uint32_t sample_ms, uint8_t fresh,
 static uint8_t profile_settled(uint8_t axis, int32_t pos, uint32_t sample_ms, float error)
 {
     arm_profile_t *p = &profiles[axis];
-    /* Acknowledgement proves receipt, not motion. The fallback for a
-     * silent R arrival bit must not accept a failed 0.12..0.30 deg lock. */
-    if (p->phase != R_STREAM && error > (axis == ARM_AXIS_R ? R_QUIET_DEG : .30f)) {
+    /* Arrival without bit 1 needs both a stable window and a small error. */
+    if (p->phase != R_STREAM && error > (axis == ARM_AXIS_R ? R_QUIET_DEG : .40f)) {
         p->still = 0U;
         return 0U;
     }
@@ -859,9 +884,7 @@ static void profile_move(uint8_t axis, uint32_t now_ms)
         }
         if (z_age >= 80U && g[ARM_AXIS_Z].state == ARM_STATE_READY)
             (void)motor_bus_x42s_request_position(ARM_Z_MOTOR_ADDR);
-        int64_t z = (int64_t)z_ticks - g[ARM_AXIS_Z].zero_raw;
-        if (z < INT32_MIN || z > INT32_MAX ||
-            arm_tenths_to_mm(ARM_AXIS_Z, (int32_t)z) < g_r_safe_z_mm - Z_ROTATE_READBACK_MM) safe = 0U;
+        if (!z_encoder_at_rotation_height(z_ticks)) safe = 0U;
     }
     if (!safe || safety_is_estop() || motor_bus_chassis_moving() || (r_stop_pending & (1U<<axis))) {
         if (!safe) r->last_reject = ARM_REJECT_Z_LOW;
@@ -984,7 +1007,7 @@ static void profile_move(uint8_t axis, uint32_t now_ms)
             if ((int32_t)(sample_ms-p->settle_ms) < 0 ||
                 (int32_t)(status_ms-p->settle_ms) < 0 ||
                 !profile_settled(axis,pos,sample_ms,error)) return;
-        } else if ((mf & 0x02U) && error <= .35f) {
+        } else if ((mf & 0x02U) && error <= .45f) {
             if (!p->arrived_seen) {
                 p->arrived_seen = 1U;
                 p->arrived_ms = status_ms;
@@ -2001,6 +2024,12 @@ static void arm_poll_axis(uint8_t axis, uint32_t now_ms)
         break;
 
     case ARM_STATE_JOG:
+        if (axis == ARM_AXIS_R && !manual_r_height_ok()) {
+            g[axis].last_reject = ARM_REJECT_Z_LOW;
+            g[axis].jog_started = 0U;
+            profile_fault(axis, ARM_FAULT_ABORTED);
+            break;
+        }
         if (g[axis].jog_started == 0U)
         {
             int32_t delta = g[axis].jog_delta;
@@ -2046,10 +2075,13 @@ static void arm_poll_axis(uint8_t axis, uint32_t now_ms)
                 g[axis].pos_mm = arm_tenths_to_mm(axis, live_pos - g[axis].zero_raw);
             }
         }
-        if (axis == ARM_AXIS_R && arm_z_safe_for_rotate() == 0U)
+        if (axis == ARM_AXIS_R && !manual_r_height_ok())
         {
-            g[axis].vel_target_mm_s = 0.0f;
+            g[axis].vel_target_mm_s = g[axis].vel_applied_mm_s = 0.0f;
+            g[axis].vel_last_rpm_x10 = 0;
             g[axis].last_reject = ARM_REJECT_Z_LOW;
+            profile_fault(axis, ARM_FAULT_ABORTED);
+            break;
         }
         if ((int32_t)(now_ms - g[axis].vel_expire_ms) >= 0)
             g[axis].vel_target_mm_s = 0.0f;
@@ -2230,7 +2262,7 @@ static void arm_execute(uint8_t op, uint8_t axis, int32_t target_0p01mm)
             mm = g_cfg[axis].min_mm;
         if (mm > g_max_mm[axis])
             mm = g_max_mm[axis];
-        if (axis == ARM_AXIS_R && arm_z_safe_for_rotate() == 0U)
+        if (axis == ARM_AXIS_R && arm_can_start_r() == 0U)
         {
             g[axis].last_reject = ARM_REJECT_Z_LOW;
             break;
@@ -2367,7 +2399,7 @@ static void arm_execute(uint8_t op, uint8_t axis, int32_t target_0p01mm)
         else if (dest_mm > g_max_mm[axis])
             delta = (int32_t)((g_max_mm[axis] - g[axis].pos_mm) * 100.0f);
         dest_mm = g[axis].pos_mm + (float)delta / 100.0f;
-        if (axis == ARM_AXIS_R && arm_z_safe_for_rotate() == 0U)
+        if (axis == ARM_AXIS_R && arm_can_start_r() == 0U)
         {
             g[axis].last_reject = ARM_REJECT_Z_LOW;
             break;
@@ -2425,7 +2457,7 @@ static void arm_execute(uint8_t op, uint8_t axis, int32_t target_0p01mm)
             vel = max_v;
         if (vel < -max_v)
             vel = -max_v;
-        if (axis == ARM_AXIS_R && arm_z_safe_for_rotate() == 0U)
+        if (axis == ARM_AXIS_R && arm_can_start_r() == 0U)
         {
             g[axis].last_reject = ARM_REJECT_Z_LOW;
             if (g[axis].state == ARM_STATE_VEL)

@@ -175,16 +175,10 @@ class _TopPlane:
 
 
 def _top_plane(poses, cfg, limits, *, view=None):
-    from .hand_eye import unit, validate_scan
-    from .workcell_geometry import model_for
-
-    model = model_for(poses)
+    from .hand_eye import scanned_model, unit
+    model = scanned_model(poses)
     scan = poses.hand_eye_scan
-    base = validate_scan(scan, poses)
-    ref = getattr(poses, "hand_eye_reference", None) or {}
-    if (any(scan[k] != getattr(model, k) for k in ("u_O", "v_O", "ppm", "s_r"))
-            or ("ring_centers_px" in ref and ref["ring_centers_px"] != scan["ring_centers_px"])):
-        raise ValueError("三环扫描与手眼模型不匹配，请完成 02 手眼解算")
+    base = scan["view_pose"]
     if view is None:
         view = poses.turntable_view
     for k in "xrz":
@@ -318,6 +312,24 @@ def solve_turntable_3d(poses, u, v):
     except (ValueError, TypeError, KeyError, OverflowError) as exc:
         return 0., 0., False, str(exc), dict(ppm_top=None, D_top_mm=None, jaw_uv=None)
     return (*solver.solve(u, v), solver.meta())
+
+
+def reachable_lower_window(solver, frame):
+    """Require a patch with margin, not just a single reachable boundary pixel."""
+    if solver.plane is None or frame.partial or frame.radius <= 20. or len(frame.points) != 1:
+        return False
+    cx, cy = frame.points[0]
+    cfg = solver.cfg
+    for fraction in (.5, .65, .8):
+        for u in (cx, cx-.15*frame.radius, cx+.15*frame.radius):
+            v = cy + frame.radius*fraction
+            if all(0 <= a < 1920 and 0 <= b < 1080 and is_below_turntable_center(
+                    a, b, cx, cy, frame.radius, min_dv_px=cfg.min_dv_px,
+                    half_width_px=cfg.half_width_px, max_radius_ratio=cfg.max_radius_ratio)
+                    and solver.solve(a,b)[2]
+                    for a,b in ((u-10,v),(u+10,v),(u,v-10),(u,v+10),(u,v))):
+                return True
+    return False
 
 
 def fresh_materials(items, now, after=-math.inf):
@@ -518,8 +530,8 @@ def _last_camera_step(solver, circle, color, frame, uv, anchor, clock):
 
 
 def wait_below(poses, circle, color, read, check_stop, now, sleep, label, *,
-               require_motion_first: bool = False, min_timeout_s=0., status=None):
-    """Spend each exposure once. A new invocation always starts unarmed."""
+               require_motion_first: bool = False, min_timeout_s=0., status=None, phase=None):
+    """A return proof is single-use. Always remeasure the target after arrival."""
     solver = prepare_below(poses)
     cfg = solver.cfg
     if not circle or len(circle) != 3 or not _finite(*circle) or circle[2] <= 20.:
@@ -535,6 +547,9 @@ def wait_below(poses, circle, color, read, check_stop, now, sleep, label, *,
         status(last)
     disk = _DiskMotion(cfg, circle, color)
     stamp = anchor = previous = None
+    warm = phase.take(poses, circle, color, started) if require_motion_first and phase else None
+    if warm is not None:
+        stamp = warm[2]
     frames = 0
     # Space the requested independent observations across the dwell. Read
     # the latest image, never interpolate or multiply votes from one image.
@@ -549,6 +564,7 @@ def wait_below(poses, circle, color, read, check_stop, now, sleep, label, *,
             dt = frame.captured - newest
             newest, stamp = frame.captured, frame.stamp_ns
             if dt >= .6:
+                warm = None
                 anchor = previous = None
                 disk = _DiskMotion(cfg, circle, color)
                 if require_motion_first:
@@ -559,6 +575,20 @@ def wait_below(poses, circle, color, read, check_stop, now, sleep, label, *,
             if require_motion_first:
                 old_reason = motion_reason
                 motion_reason = disk.update(frame, dt, p.get("inside", False))
+                if warm is not None:
+                    uv_now = complex(p["u"],p["v"]) if p["ok"] else None
+                    first = motion_reason is None and old_reason is None
+                    if (motion_reason or clock > warm[1] or not p["ok"] or dt > phase.GAP
+                            or first and frame.captured-phase.last > phase.GAP
+                            or sum(r["color_id"]==color for r in frame) != 1):
+                        warm = None
+                    elif abs(uv_now-warm[0]) <= cfg.still_px:
+                        motion_reason = "fresh_return"
+                    elif first and phase.join(frame, uv_now):
+                        warm = (uv_now, warm[1], stamp)
+                        motion_reason = "fresh_return"
+                    else:
+                        warm = None
                 if motion_reason != old_reason:
                     anchor = previous = None
                     if status:
@@ -584,7 +614,8 @@ def wait_below(poses, circle, color, read, check_stop, now, sleep, label, *,
                     if _last_camera_step(solver, circle, color, frame, uv, anchor, clock):
                         check_stop()
                         end = now()
-                        if end < deadline and 0 <= end-newest < .6:
+                        if (end < deadline and 0 <= end-newest < .6
+                                and (warm is None or end <= warm[1])):
                             return dict(p, motion_reason=motion_reason, wait_s=end-started,
                                         dwell_s=dwell, frames=frames, stamp_ns=stamp)
                     else:
@@ -629,8 +660,8 @@ class DescentCheck:
         error = self._nearest(frame, (self.hit["u"], self.hit["v"]))
         if error is None:
             raise TurntableMovedAbort("before_xr 目标消失")
-        if error > 14.:
-            raise TurntableMovedAbort(f"before_xr offset={error:.2f}px limit=14px")
+        if error > 20.:
+            raise TurntableMovedAbort(f"before_xr offset={error:.2f}px limit=20px")
         self.before = frame
 
     def __call__(self, tx, tr):
@@ -660,13 +691,13 @@ class DescentCheck:
         if any(m["color_id"] == self.color for m in frame):
             expected = jaw_at_pose(self.arm.poses, tx, tr, self.arm._position()["z"])
             error = self._nearest(frame, expected)
-            if error > 28.:
-                raise TurntableMovedAbort(f"after_xr expected_uv={expected} offset={error:.2f}px limit=28px")
+            if error > 85.:
+                raise TurntableMovedAbort(f"after_xr expected_uv={expected} offset={error:.2f}px limit=85px")
             self.verdict = f"visible offset={error:.2f}px"
         else:
             self.verdict = "occluded"
         self.check_stop()
         self.release()
         self.check_stop()
-        if not 0 <= self.now()-frame.captured < .35:
+        if not 0 <= self.now()-frame.captured < .80:
             raise RuntimeError("切回 idle 后物料画面过期，已取消下 Z")

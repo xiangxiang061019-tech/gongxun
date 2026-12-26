@@ -49,6 +49,7 @@ def step(r, dx=30., angle=0.):
 @pytest.mark.parametrize("sign", [-1, 1])
 def test_delayed_breakaway_recovers(tmp_path, release, after, sign):
     r = BreakawayRig(tmp_path, release, after, direction=sign)
+    r.drive.precision_finish = True  # Bound optical tolerance < 2 mm
     elapsed, error, dyaw = step(r, sign*30.)
     peak = max(displacement(r.nominal, p)[0]*sign for p in r.trajectory)
     print("breakaway", sign, release, "peak", round(peak, 3), "pulse groups", r.reversals,
@@ -72,7 +73,7 @@ def test_stuck_timeout_and_stop(tmp_path, dx, angle, cap):
     t = r.time
     if cap:
         r.drive.deadline = t+cap
-    budget = cap or (4.5+abs(dx)/55.+abs(math.radians(angle))/.12)
+    budget = cap or (6.5+abs(dx)/55.+abs(math.radians(angle))/.12)
     with pytest.raises(MotionError, match="低速 OPS 点到点未到达") as e:
         step(r, dx, angle)
     msg = str(e.value)

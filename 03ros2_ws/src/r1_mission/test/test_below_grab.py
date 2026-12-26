@@ -216,7 +216,7 @@ def test_idle_delay_invalidates_earlier_exposure(tmp_path):
     h = make_runner(tmp_path, 2)
     def delay(name, reset):
         if name == "idle":
-            h.rig.advance(.61)
+            h.rig.advance(.81)
         return h.mode(name, reset)
     h.runner._set_vision_mode = delay
     with pytest.raises(RuntimeError, match="画面过期"):

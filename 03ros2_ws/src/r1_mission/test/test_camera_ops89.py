@@ -197,10 +197,10 @@ def test_reject_false_registration(bad):
     lens = Lens()
     ext = lens.fit()
     stage = "STORAGE_2"
-    pts = list(lens.observe(stage,station(stage),dict(tiny=.749,huge=1.851,span=1.05,stretch=1.019).get(bad,1.)))
+    pts = list(lens.observe(stage,station(stage),dict(tiny=.749,huge=1.851,span=1.05,stretch=1.035).get(bad,1.)))
     scan = lens.scan
-    if bad == "skew": pts[1] = (pts[1][0],pts[1][1]+10.)
-    if bad == "middle": pts[1] = (pts[1][0]+10.,pts[1][1])
+    if bad == "skew": pts[1] = (pts[1][0],pts[1][1]+26.)
+    if bad == "middle": pts[1] = (pts[1][0]+26.,pts[1][1])
     if bad == "scan": scan = {}
     if bad == "stale_scan": scan["view_pose"]["x"] += .01
     if bad == "order": pts.reverse()

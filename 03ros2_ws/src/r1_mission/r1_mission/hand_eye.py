@@ -21,23 +21,55 @@ class HandEye:
     s_r: int
     calib_view_z_mm: float
     rms_mm: float = 0.
+    k1_radial: float = 0.
+    cx: float = 960.
+    cy: float = 540.
 
     def __post_init__(self):
         for key, value in asdict(self).items():
-            if not isinstance(value, (int, float)):
+            if type(value) not in (int, float):
                 raise ValueError("手眼参数类型错误")
             number(value, key)
+        if not -.16 <= self.k1_radial <= .32:
+            raise ValueError("径向畸变超出已验证的单调区间")
         if (self.s_r not in (-1, 1) or not 50 <= self.L0_mm <= 600
                 or not .05 < self.ppm < 50 or not 0 <= self.rms_mm <= 3.5):
             raise ValueError("手眼参数或残差超限")
 
+    def undistort(self, u, v):
+        """Measured pixels to the linear plane. k1 uses a 1000 px reference."""
+        raw = complex(number(u, "u"), number(v, "v"))
+        d = raw-complex(self.cx, self.cy)
+        k = self.k1_radial*abs(d)**2*1.e-6
+        if 1.+3.*k <= .05:
+            raise ValueError("像素超出手眼畸变模型单调区间")
+        return raw+k*d
+
+    def project(self, ideal):
+        if self.k1_radial == 0.:
+            return ideal
+        center = complex(self.cx, self.cy)
+        delta = ideal-center
+        k = self.k1_radial*abs(delta)**2*1.e-6
+        scale = 1.
+        for _ in range(16):
+            slope = 1.+3.*k*scale**2
+            if slope <= .05:
+                raise ValueError("手眼径向反解超出有效视场")
+            step = (scale+k*scale**3-1.)/slope
+            scale -= step
+            if abs(step) < 1.e-12 and scale > 0:
+                return center+scale*delta
+        raise ValueError("手眼径向反解未收敛")
+
     def forward(self, x, r):
         a = self.theta0_rad + self.s_r*radians(number(r, "R"))
         p = complex(self.u_O, self.v_O) + self.ppm*(self.L0_mm+number(x, "X"))*unit(a)
+        p = self.project(p)
         return p.real, p.imag
 
     def inverse(self, u, v, center_r=90., limits=None):
-        d = complex(number(u, "u")-self.u_O, number(v, "v")-self.v_O)
+        d = self.undistort(u, v)-complex(self.u_O, self.v_O)
         x = abs(d)/self.ppm-self.L0_mm
         a = self.s_r*degrees(atan2(d.imag, d.real)-self.theta0_rad)
         center_r = number(center_r, "中心角")
@@ -399,13 +431,24 @@ def solve_from_scan_and_ring(scan, ring_idx, x_mm, r_deg):
     return _scan_model(scan, _xy(scan["ring_centers_px"])[ring_idx-1], x_mm, r_deg)
 
 
-def solve_from_scan_and_drop(scan, top, x_mm, r_deg, height_mm):
+def solve_from_scan_and_drop(scan, top, x_mm, r_deg, height_mm, *,
+                             observation="top", effective_height_mm=None):
+    """A legacy top point, a material centroid and a floor mark have different depths."""
     validate_scan(scan)
     center = complex(scan["cx"], scan["cy"])
     height, h = scan["H_cam_mm"], number(height_mm, "物料高度")
-    if not 0 < h < height:
+    if observation == "floor":
+        h = 0.
+    elif observation == "centroid":
+        h_eff = number(28. if effective_height_mm is None else effective_height_mm, "有效质心高度")
+        if not 0. < h_eff <= h:
+            raise ValueError("有效质心高度应大于零且不超过物料高度")
+        h = h_eff
+    elif observation != "top" or effective_height_mm is not None:
+        raise ValueError("请指定顶面、物料质心或地面基准")
+    if (observation != "floor" and h <= 0.) or h >= height:
         raise ValueError("物料高度必须为正且低于镜头")
-    pixel = complex(number(top[0], "顶面 U"), number(top[1], "顶面 V"))
+    pixel = complex(number(top[0], "落点 U"), number(top[1], "落点 V"))
     ground = center+((height-h)/height)*(pixel-center)
     return _scan_model(scan, ground, x_mm, r_deg)
 
@@ -536,7 +579,7 @@ def calibrate_single_drop(arm, scan, color, read, mode, progress):
         arm._check_stop()
         progress(1, "居中落料")
         arm.move_z(safe)
-        arm.move_xr(drop["x"], drop["r"], safe)
+        arm.approach_ring(drop["x"], drop["r"], safe)
         arm.move_z(z)
         actual = _at(arm, drop, release=True)
         arm.gripper_open()
@@ -547,7 +590,7 @@ def calibrate_single_drop(arm, scan, color, read, mode, progress):
         _at(arm, view)
         arm._sleep(.15)
         _at(arm, view)
-        progress(3, "采集五帧顶面中心")
+        progress(3, "采集五帧物料质心")
         try:
             mode("material_pickup")
             _, top = stable_pixel(read, color, lambda: _at(arm, view), arm._now, arm._sleep,
@@ -556,7 +599,50 @@ def calibrate_single_drop(arm, scan, color, read, mode, progress):
         finally:
             mode("idle")
         arm._check_stop()
-        return solve_from_scan_and_drop(scan, top, actual["x"], actual["r"], height)
+        return solve_from_scan_and_drop(scan, top, actual["x"], actual["r"], height,
+                                        observation="centroid", effective_height_mm=poses.material_centroid_mm)
     except Exception:
         arm.stop_issued_axes()
         raise
+
+
+def fit_three_ring_drop(scan, seed, samples, effective_height_mm=28.):
+    from .drop_calibration import fit_three_ring_drop as fit
+    return fit(scan, seed, samples, effective_height_mm)
+
+
+def calibrate_three_ring_drop(arm, scan, color, read, mode, progress, *, read_rings, tray_idx=0):
+    from .drop_calibration import calibrate_three_ring_drop as run
+    return run(arm, scan, color, read, mode, progress, read_rings=read_rings, tray_idx=tray_idx)
+
+
+def _binding(scan, ring_model, raw_model):
+    import json
+    import hashlib
+    payload = json.dumps([scan, ring_model, raw_model], allow_nan=False,
+                         sort_keys=True, separators=(",", ":")).encode("utf8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def scanned_model(poses):
+    """The refined ground fit must never move the calibrated turntable camera."""
+    from .workcell_geometry import model_for
+    model = model_for(poses)
+    ref = poses.hand_eye_reference or {}
+    scan = poses.hand_eye_scan
+    validate_scan(scan, poses)
+    if ref.get("turntable_model") is not None:
+        model = HandEye(**ref["turntable_model"])
+    if (any(scan[k] != getattr(model, k) for k in ("u_O", "v_O", "ppm", "s_r"))
+            or ("ring_centers_px" in ref and ref["ring_centers_px"] != scan["ring_centers_px"])
+            or abs(model.calib_view_z_mm-poses.place_view.z) > 1.e-6):
+        raise ValueError("三环扫描与手眼模型不匹配，请完成 02 手眼解算")
+    return model
+
+
+def fine_reference(poses, model, report):
+    scan = poses.hand_eye_scan
+    raw = asdict(scanned_model(poses))
+    return dict(view_pose={k:getattr(poses.place_view, k) for k in "xrz"},
+                ring_centers_px=scan["ring_centers_px"], turntable_model=raw,
+                fine_binding=_binding(scan, asdict(model), raw), three_ring_drop=report)

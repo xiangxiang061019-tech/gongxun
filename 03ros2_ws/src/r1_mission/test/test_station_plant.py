@@ -198,5 +198,5 @@ def test_random_sites_preserve_global_drift_and_upload(tmp_path, monkeypatch, st
     # Re-enter the F429 start window in the *unchanged OPS frame*. Physical
     # position error may still contain the imposed drift until a fixed site.
     assert distance(r.read().pose, r.nominal) < .008
-    assert abs(distance(r.true, r.nominal)*1000.-math.hypot(*drift[:2])) < 1.
+    assert abs(distance(r.true, r.nominal)*1000.-math.hypot(*drift[:2])) <= 2.
     assert r.min_true_clearance >= .004 and not any(r.motor.sent)

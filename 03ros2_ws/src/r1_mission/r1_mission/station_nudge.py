@@ -164,6 +164,7 @@ class StationMotion:
         self.minimum_clearance = math.inf
         self.limit = None
         self.turntable = False
+        self.calibrating = False
         self.deadline = math.inf
         self.feedback_detail = lambda: ""
 
@@ -200,7 +201,8 @@ class StationMotion:
                 raise MotionError(str(reason))
             shift = distance(self._stationary_pose, item.pose)
             angle = wrap(item.pose.yaw-self._stationary_pose.yaw)
-            if shift > .003+1e-9 or abs(angle) > math.radians(.5)+1e-9:
+            max_shift, max_yaw = (.003, .5) if self.calibrating else (.006, 1.)
+            if shift > max_shift+1e-9 or abs(angle) > math.radians(max_yaw)+1e-9:
                 raise MotionError(self._unsteady(item))
         if self._last is not None:
             dt = item.stamp-self._last.stamp
@@ -403,12 +405,12 @@ class StationMotion:
         finally:
             self.stop()
 
-    def move_coarse(self, target):
+    def move_coarse(self, target, *, speed=.075):
         """One checked field move. No sub-millimetre trim of station entry."""
         try:
             if self.turntable:
                 raise MotionError("转盘不允许三环粗拉回")
-            return self._move(target, True, lambda: False, .075, False, coarse=True)
+            return self._move(target, True, lambda: False, speed, False, coarse=True)
         finally:
             self.stop()
 
@@ -436,14 +438,19 @@ class StationMotion:
         # Include a bounded correction window and budget pure rotations too.
         length = distance(start, target)
         angle = abs(wrap(target.yaw-start.yaw))
+        strict = calibration or self.calibrating or pivot
+        precise = strict or getattr(self, "precision_finish", False)
         if calibration:
             budget = 7.0 + length/.045 + angle/.10
             xy_tol, yaw_tol = .0025, math.radians(.50)
             dist_limit, yaw_limit = length+.025, angle+math.radians(3.8)
         else:
-            budget = 4.5 + length/min(speed, .055) + angle/.12
+            budget = (4.5 if strict else 6.5) + length/min(speed, .055) + angle/.12
             xy_tol, yaw_tol = .00065, math.radians(.15)
             dist_limit, yaw_limit = length+.014, angle+math.radians(2.)
+            if not precise:
+                xy_tol, yaw_tol = .002, math.radians(.35)
+                dist_limit, yaw_limit = length+.025, angle+math.radians(3.5)
         if coarse:
             xy_tol, yaw_tol = .005, math.radians(.65)
         end = min(self.deadline, begin+budget)
@@ -503,7 +510,8 @@ class StationMotion:
                     f"dyaw_deg={dyaw:+.3f}, yaw_limit_deg={math.degrees(yaw_limit):.3f}, "
                     f"gain={tuple(round(v, 4) for v in self._gain)})")
             if straight:
-                if abs(moved[1]) > .003 or abs(moved[2]) > math.radians(.75):
+                side_limit, heading_limit = (.003, .75) if strict else (.012, 2.5)
+                if abs(moved[1]) > side_limit+1e-12 or abs(moved[2]) > math.radians(heading_limit)+1e-12:
                     raise MotionError("直行补行程横向或偏航残差过大，禁止横移纠偏")
                 # Only longitudinal error is controllable. The remaining
                 # axes are observed and enter the post-stop rigid transform.
@@ -568,9 +576,9 @@ class StationMotion:
                 # error alone cannot reverse the current correction.
                 # An axis already within its share of the final error budget
                 # must not hunt while an independent, longer axis finishes.
-                # Allocate more of the 0.65 mm radial budget to Y,
-                # whose minimum executable increment is larger.
-                done = abs(offsets[i]) <= (.00036, .00054, math.radians(.15))[i]
+                threshold = ((.00036, .00054, math.radians(.15)) if precise
+                             else (.00090, .00100, math.radians(.25)))
+                done = abs(offsets[i]) <= threshold[i]
                 # After a Y overshoot, damping plus a high measured gain
                 # can bury a real error below the smoother deadband.
                 # Only trim after the queue drains, never during coasting.

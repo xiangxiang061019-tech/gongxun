@@ -20,7 +20,7 @@ from .station_nudge import displacement
 KEY = "camera_ops_extrinsic"
 MODE = "camera_ops_mode"
 RMS_MM, MAX_MM, ANGLE_DEG = 1.5, 2.5, .35
-STACK_MM = 3.
+RUNTIME_RING_MM, STACK_MM = 5., 10.
 SPAN_MM = 300.
 EPS = 1.e-8
 
@@ -149,6 +149,16 @@ class Extrinsic:
                 or data.get("handedness", obj.document()["handedness"]) != obj.document()["handedness"]):
             raise CalibrationError("相机-OPS 手性或环序与标定不符")
         return obj
+
+
+def outer_for_stack(poses):
+    """The outer contours are on the floor even when the release is on layer 2."""
+    return (_value(poses, MODE, "auto") == "direct"
+            and view_pose(poses, "rings") == view_pose(poses, "stacking"))
+
+
+class OuterRings(tuple):
+    """Unprojected, image-ordered ring_station observations at the shared view."""
 
 
 def active(poses):
@@ -319,7 +329,7 @@ def _project(ext, pixels, stacked, scan, image_order):
 
 def _checked_body(ext, ground, stacked):
     body = [_z(ext.body(_xy(z))) for z in _points(ground)]
-    axis, center, _ = _geometry(body, STACK_MM if stacked else MAX_MM)
+    axis, center, _ = _geometry(body, STACK_MM if stacked else RUNTIME_RING_MM)
     if abs(_phase(axis)) > 25.+EPS or center.imag >= 0:
         raise CalibrationError("环序、朝向或三环观测侧异常")
     return body
@@ -360,7 +370,7 @@ def register_ground(ext, stage, ground, *, stacked=False):
     rotation = cov/abs(cov)
     t = m-rotation*b
     residual = max(abs(w-(t+rotation*v)) for v, w in zip(body, world))
-    if residual > (STACK_MM if stacked else MAX_MM)+EPS:
+    if residual > (STACK_MM if stacked else RUNTIME_RING_MM)+EPS:
         raise CalibrationError("三环地图配准残差超限")
     angle = max(abs(_phase(rotation*(body[i]-body[i+1])/(world[i]-world[i+1]))) for i in (0, 1))
     return Registration(Pose(.001*t.real, .001*t.imag, cmath.phase(rotation)), ground, residual, angle)
@@ -390,7 +400,11 @@ def status(poses):
             c = principal_point(ext, _value(poses, "hand_eye_scan"))
             result["camera_offset_body_mm"] = ext.body(_xy(c))
         except CalibrationError as exc:
-            result["stack_error"] = str(exc)
+            if not outer_for_stack(poses):
+                result["stack_error"] = str(exc)
+            else:
+                result["stack_fallback_error"] = str(exc)
+        result["outer_for_stack"] = outer_for_stack(poses)
     except (TypeError, KeyError, ValueError, OverflowError) as exc:
         result.update(enabled=False, error=str(exc))
     return result

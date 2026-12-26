@@ -93,6 +93,7 @@ class Match:
         self.outcomes, self.attempt, self.stopped = outcomes, -1, False
         self.camera = Camera()
         p = self.camera.poses()
+        p.turntable_phase_tracking = False  # replay L91 mode transitions verbatim
         p.travel = AxisPose(140., 0., 0.)
         p.below_grab.wait_timeout_s = .15
         self.axes = [100., 20., 90.]
@@ -169,9 +170,9 @@ class Match:
             return []
         u, v = self.camera.project(self.part, TABLE+BLOCK, self.axes)
         if moved and outcome == "after":
-            u += 32.
+            u += 86.
         if self.lease and outcome == "before":
-            v -= 14.1
+            v -= 20.1
         return MaterialFrame([dict(color_id=color, center_x=u, center_y=v, captured=t)], t)
 
     def run(self):

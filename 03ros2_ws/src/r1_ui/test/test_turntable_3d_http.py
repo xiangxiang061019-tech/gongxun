@@ -158,7 +158,8 @@ def test_02_full_scan_drop_then_03(cell):
     original = c.n._pick_materials
     def material():
         c.refresh()
-        uv = 960.+540j + F/(H-60.07)*E*5.
+        # material_pickup reports the silhouette centroid, not the top face.
+        uv = 960.+540j + F/(H-28.)*E*5.
         return [dict(target(), center_x=uv.real, center_y=uv.imag, captured=time.monotonic())]
     c.n._pick_materials = material
     model = c.post("hand_eye", "single_drop", color=1)["hand_eye"]

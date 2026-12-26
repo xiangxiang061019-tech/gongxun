@@ -452,6 +452,16 @@ EXPORT void test_board_yaw_debug(nav_yaw_control_debug_t *out)
 /* Unused telemetry sources in this simulated board. */
 void chassis_read_status(rk_chassis_status_t *s)
 { memset(s,0,sizeof(*s));nav_track_snapshot(&s->route);s->uptime_ms=now; }
+/* The 25 ms TX slot makes the diagnostic publisher reachable even
+ * when the host's scheduler tick is a constant. Supply clean snapshots. */
+uint8_t arm_last_profile_fault(void) { return 0U; }
+void chassis_get_motor_fault_diag(uint8_t *source, uint8_t *wheel, uint8_t *flags,
+                                  uint8_t status[4], uint8_t *seen,
+                                  uint8_t *disabled, uint8_t *special)
+{
+    *source = *wheel = *flags = *seen = *disabled = *special = 0U;
+    memset(status, 0, 4U);
+}
 uint16_t chassis_get_loop_period_max_ms(void) { return 20U; }
 uint16_t chassis_get_loop_period_last_ms(void) { return 20U; }
 void chassis_read_timing(uint32_t *us, uint32_t *missed) { *us = *missed = 0U; }

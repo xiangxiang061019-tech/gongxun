@@ -11,7 +11,7 @@ from .mission_definition import ops_start, ops_sequence
 from .ops_startup import refresh_geometry
 
 SERVICE = "/r1/mission/field_layout"
-SCALES = (.75,.85,.90,1.)
+SCALES = (.75,.85,.90,.95,1.)
 
 
 # Per-primitive time above the ideal trapezoid in the 200 ms trim rig.
@@ -25,7 +25,11 @@ _OVERHEAD = {
 
 def estimate(leg,scale):
     index=SCALES.index(scale)
-    return leg.duration + .136 + sum(_OVERHEAD[p.kind][index] for p in leg.parts)
+    # Interpolate the 95% display estimate between the two measured columns.
+    def overhead(kind):
+        vals = _OVERHEAD[kind]
+        return (vals[2]+vals[3])*.5 if scale == .95 else vals[min(3,index)]
+    return leg.duration + .136 + sum(overhead(p.kind) for p in leg.parts)
 
 
 def checkpoint_pose(item):

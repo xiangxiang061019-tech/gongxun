@@ -283,6 +283,50 @@ function bindWorkcellPick() {
     try { localStorage.setItem(pref, String(motionFirst.checked)); }
     catch { result("浏览器无法保存选项，本次页面仍可使用", true); }
   });
+  const tune = [...panel.querySelectorAll("input[data-tune]")];
+  const unsaved = () => tune.filter(el => el.dataset.dirty);
+  for (const field of tune) field.addEventListener("input", () => {
+    field.dataset.dirty = "yes";
+    setText("tune-state", "参数尚未保存");
+  });
+  function readTuning() {
+    const values = {};
+    for (const el of unsaved()) {
+      if (!el.checkValidity()) {
+        el.focus();
+        throw new Error("请按标示范围输入有效数值，最多两位小数");
+      }
+      const {ring, tune:key} = el.dataset;
+      const group = ring ? ((values.ring_trim ??= {})[ring] ??= {}) : values;
+      group[key] = el.type === "checkbox" ? el.checked : el.valueAsNumber;
+    }
+    if (!Object.keys(values).length) throw new Error("参数没有改动");
+    return values;
+  }
+  function paintTuning(doc) {
+    const cfg = doc.speed_accuracy;
+    for (const el of tune) {
+      if (el.dataset.dirty || document.activeElement === el) continue;
+      const {ring, tune:key} = el.dataset;
+      const value = ring ? cfg?.ring_trim?.[ring]?.[key] : cfg?.[key];
+      if (el.type === "checkbox") el.checked = value === true;
+      else if (Number.isFinite(value)) el.value = String(value);
+    }
+    const fine = doc.three_ring_drop;
+    const labels = {ROUGH:"加工预估", STORAGE:"暂存预估", VIEW:"当前画面", REF:"标定基准"};
+    const advice = Object.entries(doc.parking || {}).map(([key, mm]) =>
+      labels[key] + " · " + (mm === 0 ? "三环全直达，无需移车" : Number.isFinite(mm) ?
+        "参考停靠点向" + (mm > 0 ? "前" : "后") + "移 " + fmt(Math.abs(mm), 1) + " mm" :
+        "当前朝向没有共同直达位置"));
+    setText("wc-parking", advice.length ? advice.join("\n") + "\n仅供停靠参考，试验不会驱动底盘。" : "");
+    setText("fine-report", fine?.validation?.length === 3 ?
+      "独立验放 · " + fine.validation.map(row => row.ring_id + " 环 " + format(row.error_mm, " mm")).join(" / ") +
+      "\n峰值 " + format(fine.max_mm, " mm") + " · k1 " + fmt(doc.hand_eye.k1_radial,5) +
+      (Number.isFinite(fine.effective_height_mm) && cfg?.material_centroid_mm !== fine.effective_height_mm ?
+        "\n质心高度已改变，上次验放按 " + format(fine.effective_height_mm, " mm") + " 计算，请重新精校。" : "") +
+      (Object.values(cfg?.ring_trim || {}).some(row => row.dx_mm || row.dr_deg) ?
+        "\n已启用微调，以上验放值不含微调。" : "") : "");
+  }
   const heights = panel.querySelectorAll(".wc-z");
   for (const row of heights) {
     const input = row.querySelector("input");
@@ -336,6 +380,7 @@ function bindWorkcellPick() {
   function paintRing() {
     const selected = $("wc-ring").value, layer = $("wc-layer").value;
     const records = data?.solutions?.[layer], hit = records?.[selected];
+    $("wc-outer").hidden = layer !== "2" || !data?.camera_ops?.outer_for_stack;
     const warnings = data?.warnings || {};
     const stale = (data?.camera_ops?.mode !== "legacy" && warnings.camera_ops_extrinsic) ||
       warnings.hand_eye || warnings.rings || (layer === "2" && warnings.stacking);
@@ -347,6 +392,7 @@ function bindWorkcellPick() {
   }
   function paint(doc) {
     data = doc;
+    paintTuning(doc);
     let count = 0;
     checks.forEach(el => {
       const ready = !!doc.lamps?.[el.dataset.check];
@@ -426,15 +472,21 @@ function bindWorkcellPick() {
     const action = button.dataset.act, kind = button.closest("[data-work]").dataset.work;
     const ring = Number($("wc-ring").value), stacked = $("wc-layer").value === "2";
     const isRing = kind === "ring_slot";
-    const n = Number(isRing ? $("wc-slot").value : slot.value);
+    const fine = action === "calibrate_three_ring_drop";
+    const selectedSlot = fine ? $("eye-slot") : isRing ? $("wc-slot") : slot;
+    const n = Number(selectedSlot.value);
     const bind = action === "bind_ring";
     const height = button.closest(".wc-z");
-    const motion = !["teach_z","save_z","teach_uv","bind_ring","save_config"].includes(action);
+    const motion = !["teach_z","save_z","teach_uv","bind_ring","save_config","save_accuracy","outer_view"].includes(action);
     const body = {action, color:Number(kind === "hand_eye" ? $("eye-color").value : color.value),
                   ring_id:bind ? Number($("eye-ring").value) : ring, stacked, tray_idx:n, key:button.dataset.key};
     const below = kind === "below_grab" && (action === "dry_run" || action === "pick_to_tray");
     if (below) body.require_motion_first = motionFirst.checked;
     const target = isRing ? ring + " 号环" + (stacked ? "二层" : "一层") + "，车载槽 " + n :
+      fine ? "请确认空爪，三环清空且全部直达。槽 " + n + " 仅放一颗料，颜色选为 " +
+        $("eye-color").selectedOptions[0].text + "。请核对有效质心高度 " +
+        format(data?.speed_accuracy?.material_centroid_mm, " mm") +
+        "。将自动抓放并回收 6 次。中止后请先检查物料位置。" :
       action === "scan_rings" ? "确认空爪、三环无遮挡。夹爪将张开，机械臂会升降、转动和伸缩。" :
       action === "single_drop" ? "确认夹好一颗物料，地面可放料。放下后会回观测位拍照，物料留在地面。" :
       bind ? "确认空爪中心已对准 " + body.ring_id + " 号环。将读取当前 X/R 并保存模型。" :
@@ -442,6 +494,16 @@ function bindWorkcellPick() {
       (below ? (body.require_motion_first ? "，等待转盘转停" : "，静态试抓模式") : "");
     try {
       if (!data) throw new Error("请先核对工位状态");
+      if (action === "save_accuracy") {
+        body.values = readTuning();
+        if (body.values.arm_fast_profile && !await confirmDialog("启用高速轴参数",
+            "确认下位机为 F429-R5.12，且已核对各轴速度、加速度与机械净空。", "确认启用")) return;
+      } else if (unsaved().length && motion) throw new Error("请先保存 02 的落点微调与参数");
+      if (fine) {
+        if (!data.hand_eye?.ppm || !data.speed_accuracy?.ring_one_way)
+          throw new Error("请先完成手眼解算，并启用 R 单向趋近");
+        trayClean(n);
+      }
       if (action === "save_z") {
         const input = height.querySelector("input");
         if (!input.checkValidity() || !Number.isFinite(input.valueAsNumber)) {
@@ -457,11 +519,11 @@ function bindWorkcellPick() {
       } else if (kind === "below_grab" && trimEdited) {
         throw new Error("微调值尚未保存，请先确认并保存");
       }
-      if ((bind || action === "single_drop") && !data.hand_eye_scan)
+      if ((bind || fine || action === "single_drop") && !data.hand_eye_scan)
         throw new Error(data.errors?.hand_eye_scan || "请先空爪扫描三环");
-      if (action === "single_drop" && !Number.isFinite(data.work_z?.ground_layer1_z))
+      if ((fine || action === "single_drop") && !Number.isFinite(data.work_z?.ground_layer1_z))
         throw new Error("请先记录地面一层 Z");
-      if (isRing && data.hand_eye?.ppm) {
+      if (isRing && motion && data.hand_eye?.ppm) {
         const hit = data.solutions?.[stacked ? "2" : "1"]?.[ring];
         if (!hit || hit.error) throw new Error(hit?.error || "缺少环位预解");
         if ($("wc-ring-hint").textContent) throw new Error($("wc-ring-hint").textContent);
@@ -470,7 +532,9 @@ function bindWorkcellPick() {
       if (bind && !await confirmDialog(button.textContent, target, "确认保存")) return;
       if (motion && !await confirmDialog(button.textContent, target +
           "<br>确认底盘停稳，机械臂和托盘范围内无人，目标位与槽位正确。", "确认执行")) return;
-      if (!data || busy || n !== Number(isRing ? $("wc-slot").value : slot.value) ||
+      if (!data || busy || n !== Number(selectedSlot.value) ||
+          (fine && Number($("eye-color").value) !== body.color) ||
+          (action === "save_accuracy" && JSON.stringify(readTuning()) !== JSON.stringify(body.values)) ||
           (below && (motionFirst.checked !== body.require_motion_first || Number(color.value) !== body.color)))
         throw new Error("状态已变化，请重新确认");
       busy = true;
@@ -482,10 +546,14 @@ function bindWorkcellPick() {
       const endpoint = action === "save_z" ? "work_z" : kind;
       // Honour long saved waits without shortening the existing motion budget.
       const wait = below ? Number(data.below_grab?.wait_timeout_s) : 0;
-      const timeout = Number.isFinite(wait) && wait > 0 && wait <= 600 ?
+      const timeout = fine ? 600000 : Number.isFinite(wait) && wait > 0 && wait <= 600 ?
         Math.max(240000, Math.ceil(wait * 1000) + 60000) : 240000;
       const reply = await api("/api/workcell/" + endpoint, {method:"POST", body, timeout});
       if (action === "save_config") trimEdited = false;
+      if (action === "save_accuracy") {
+        for (const el of tune) delete el.dataset.dirty;
+        setText("tune-state", "");
+      }
       if (!stopped && data && reply.hand_eye && reply.rings)
         paint({...data, hand_eye:reply.hand_eye, solutions:{...data.solutions, "1":reply.rings}});
       if (!stopped) result(button.textContent + "已完成" + (below && reply.frames ?

@@ -51,6 +51,7 @@ class Alignment:
     clearance_mm: float = 0.
     ring_pixels: tuple = ()
     true_pose: Pose | None = None
+    outer_rings: bool = False
 
 
 def bounded(value, limit):
@@ -65,7 +66,7 @@ def _median_frame(group, partial, layer="rings"):
     errors = [max(math.dist(point, center) for point, center in zip(points, result))
               for points, *_ in group]
     worst = max(range(len(group)), key=errors.__getitem__)
-    if errors[worst] > (4.5 if layer == "turntable" else 3.5):
+    if errors[worst] > (6.0 if layer == "turntable" else 5.5):
         group.pop(worst)
         return None
     return Observation(result, median(f[1] for f in group), partial, tuple(f[2] for f in group),
@@ -84,10 +85,12 @@ class _AlignmentSteps:
         self.seq = []
         self._restart = restart
         self._captured_at = 0
+        self.raw_lock = None
 
-    def capture(self, layer, *, count=3, allow_partial=False, static_ops=False, direct=False):
+    def capture(self, layer, *, count=3, allow_partial=False, static_ops=False, direct=False,
+                timeout=10., quick=False):
         from .station_calibration import ordered, finite
-        if count not in (3, 4, 5):
+        if count not in (3, 4, 5) and not (quick and direct and layer == "rings" and count in (1, 2)):
             raise ValueError("必须采 3 至 5 帧")
         drive = self.motion
         drive.wait()
@@ -101,7 +104,7 @@ class _AlignmentSteps:
         group = []
         refilling = False
         kind = None
-        end = min(start+7.0, drive.deadline)
+        end = min(start+timeout, drive.deadline)
         recovering = False
         frames = detected = stable = pending = dropped = 0
         detail = ""
@@ -270,6 +273,8 @@ class _AlignmentSteps:
         if layer != mapping.layer:
             raise MotionError("标定与工位不一致")
         first = self.moves
+        quick = layer == "turntable" and self.raw_lock is not None
+        max_steps = 2 if quick else 4
         partial_used = found = False
         search = iter(round(nominal.y+u, 6) for u in (-.100, .018, .100))
         radius = 0.
@@ -279,7 +284,7 @@ class _AlignmentSteps:
             try:
                 frame = self._observe(layer, mapping)
             except NoTarget as miss:
-                if layer != "turntable" or found or steps >= 4:
+                if layer != "turntable" or found or steps >= max_steps:
                     raise
                 goal = next(search, None)
                 if goal is None:
@@ -314,28 +319,43 @@ class _AlignmentSteps:
             xy = math.hypot(x, y)
             self.event(dict(type="residual", step=steps, ex=x, ey=y, eyaw=yaw,
                             position_error_mm=xy, angle_error_deg=yaw))
+            if quick:
+                gap = field.clearance(pose)
+                if not math.isfinite(gap) or gap < TURNTABLE_PLAN_CLEARANCE_M:
+                    raise MotionError(f"转盘实测静态净空 {gap*1000:.2f} mm 不足 14 mm")
+                reachable = mapping.radius > 0. and self.raw_lock(frame)
+                if xy <= 35. and abs(yaw) <= .8 and reachable:
+                    self.event(dict(type="raw_direct_lock", steps=steps, residual_mm=xy,
+                                    clearance_mm=gap*1000.))
+                    return Alignment(stage, steps, xy, abs(yaw), radius, center_px=frame.points[0],
+                                     clearance_mm=gap*1000.)
             if layer == "turntable" and clamped and radial > TURNTABLE_RADIAL_MAX_MM+1e-9:
                 raise MotionError(f"转盘径向偏差过大（{radial:.1f} mm）且受地图净空限制，"
                                   "请核对地图转盘坐标或重设转盘基准")
             if xy <= mapping.tolerance and abs(yaw) <= (.8 if layer == "turntable" else .4):
+                if quick and not reachable:
+                    raise MotionError("转盘已对准但 3D 抓区不可达，禁止锁定")
                 return Alignment(stage, steps, xy, abs(yaw), radius,
                                  center_px=frame.points[0] if layer == "turntable" else (),
                                  ring_pixels=tuple(frame.points) if layer != "turntable" else ())
             # A projected goal alone is not evidence that the chassis reached it.
             # Only a new settled full-circle observation at the limit can finish.
-            if (layer == "turntable" and clamped and limit-pose.x <= .00065
+            if (layer == "turntable" and clamped and limit-pose.x <= .0025
                     and abs(lane) <= min(4., mapping.tolerance)+1e-9 and abs(yaw) <= .8):
                 clearance = field.clearance(pose)
                 if clearance < TURNTABLE_PLAN_CLEARANCE_M:
                     raise MotionError(f"转盘实测静态净空 {clearance*1000:.2f} mm 不足 14 mm")
+                if quick and not reachable:
+                    raise MotionError("转盘限幅位的 3D 抓区不可达，禁止锁定")
                 if frame.partial or not mapping.radius > 0. or radius <= 20.:
                     raise MotionError("转盘限幅对准缺少有效圆心或基准半径")
                 return Alignment(stage, steps, xy, abs(yaw), radius,
                                  center_px=frame.points[0], radial_clamped=True,
                                  radial_residual_mm=radial, lane_residual_mm=lane,
                                  clearance_mm=clearance*1000.)
-            if steps >= 4:
-                raise MotionError(f"{stage} 四步后残差 {xy:.2f} mm / {yaw:+.2f}°，禁止抓放")
+            if steps >= max_steps:
+                limit_text = "两步" if quick else "四步"
+                raise MotionError(f"{stage} {limit_text}后残差 {xy:.2f} mm / {yaw:+.2f}°，禁止抓放")
             if abs(yaw) > (1.2 if layer != "turntable" else .8):
                 goal = body_target(pose, yaw_deg=bounded(yaw, 8.))
                 action = "先转正"
@@ -352,7 +372,13 @@ class _AlignmentSteps:
                 scale = min(1., 80./max(xy, 1e-6))
                 goal = body_target(pose, x*scale, y*scale, yaw)
                 action = "三环对准"
-            self.go(goal, action, speed=.10)
+            # A saved legacy mapping can specify a tighter final tolerance.
+            # Do not spend four attempts issuing a zero-distance correction.
+            self.motion.precision_finish = mapping.tolerance < 2.
+            try:
+                self.go(goal, action, speed=.10)
+            finally:
+                self.motion.precision_finish = False
 
     def search_qr(self, nominal, read_code, timeout):
         drive = self.motion
@@ -409,7 +435,7 @@ class _AlignmentSteps:
         """After retraction, undo random offsets without touching the global TF."""
         pose = self.motion.wait()
         if (distance(pose, nominal) <= .012 and
-                abs(wrap(nominal.yaw-pose.yaw)) <= math.radians(.8)):
+                abs(wrap(nominal.yaw-pose.yaw)) <= math.radians(1.5)):
             return
         # First retract a radial correction, then go back along the lane.
         if abs(nominal.yaw) > 1. and abs(nominal.x-pose.x) > .001:
@@ -420,8 +446,8 @@ class _AlignmentSteps:
             pose = self.go(Pose(pose.x+f*(nominal.x-pose.x), pose.y+f*(nominal.y-pose.y),
                                 nominal.yaw), "离站沿车道回正", exact=True)
         pose = self.go(nominal, "离站回到标称点", exact=True)
-        if (distance(pose, nominal) >= .008 or
-                abs(wrap(nominal.yaw-pose.yaw)) > math.radians(.8)):
+        if (distance(pose, nominal) > .012 or
+                abs(wrap(nominal.yaw-pose.yaw)) > math.radians(1.5)):
             raise MotionError("未回到标称出发点，禁止上传高速轨迹")
 
 

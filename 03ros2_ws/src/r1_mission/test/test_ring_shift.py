@@ -132,7 +132,7 @@ def test_motion(tmp_path, color, px):
     def material():
         assert modes[-1] == "material_pickup" and pos(b) == scan["view_pose"]
         b.advance(.012)
-        u,v = cam.pixel(cam.jaw(25.,90.), pos(b), 60.07)
+        u,v = cam.pixel(cam.jaw(25.,90.), pos(b), 28.)
         count.append(True)
         return [dict(color_id=i, center_x=a, center_y=t, captured=b.time, stable=True)
                 for i,a,t in ((5,225,900),(4,532,600),(3 if not color else 4,u,v)) if not (color and a == 532)]
@@ -230,6 +230,7 @@ def test_height_fallback_and_measured_release(tmp_path, h):
     b = setup_bench(tmp_path)
     b.p.work_z.pop("ground_layer2_z")
     b.p.height_model.material_height_mm = h
+    b.p.material_centroid_mm = .45*max(20.,min(h,120.))
     cam = Camera(1, False)
     scan = fit_ring_motion_scan(cam.rows())
     move_z = b.arm.move_z
@@ -240,7 +241,7 @@ def test_height_fallback_and_measured_release(tmp_path, h):
     b.arm.move_z = bias
     def read():
         b.advance(.01)
-        u,v = cam.pixel(cam.jaw(25.24,90.36), pos(b), max(20.,min(h,120.)))
+        u,v = cam.pixel(cam.jaw(25.24,90.36), pos(b), .45*max(20.,min(h,120.)))
         return [dict(color_id=2, center_x=u, center_y=v, stable=True, captured=b.time)]
     model = calibrate_single_drop(b.arm, scan, 0, read, lambda _: None, lambda *_: None)
     assert model.L0_mm == pytest.approx(180.)

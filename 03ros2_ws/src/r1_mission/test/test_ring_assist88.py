@@ -32,6 +32,7 @@ def scene88(path, *, depth=DEPTH, center=SIDE-150., mirror=1., angle=0.):
     p.limits["x"]["max_limit"] = 88.
     p.place_view.x, p.place_view.r = 20., 90.
     p.below_grab.enabled = False
+    p.ring_shift_reobserve = False  # Archived rig supplies no post-shift camera frame.
     p.tray_turntable.settle_s = .05
     p.grip_settle_s = .01
     c, s = math.cos(angle), math.sin(angle)
@@ -74,6 +75,7 @@ def flight(b):
 @pytest.mark.parametrize("mirror,angle", [(1., 0.), (-1., .16), (1., -.22)])
 def test_shortest_and_measured_rigid_body(tmp_path, stage, mirror, angle):
     b = scene88(tmp_path, mirror=mirror, angle=angle)
+    b.p.ring_comfort = False  # Archived shortest-step profile
     p, origin, stacked = b.p, station(stage), stage == "STORAGE_2"
     ring = RingTarget(p, 3, stacked)
     assert ring.model.inverse(*ring.uv)[0] == pytest.approx(94.7)
@@ -106,6 +108,7 @@ def test_shortest_and_measured_rigid_body(tmp_path, stage, mirror, angle):
 
 def test_positive_and_reuse_measured_position(tmp_path):
     b = scene88(tmp_path, center=150.-SIDE)
+    b.p.ring_comfort = False  # Archived shortest-step profile
     o = station("ROUGH_1")
     ring = RingTarget(b.p, 1)
     args = "ROUGH_1", b.field, o, o
@@ -152,6 +155,7 @@ def test_rejects_insufficient_range_and_inconsistent_mapping(tmp_path):
 
 def test_swept_path_blocks_preflight_and_arrival(tmp_path):
     b = scene88(tmp_path)
+    b.p.ring_comfort = False  # Archived shortest-step profile
     flight(b)
     assert preview(b.p)["3"]["step_mm"] == pytest.approx(STEP)
     layout = default_layout()
@@ -208,7 +212,8 @@ def attach(b, root, stage, *, phase=.035, delay=.2, gain=.992, efficiency=(1.,)*
     def checked_command(item, values):
         if any(values):
             assert values[1:] == (0., 0.)
-            assert b.axes["0"]["pos"] >= b.p.auto_safe_z and abs(b.axes["1"]["pos"]) <= 1.
+            assert b.axes["0"]["pos"] >= b.p.auto_safe_z and -.5 <= b.axes["1"]["pos"] <= 4.
+            assert b.axes["1"]["target"] == 2.
             assert b.grip["pos"] == 2401
             b.timeline.append(("drive", *values))
         publish(item, values)
@@ -228,6 +233,7 @@ def attach(b, root, stage, *, phase=.035, delay=.2, gain=.992, efficiency=(1.,)*
 @pytest.mark.parametrize("assist", [True, False])
 def test_real_runner_and_departure(tmp_path, stage, assist):
     b = scene88(tmp_path, **({} if assist else dict(depth=200., center=0.)))
+    b.p.ring_comfort = False  # Archived shortest-step profile
     r, session, runner = attach(b, tmp_path, stage)
     batch = NS(batch_index=int(stage[-1]), rough_rings=(3, 2, 1), storage_rings=(3, 2, 1),
                stacked=stage == "STORAGE_2")
@@ -281,7 +287,7 @@ def test_raise_retract_abort_and_postcheck(tmp_path):
     b.grip["pos"] = 2401
     s.resolve_ring(3)
     assert b.timeline[0][1:3] == (2, 0) and b.timeline[0][-1] >= 12500
-    assert b.timeline[1] == ("arm", 2, 1, 0)
+    assert b.timeline[1] == ("arm", 2, 1, 200)
     assert b.timeline[2][0] == "drive"
     with pytest.raises(MotionError, match="禁止抓放"):
         RingTarget(b.p, 3).plan(s.stage, r.field, r.nominal, r.nominal,
@@ -298,7 +304,7 @@ def test_loss_of_lock_while_driving_stops_before_transfer(tmp_path, fault):
         publish(item, values)
         if any(values):
             if fault == "x":
-                b.axes["1"]["pos"] = 1.01
+                b.axes["1"]["pos"] = 4.01
             elif fault == "z":
                 b.axes["0"]["pos"] = b.p.auto_safe_z-.01
             elif fault == "target":
@@ -310,8 +316,11 @@ def test_loss_of_lock_while_driving_stops_before_transfer(tmp_path, fault):
     r.drive._command = trip
     with pytest.raises(RuntimeError):
         s.resolve_ring(3)
-    assert len(r.motion_log) == 1 and not any(r.vel_out)
-    assert not any(op == 28 for op, _, _ in b.calls)
+    if fault == "grip":
+        assert 0. < r.motion_log[-1][0]-r.motion_log[0][0] <= .15+1.e-8
+    else:
+        assert len(r.motion_log) == 1
+    assert not any(r.vel_out) and not any(op == 28 for op, _, _ in b.calls)
 
 
 @pytest.mark.parametrize("sign,idx", [(1., 1), (-1., 3)])
@@ -349,6 +358,7 @@ def test_obstacle_between_two_clear_endpoints(tmp_path):
 @pytest.mark.parametrize("length", [8., 185.])
 def test_long_approach_or_legal_direct_departure(tmp_path, length):
     b = scene88(tmp_path, center=math.sqrt(264.**2-DEPTH**2)-150.+length)
+    b.p.ring_comfort = False  # Archived shortest-step profile
     r, s, runner = attach(b, tmp_path, "STORAGE_1")
     runner._arrive(s.stage)
     hit = s.resolve_ring(3)
@@ -363,6 +373,7 @@ def test_long_approach_or_legal_direct_departure(tmp_path, length):
 @pytest.mark.parametrize("stuck", [False, True])
 def test_measured_stop_short_trim_or_abort(tmp_path, stuck):
     b = scene88(tmp_path)
+    b.p.ring_comfort = False  # Archived shortest-step profile
     r, s, runner = attach(b, tmp_path, "ROUGH_1")
     runner._arrive(s.stage)
     move = r.drive.move_forward
@@ -446,6 +457,7 @@ def test_analytic_minimum_against_independent_half_mm_search(tmp_path):
     import random
     gen = random.Random(3588)
     b = scene88(tmp_path)
+    b.p.ring_comfort = False  # Archived shortest-step profile
     o = station("ROUGH_2")
     counts = dict(direct=0, assist=0, blocked=0)
     for _ in range(96):
@@ -520,6 +532,7 @@ def test_timing_and_one_slow_wheel(tmp_path, phase, delay, gain, stage, signed):
     sign = math.copysign(1., signed)
     center = -sign*(math.sqrt(264.**2-DEPTH**2)-150.+abs(signed))
     b = scene88(tmp_path, center=center)
+    b.p.ring_comfort = False  # Archived shortest-step profile
     r, s, runner = attach(b, tmp_path, stage, phase=phase, delay=delay,
                           gain=gain, efficiency=(.992, 1., 1., 1.))
     runner._arrive(stage, stacked=stage=="STORAGE_2")
@@ -574,6 +587,7 @@ def test_arm_never_uses_a_plan_or_mismatched_solution(tmp_path, invalid):
 def test_derive_sign_from_station_calibration_not_a_fabricated_matrix(tmp_path, stage, mirror):
     angle = .21
     b = scene88(tmp_path, mirror=mirror, angle=angle)
+    b.p.ring_comfort = False  # Archived shortest-step profile
     o = station(stage)
     # Independent fixed map geometry and a rotated, optionally reflected
     # orthographic camera. Fit with the unchanged micro-calibration solver.

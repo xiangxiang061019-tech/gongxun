@@ -515,3 +515,20 @@ body>#wc-stop{position:fixed;right:18px;bottom:18px;z-index:70;min-width:115px;h
 #workcell-pick section+section{padding-bottom:14px}
 #workcell-pick .wc-fields{grid-template-columns:repeat(3,minmax(0,1fr))}
 #workcell-pick label{font-size:12px;color:var(--text-2)}
+
+/* L92 · precision and staged speed controls */
+#workcell-pick .fine-eye{display:grid;grid-template-columns:minmax(0,1fr);gap:9px;margin:12px 0;padding:12px;border:1px solid var(--border);border-radius:12px}
+.fine-eye :is(p,h4){margin:0}
+.fine-eye h4{font-size:14px}
+#workcell-pick .fine-eye .btn{height:auto;min-height:38px;white-space:normal;line-height:1.45;padding:6px 9px}
+.fine-eye .ring-offsets{display:grid;grid-template-columns:28px repeat(2,minmax(0,1fr));text-align:center;align-items:center;gap:6px;font-size:12px;font-variant-numeric:tabular-nums}
+#workcell-pick .fine-eye input[type=number]{margin:0;min-width:0;width:100%;padding:7px;text-align:center}
+#workcell-pick .fine-eye input[data-dirty]{border-color:#b65c10}
+.fine-value{display:grid;grid-template-columns:1fr minmax(72px,32%);gap:8px;align-items:center}
+.fine-options{display:grid;gap:9px;margin:12px 0}
+.fine-options label{display:flex;align-items:center;gap:8px}
+#workcell-pick .fine-options input[type=checkbox]{width:17px;height:17px;margin:0;accent-color:var(--primary)}
+#workcell-pick #wc-outer[hidden]{display:none}
+#workcell-pick #wc-parking:not(:empty),#workcell-pick #fine-report:not(:empty){background:var(--surface-2);padding:8px;border-radius:8px}
+#workcell-pick #tune-state:empty{display:none}
+#workcell-pick #tune-state{color:#b65c10}

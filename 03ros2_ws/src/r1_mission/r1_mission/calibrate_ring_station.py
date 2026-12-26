@@ -23,6 +23,7 @@ import urllib.error
 import urllib.request
 
 from .drive_plan import Pose, wrap
+from .workcell_config import replace_json
 from .visual_align import (
     DEFAULT_ALIGN_CONFIG_PATH,
     RingAlignController,
@@ -300,7 +301,7 @@ def atomic_write_json(doc: dict, path: str | Path) -> Path:
             fh.write("\n")
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp_name, resolved)
+        replace_json(tmp_name, resolved)
     finally:
         if os.path.exists(tmp_name):
             os.unlink(tmp_name)

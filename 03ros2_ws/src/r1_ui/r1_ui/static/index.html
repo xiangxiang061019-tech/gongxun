@@ -249,7 +249,7 @@
                     <select aria-label="标定物料颜色" id="eye-color">
                       <option value="0">自动 1/2/3</option><option value="1">1 红</option>
                       <option value="2">2 黄</option><option value="3">3 蓝</option>
-                      <option value="4">4 绿</option>
+                      <option value="4">4 绿</option><option value="5">5 黑</option><option value="6">6 浅蓝</option>
                     </select>
                     <button class="btn primary" data-act="single_drop">② 单次放料定夹爪中心（不重夹）</button>
                   </div>
@@ -258,6 +258,52 @@
                     <select id="eye-ring" aria-label="手动对准环号"><option value="1">1 号环</option><option value="2" selected>2 号环</option><option value="3">3 号环</option></select>
                     <button class="btn" data-act="bind_ring">记当前 X/R 完成解算</button>
                   </div>
+                </div>
+                <div class="fine-eye">
+                  <h4>三环自动闭环精校</h4>
+                  <p class="wc-note">先完成 ① 和 ②。清空三环，在所选槽放一颗料，选好上方颜色。按 1 → 2 → 3 逐环实放、测偏并夹回。再独立验放一轮，每环 ≤ 2 mm 才保存。</p>
+                  <div class="wc-pair">
+                    <select aria-label="精校用料槽位" id="eye-slot">
+                      <option value="0">槽 0</option><option value="1">槽 1</option><option value="2">槽 2</option>
+                    </select>
+                    <button type="button" class="btn primary" data-act="calibrate_three_ring_drop">一键三环自动闭环精校</button>
+                  </div>
+                  <p class="wc-note" id="fine-report" role="status"></p>
+                  <h4>1 / 2 / 3 号环落点微调</h4>
+                  <p class="wc-note">X 正值伸长，R 正值增角。两层共用，精校与验放时不叠加微调。保存不会清除标定。</p>
+                  <div class="ring-offsets">
+                    <span>环号</span><span>ΔX / mm (±15)</span><span>ΔR / ° (±5)</span>
+                    <b>1</b>
+                    <input type="number" aria-label="1 号环伸长微调 mm" required min="-15" max="15" step="0.01" data-tune="dx_mm" data-ring="1" value="0">
+                    <input type="number" aria-label="1 号环角度微调 °" required min="-5" max="5" step="0.01" data-tune="dr_deg" data-ring="1" value="0">
+                    <b>2</b>
+                    <input type="number" aria-label="2 号环伸长微调 mm" required min="-15" max="15" step="0.01" data-tune="dx_mm" data-ring="2" value="0">
+                    <input type="number" aria-label="2 号环角度微调 °" required min="-5" max="5" step="0.01" data-tune="dr_deg" data-ring="2" value="0">
+                    <b>3</b>
+                    <input type="number" aria-label="3 号环伸长微调 mm" required min="-15" max="15" step="0.01" data-tune="dx_mm" data-ring="3" value="0">
+                    <input type="number" aria-label="3 号环角度微调 °" required min="-5" max="5" step="0.01" data-tune="dr_deg" data-ring="3" value="0">
+                  </div>
+                  <p class="wc-note">28 mm 是初始估计。请核对实际物料的有效质心高度。高度偏差可能让验放读数偏小，更改后应重新精校。</p>
+                  <label class="fine-value">物料有效质心 / mm <input type="number" data-tune="material_centroid_mm" min="1" max="60" step="0.01" value="28" required></label>
+                  <details>
+                    <summary>速度与精度分项开关</summary>
+                    <p class="wc-note">首次调试请用 75% 底盘档位。确认下位机版本、轴限位和净空后，再逐项提速。</p>
+                    <div class="fine-options">
+                      <label><input type="checkbox" data-tune="lift_overlap">安全抬升时并发 X/R 和托盘</label>
+                      <label><input type="checkbox" data-tune="fast_gripper">夹爪快速确认</label>
+                      <label><input type="checkbox" data-tune="compact_ring_z">一层紧凑安全高度</label>
+                      <label><input type="checkbox" data-tune="arm_fast_profile">R5.12 高速轴参数</label>
+                      <label><input type="checkbox" data-tune="ring_comfort">优先避开车头干涉角</label>
+                      <label><input type="checkbox" data-tune="ring_one_way">R 单向趋近</label>
+                      <label><input type="checkbox" data-tune="ring_shift_reobserve">移车 ≥ 15 mm 后复拍</label>
+                      <label><input type="checkbox" data-tune="turntable_phase_tracking">回程追踪转盘转停</label>
+                      <label><input type="checkbox" data-tune="quick_raw_lock">原料区 3D 可达直锁</label>
+                      <label><input type="checkbox" data-tune="fast_departure">固定站快速回窗</label>
+                    </div>
+                    <label class="fine-value">新鲜停顿窗口 / s <input type="number" data-tune="fresh_window_s" min="0.1" max="1" step="0.01" value="1" required></label>
+                  </details>
+                  <button type="button" class="btn" data-act="save_accuracy">保存落点微调与参数</button>
+                  <span id="tune-state" class="wc-note" role="status"></span>
                 </div>
                 <p id="eye-step" role="status"></p>
                 <div id="eye-model"></div><div id="eye-rings"></div>
@@ -305,6 +351,8 @@
                   <label>层高<select id="wc-layer"><option value="1">一层</option><option value="2">二层</option></select></label>
                   <label>车载槽位<select id="wc-slot"><option value="0">槽 0</option><option value="1">槽 1</option><option value="2">槽 2</option></select></label>
                 </div>
+                <button id="wc-outer" class="btn" data-act="outer_view" type="button" hidden>用外圈三环观测二层</button>
+                <p id="wc-parking" class="wc-note"></p>
                 <p id="wc-ring-summary" role="status"></p>
                 <p class="wc-note" id="wc-ring-hint"></p>
                 <div class="wc-actions"><button class="btn primary" data-act="test_place">视觉试放到该环</button>
@@ -599,7 +647,7 @@
           </div>
           <div class="mp-tools">
             <label>启停区 <select id="mp-zone"><option value="1">01 右下</option><option value="2">02 左下</option></select></label>
-            <label>预览速度 <select id="mp-scale"><option value="">运行档</option><option value=".75">75%</option><option value=".85">85%</option><option value=".9">90%</option><option value="1">100%</option></select></label>
+            <label>预览速度 <select id="mp-scale"><option value="">运行档</option><option value=".75">75%</option><option value=".85">85%</option><option value=".9">90%</option><option value=".95">95%</option><option value="1">100%</option></select></label>
             <button id="mp-reload">重读</button><button id="mp-replan">预览八站</button><button class="mp-save" id="mp-save">保存并同步</button>
           </div>
         </div>

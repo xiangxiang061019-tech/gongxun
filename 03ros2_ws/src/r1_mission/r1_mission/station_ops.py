@@ -8,6 +8,7 @@ import time
 from .arm_executor import ArmWorkcellExecutor
 from .below_grab import DescentCheck, TurntableMovedAbort, wait_below
 from .task_code import BatchPlan, COLOR_NAMES
+from .turntable_phase import TurntablePhase
 from .visual_align import (
     RingAlignController,
     StationAlignConfig,
@@ -15,6 +16,10 @@ from .visual_align import (
 )
 
 PICKUP_SLOT_NAMES = ("left", "right", "down")
+
+
+def station_dwell(seconds, enabled):
+    return min(seconds, .1) if enabled else seconds
 
 
 class _StationWorkflow:
@@ -296,15 +301,35 @@ class _StationWorkflow:
             return dict(ring_hit=session.resolve_ring(ring_id))
         return {}
 
+    def _place_batch(self, session, rings, stacked=False, *, storage=False):
+        # Pre-position only the next *tray* on a direct station. No next ring
+        # solution is consumed until the usual per-transfer OPS check.
+        targets = getattr(session, "ring_targets", None)
+        pipeline = (isinstance(self.arm, ArmWorkcellExecutor) and self.arm.poses.lift_overlap
+                    and self.arm.poses.limits and targets
+                    and all(hasattr(item, "direct_hit") and item.direct_hit() for item in targets.values()))
+        try:
+            for i, ring_id in enumerate(rings):
+                if isinstance(self.arm, ArmWorkcellExecutor):
+                    self.arm._check_stop()
+                kwargs = self._ring_args(session, ring_id)
+                if pipeline and abs(kwargs["ring_hit"].get("shift_target_mm", 0.)) <= 2.:
+                    if i+1 < len(rings):
+                        kwargs["next_tray"] = i+1
+                    elif storage:
+                        kwargs["departing"] = True
+                self.arm.place_tray_to_ring(i, ring_id, stacked=stacked, **kwargs)
+                self.place_ok += 1
+                self._emit_progress()
+        finally:
+            if pipeline:
+                self.arm._staged_tray = None
+
     def run_rough_station(self, batch: BatchPlan) -> None:
         self._log(f"rough_station batch {batch.batch_index}: rings={batch.rough_rings}")
         session, _ = self._arrive(f"ROUGH_{batch.batch_index}")
 
-        for tray_idx, ring_id in enumerate(batch.rough_rings):
-            self.arm.place_tray_to_ring(tray_idx, ring_id, stacked=False,
-                                        **self._ring_args(session, ring_id))
-            self.place_ok += 1
-            self._emit_progress()
+        self._place_batch(session, batch.rough_rings)
 
         for tray_idx, ring_id in enumerate(batch.rough_rings):
             self.arm.pick_ring_to_tray(ring_id, tray_idx, **self._ring_args(session, ring_id))
@@ -316,11 +341,7 @@ class _StationWorkflow:
     def run_storage_station(self, batch: BatchPlan) -> None:
         session, _ = self._arrive(f"STORAGE_{batch.batch_index}", stacked=batch.stacked)
 
-        for tray_idx, ring_id in enumerate(batch.storage_rings):
-            self.arm.place_tray_to_ring(tray_idx, ring_id, stacked=batch.stacked,
-                                        **self._ring_args(session, ring_id))
-            self.place_ok += 1
-            self._emit_progress()
+        self._place_batch(session, batch.storage_rings, batch.stacked, storage=True)
 
         self._depart(session)
 
@@ -339,12 +360,15 @@ class StationOpsRunner(_StationWorkflow):
         session, med_r = self._arrive(f"RAW_PICK_{batch.batch_index}")
         try:
             circle = self._locked_circle(session, med_r)
+            phase = None
             for tray_idx, target_color in enumerate(batch.colors):
                 self._check_stop()
                 if tray_idx:
                     self.arm.move_to_turntable_view()
-                self._pick_fresh(session, circle, target_color, tray_idx,
-                                 return_to_view=tray_idx != len(batch.colors)-1)
+                following = batch.colors[tray_idx+1] if tray_idx+1 < len(batch.colors) else None
+                phase = self._pick_fresh(session, circle, target_color, tray_idx,
+                                         return_to_view=following is not None,
+                                         next_color=following, phase=phase)
                 self.grab_ok += 1
                 self._emit_progress()
         finally:
@@ -354,14 +378,17 @@ class StationOpsRunner(_StationWorkflow):
                 self._log(f"vision release failed: {exc}")
         self._depart(session)
 
-    def _pick_fresh(self, session, circle, color, tray_idx, *, return_to_view):
+    def _pick_fresh(self, session, circle, color, tray_idx, *, return_to_view,
+                    next_color=None, phase=None):
         label = COLOR_NAMES[color]
         for attempt in range(3):
             self._check_stop()
-            self._switch_mode("material", True)
+            if phase is None:
+                self._switch_mode("material", True)
             hit = wait_below(self.arm.poses, circle, color, self._read_materials,
                              self._check_stop, self._now, self._sleep, label,
-                             require_motion_first=True, min_timeout_s=35., status=self._log)
+                             require_motion_first=True, min_timeout_s=35., status=self._log, phase=phase)
+            phase = None  # never reuse a turn on a retry
             self._log(f"picking color={color}({label}) from 下方 ({hit['u']:.1f},{hit['v']:.1f}) "
                       f"-> tray[{tray_idx}] motion_reason={hit['motion_reason']} "
                       f"wait_s={hit['wait_s']:.3f} dwell_s={hit['dwell_s']:.3f} frames={hit['frames']}")
@@ -372,10 +399,27 @@ class StationOpsRunner(_StationWorkflow):
                 raise RuntimeError(f"{label}色物料在等待机械臂时画面过期，已取消抓取")
             check = DescentCheck(self.arm, hit, color, self._read_materials, self._check_stop,
                                  self._now, self._sleep, lambda: self._switch_mode("idle", False))
+            poses = self.arm.poses
+            tracking = (next_color is not None and getattr(poses, "turntable_phase_tracking", False)
+                        and poses.hand_eye_scan and isinstance(self.arm, ArmWorkcellExecutor))
+
+            def start_tracking():
+                nonlocal phase
+                self._check_stop()
+                self._switch_mode("material", True)
+                phase = TurntablePhase(poses, circle, next_color, self._now())
+                self.arm._poll_return = lambda state: phase.poll(state, self._read_materials(), self._now())
+
             try:
                 check.before_move()
-                self.arm.pick_below_uv_to_tray(hit["u"], hit["v"], tray_idx,
-                                               pre_descent_check=check, return_to_view=return_to_view)
+                if tracking:
+                    self.arm._on_return_view = start_tracking
+                try:
+                    self.arm.pick_below_uv_to_tray(hit["u"], hit["v"], tray_idx,
+                                                   pre_descent_check=check, return_to_view=return_to_view)
+                finally:
+                    if tracking:
+                        self.arm._on_return_view = self.arm._poll_return = None
             except TurntableMovedAbort as exc:
                 self._check_stop()
                 detail = f"pre-descent abort color={color} tray={tray_idx} reason={exc}"
@@ -390,4 +434,7 @@ class StationOpsRunner(_StationWorkflow):
                 self.arm.move_to_turntable_view()
                 continue
             self._log(f"tray={tray_idx} pre-descent={check.verdict} return_to_view={return_to_view}")
-            return
+            if phase:
+                self._log(f"next={next_color} last_motion_ts={phase.last_motion_ts} "
+                          f"still_since_ts={phase.still_since_ts}")
+            return phase

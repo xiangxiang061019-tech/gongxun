@@ -78,7 +78,8 @@ def rig89(path, monkeypatch, stage="ROUGH_1", *, offset=(0.,0.,0.), drift=(0.,0.
         if any(values):
             assert session._lock is not None and b.grip["pos"] == 2401
             if session._ring_lock:
-                assert b.axes["0"]["pos"] >= p.auto_safe_z and abs(b.axes["1"]["pos"]) <= 1.
+                assert b.axes["0"]["pos"] >= p.auto_safe_z and -.5 <= b.axes["1"]["pos"] <= 4.
+                assert b.axes["1"]["target"] == 2.
             b.timeline.append(("drive", *values))
         r.command(item,values)
     session.motion._command = command
@@ -519,6 +520,16 @@ def test_inconsistent_yaw_and_travel_axes_stop_before_grab(tmp_path,monkeypatch,
     true=Pose(dock.x+.022,dock.y-.018,wrap(dock.yaw-math.radians(2.8)))
     b,r,s,runner=rig89(tmp_path,monkeypatch,stage,offset=displacement(dock,true),
                         drift=(45.,-30.,3.5),assist=True,route=True)
+    # Add sustained encoder yaw drift during the straight leg. A static
+    # 3.5 degree mounting bias alone may now be inside the 12 mm side gate.
+    sample = r.drive._read
+    def biased():
+        item = sample()
+        if r.motion_log:
+            extra = min(3., (r.time-r.motion_log[0][0])*10.)
+            item.pose = item.pose._replace(yaw=item.pose.yaw+math.radians(extra))
+        return item
+    r.drive._read = biased
     with pytest.raises(MotionError,match="横向或偏航残差过大"):
         run(r,runner)
     assert not runner.grab_ok and not any(r.vel_out)

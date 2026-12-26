@@ -7,9 +7,13 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $taskRoot = Split-Path $PSScriptRoot -Parent
+if (-not (Test-Path -LiteralPath $Python -PathType Leaf)) {
+    $Python = (Get-Command python3 -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+}
 $taskBuild = Join-Path $PSScriptRoot '_build'
 $taskPackages = Join-Path $Upper '_packages'
 $taskOldPythonPath = $env:PYTHONPATH
+$taskFixtures = Join-Path (Split-Path $taskRoot -Parent) 'verification/fixtures'
 $taskOldCc = $env:CC
 New-Item -ItemType Directory -Force -Path $taskBuild | Out-Null
 Push-Location $taskRoot
@@ -17,6 +21,9 @@ $taskBuild = 'tests/_build' # GCC's Windows linker needs an ASCII output path.
 try {
     if (Test-Path -LiteralPath $taskPackages -PathType Container) {
         $env:PYTHONPATH = (@($taskPackages, $taskOldPythonPath) | Where-Object { $_ }) -join [IO.Path]::PathSeparator
+    }
+    if (Test-Path -LiteralPath (Join-Path $taskFixtures 'rk/rk_protocol.py') -PathType Leaf) {
+        $env:PYTHONPATH = (@($taskFixtures, $env:PYTHONPATH) | Where-Object { $_ }) -join [IO.Path]::PathSeparator
     }
     $env:CC = $Gcc
     function Invoke-TestCommand([string]$Exe, [string[]]$ArgsList) {

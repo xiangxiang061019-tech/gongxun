@@ -42,7 +42,7 @@ def generate_launch_description():
             DeclareLaunchArgument("ops_center_arcs", default_value="false"),
             DeclareLaunchArgument("ops_fast_route", default_value="false"),
             DeclareLaunchArgument("fast_executor", default_value="f429", choices=["f429","rk"]),
-            DeclareLaunchArgument("f429_speed_scale", default_value="0.75", choices=["0.75","0.85","0.90","1.0"]),
+            DeclareLaunchArgument("f429_speed_scale", default_value="0.75", choices=["0.75","0.85","0.90","0.95","1.0"]),
             DeclareLaunchArgument("ops_qr_reverse_speed", default_value="0.0"),
             DeclareLaunchArgument("ops_transport_length_m", default_value="0.0"),
             DeclareLaunchArgument("ops_transport_width_m", default_value="0.0"),

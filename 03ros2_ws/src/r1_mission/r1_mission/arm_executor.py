@@ -14,9 +14,10 @@ from .workcell_config import (
 )
 
 from .below_grab import BelowGrabConfig, DescentCheck, prepare_below
+from .speed_accuracy import R512, controls
 from .hand_eye import PARK_R_TOL_DEG
 from .workcell_geometry import Z_KEYS, resolved_doc, station_docs, ring_solution
-from .servo_tray import TrayTurntableConfig, parse_tray, tick, integer, slot_index
+from .servo_tray import LIFT_DISPATCH, TrayTurntableConfig, parse_tray, tick, integer, slot_index
 
 OP_TRAY_SERVO = 28
 # Only for settled Z readback of a confirmed safe command, never for targets.
@@ -56,6 +57,14 @@ def arm_motor_detail(raw: bytes) -> dict:
 
 def _axis_info(feedback, axis):
     return feedback.get(str(axis)) or feedback.get(axis) or {}
+
+
+def _grip_sample(grip):
+    """When present, device sample age is in addition to transport age."""
+    rx, age = grip.get("rx_mono"), grip.get("age_ms", 0)
+    if type(rx) not in (float, int) or type(age) not in (float, int) or not 0 <= age <= 65535:
+        return None
+    return rx-age*.001
 
 
 def _target_matches(info, goal):
@@ -263,6 +272,19 @@ class WorkcellPoses:
     assist_margin_mm: float = 2.
     camera_ops_extrinsic: dict | None = field(default=None, repr=False)
     camera_ops_mode: str = "auto"
+    lift_overlap: bool = True
+    fast_gripper: bool = True
+    arm_fast_profile: bool = False
+    ring_comfort: bool = True
+    ring_one_way: bool = True
+    ring_shift_reobserve: bool = True
+    turntable_phase_tracking: bool = True
+    quick_raw_lock: bool = True
+    fast_departure: bool = True
+    compact_ring_z: bool = True
+    fresh_window_s: float = 1.
+    material_centroid_mm: float = 28.
+    ring_trim: dict = field(default_factory=dict)
 
 
 def ring_height(pose, stacked):
@@ -419,8 +441,13 @@ def load_workcell_poses(path: str | Path = DEFAULT_POSES_PATH, *,
         r_max=float(lm_raw.get("r_max", lm_def.r_max)),
     )
 
+    settings = controls(data)
+    if settings["arm_fast_profile"]:
+        # Explicit profile only. Never erase the operator's saved calibration.
+        for k, (v, a) in R512.items():
+            data[k+"_speed"], data[k+"_accel"] = v, a
     return WorkcellPoses(
-        limits=limits, visual_docs=docs, hand_eye=data.get("hand_eye") or {},
+        **settings, limits=limits, visual_docs=docs, hand_eye=data.get("hand_eye") or {},
         hand_eye_reference=data.get("hand_eye_reference") or {},
         hand_eye_scan=data.get("hand_eye_scan") or {},
         camera_ops_extrinsic=data.get("camera_ops_extrinsic"),
@@ -458,6 +485,7 @@ def save_workcell_poses(poses: WorkcellPoses, path: str | Path = DEFAULT_POSES_P
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     raw = asdict(poses)
+    raw.update(controls(raw))
     raw.update(raw.pop("work_z"))
     raw.pop("visual_docs")
     if poses.camera_ops_extrinsic is None:
@@ -485,7 +513,7 @@ def save_workcell_poses(poses: WorkcellPoses, path: str | Path = DEFAULT_POSES_P
     # Calibration is authoritative at runtime. Do not copy it into legacy overrides.
     for k in "zxr":
         for suffix, field_name in (("_speed", "speed_mm_s"), ("_accel", "accel_mm_s2")):
-            if field_name in limits[k]:
+            if field_name in limits[k] or poses.arm_fast_profile:
                 raw.pop(k + suffix, None)
     update_file(p, raw)
     return p
@@ -507,7 +535,15 @@ class _WorkcellMotion:
     ) -> None:
         self.poses = poses
         self._sent = {}
+        self._held_xr = None
         self._linked_tray_floor = None
+        self._overlap = None
+        self._chain_lift = False
+        self._gripper_jitter = None
+        self._staged_tray = None
+        self.require_live_gripper = False
+        self._on_return_view = None
+        self._poll_return = None
         self._cleared = set()
         self._rings = {}
         self._send_arm_cmd = send_arm_cmd
@@ -521,9 +557,26 @@ class _WorkcellMotion:
 
     def stop_issued_axes(self):
         # Stop remains available on cancel, timeout and feedback faults.
+        self._held_xr = self._staged_tray = None
+        errors = []
         for axis in tuple(self._sent):
-            self._send_arm_cmd(3, axis, 0, 0, 0)
-        self._sent.clear()
+            try:
+                ok, msg = self._send_arm_cmd(3, axis, 0, 0, 0)
+                if not ok:
+                    errors.append(f"{axis} {msg}")
+                    continue
+                self._sent.pop(axis, None)
+            except Exception as exc:
+                errors.append(f"{axis} {exc}")
+        if errors:
+            raise RuntimeError(f"STOP 未全部确认 {errors}")
+
+    def _abort_axes(self, reason):
+        try:
+            self.stop_issued_axes()
+        except RuntimeError as stop_error:
+            # Do not lose the original full-axis diagnostic if STOP is refused.
+            raise RuntimeError(f"{reason}；{stop_error}") from stop_error
 
     def _check_stop(self) -> None:
         reason = self._stop_requested()
@@ -533,59 +586,252 @@ class _WorkcellMotion:
     def _cmd(self, op: int, axis: int, target_cmm: int = 0, speed: int = 0, accel: int = 0,
              *, linked_tray=False) -> None:
         self._check_stop()
+        self._staged_tray = None  # Any intervening actuator command revokes the handoff.
         if op == OP_TRAY_SERVO:
             self.guard_tray(linked=linked_tray)
+        if op == 2 and axis in (1, 2):
+            state = self._read_arm_state()
+            if self._overlap is not None:
+                self._lift_guard(state)
+            else:
+                self._rotation_guard(state)
+        if op in (2, 3) and axis in (1, 2):
+            self._held_xr = None
         if op == 2:
             self._sent[axis] = self._now()
         ok, msg = self._send_arm_cmd(op, axis, target_cmm, speed, accel)
         if not ok:
             raise RuntimeError(f"arm cmd op={op} axis={axis} failed: {msg}")
 
-    def _wait_axes(self, targets: dict[int, float], tol: float = 1.5, *, park: bool = False) -> None:
+    @staticmethod
+    def _axis_health(state):
+        # An error on a peer is just as important as one on the current axis.
+        for i in range(3):
+            row = _axis_info(state, i)
+            if not row:
+                continue
+            if (any(row.get(key) for key in ("fault", "bus_faulted", "motion_blocked",
+                                            "estop", "emergency_stop", "home_active"))
+                    or row.get("state_name") in ("FAULT", "OFFLINE")):
+                reason = row.get("fault_name", row.get("state_name"))
+                if row.get("fault_detail_name"):
+                    reason = f"MOTOR: {row['fault_detail_name']}"
+                    if row.get("motor_flags") is not None:
+                        reason += f", mf={row['motor_flags']}"
+                if row.get("fault") == 2:
+                    raise RuntimeError(f"axis {i} faulted ({reason})")
+                unit = "°" if i == 2 else "mm"
+                raise RuntimeError(f"axis {i} faulted ({reason}) {'ZXR'[i]} live={row.get('pos')}{unit} {row}")
+            if not row.get("homed"):
+                raise RuntimeError(f"axis {i} not homed")
+            if row.get("motor_ok") is False or not math.isfinite(float(row["pos"])):
+                raise RuntimeError("invalid motor feedback")
+
+    def _stop_ready(self, axis, pos):
+        issued = self._now()
+        state = {}
+        self._cmd(3, axis)
+        while self._now() - issued < .75:
+            self._sleep(.015)
+            self._check_stop()
+            state = self._read_arm_state() or {}
+            self._axis_health(state)
+            row = _axis_info(state, axis)
+            stamp = row.get("rx_mono")
+            if (row.get("state_name") == "READY" and row.get("moving") is False
+                    and stamp is not None and issued < stamp <= self._now()
+                    and self._now()-stamp <= .60 and abs(row["pos"]-pos) <= .25):
+                self._sent.pop(axis, None)
+                return state
+        raise RuntimeError(f"轴 {axis} STOP 后未收到新鲜 READY，禁止继续 {state}")
+
+    def _wait_axes(self, targets: dict[int, float], tol: float = 1.5, *, park: bool = False,
+                   soft_z=False, lowering=False) -> None:
         deadline = self._now() + self.poses.move_timeout_s
-        detail = ""
+        detail, state = "", {}
+        resting, retried = {}, set()
+        targets = dict(targets)
         while self._now() < deadline:
             self._check_stop()
-            arm_map = self._read_arm_state() or {}
-            if getattr(self, "_linked_tray_floor", None) is not None:
-                self._guard_tray_transit(arm_map)
+            state = self._read_arm_state() or {}
+            _WorkcellMotion._axis_health(state)
+            if lowering:
+                self._verify_xr(state)
+            if self._poll_return is not None:
+                self._poll_return(state)
+            if self._overlap is not None:
+                self._poll_lift(state, targets)
+            elif 1 in targets or 2 in targets:
+                self._rotation_guard(state)
+            if self._linked_tray_floor is not None:
+                self._guard_tray_transit(state)
             all_ready = True
             for axis, goal in targets.items():
-                info = _axis_info(arm_map, axis)
-                if not info:
-                    all_ready = False
-                    break
-                if info.get("fault") or info.get("bus_faulted") or info.get("motion_blocked"):
-                    reason = info.get("fault_name", info.get("state_name"))
-                    if info.get("fault_detail_name"):
-                        reason = f"MOTOR: {info['fault_detail_name']}"
-                        if info.get("motor_flags") is not None:
-                            reason += f", mf={info['motor_flags']}"
-                    raise RuntimeError(f"axis {axis} faulted ({reason})")
-                if not info.get("homed"):
-                    raise RuntimeError(f"axis {axis} not homed")
+                info = _axis_info(state, axis)
                 stamp = info.get("rx_mono")
-                if stamp is not None and (stamp <= self._sent.get(axis, -math.inf)
-                                          or self._now() - stamp > .60):
+                if not info or (stamp is None and self.poses.limits) or (stamp is not None and (
+                        stamp <= self._sent.get(axis, -math.inf) or not 0 <= self._now() - stamp <= .60)):
                     all_ready = False
-                    break
+                    resting.pop(axis, None)
+                    continue
                 pos = float(info["pos"])
-                if not math.isfinite(pos) or info.get("motor_ok") is False:
-                    raise RuntimeError("invalid motor feedback")
                 if axis == 0 and goal >= self._safe_height():
                     detail = f" (live={pos:.2f}mm, safe={goal:.2f}mm)"
-                state_name = str(info.get("state_name") or "")
                 limit = PARK_R_TOL_DEG if park and axis == 2 else tol
-                if (state_name != "READY" or info.get("moving") or not info.get("arrived", True)
-                        or abs(pos - goal) > limit or not _target_matches(info, goal)):
-                    all_ready = False
+                if (info.get("state_name") == "READY" and not info.get("moving")
+                        and info.get("arrived", True) and abs(pos-goal) <= limit
+                        and _target_matches(info, goal)):
+                    resting.pop(axis, None)
+                    continue
+                all_ready = False
+                # Only a fresh, still-acknowledged command can be retried.
+                # Never STOP an unrelated command, a stale link or a fault.
+                if (stamp is None or "target" not in info or not _target_matches(info, goal)
+                        or info.get("limit_sw") or info.get("state_name") not in ("READY", "MOVING")):
+                    resting.pop(axis, None)
+                    continue
+                first, anchor, last = resting.get(axis, (stamp, pos, stamp))
+                if abs(pos-anchor) > .08 or not 0. <= stamp-last <= .20:
+                    first, anchor = stamp, pos
+                resting[axis] = (first, anchor, stamp)
+                if (soft_z and axis == 0 and -.25 <= pos-goal <= 4. and stamp-first >= .45
+                        and -.25 <= anchor-goal <= 4.):
+                    self._verify_xr(state)
+                    stopped = self._stop_ready(axis, pos)
+                    self._verify_xr(stopped)
+                    if not -.25 <= _axis_info(stopped, 0)["pos"]-goal <= 4.:
+                        raise RuntimeError("软着陆停止后 Z 偏离工作范围")
+                    return
+                if stamp-first >= 1.4 and axis not in retried:
+                    stopped = self._stop_ready(axis, pos)
+                    if axis == 0 and self._overlap and self._overlap["started"]:
+                        raise RuntimeError("联动期间 Z 停滞，禁止在转动中重新启动 Z")
+                    if axis:
+                        z = arm_feedback(stopped, self._now())["z"][0]
+                        if z < self._safe_height() or (self._overlap and z < self._overlap["gate"]):
+                            raise RuntimeError("重发前 Z 未达到安全高度")
+                    elif lowering:
+                        self._verify_xr(stopped)
+                    k = "zxr"[axis]
+                    self._cmd(2, axis, round(goal*100), getattr(self.poses, k+"_speed"),
+                              getattr(self.poses, k+"_accel"))
+                    retried.add(axis)
+                    resting.pop(axis, None)
+                    deadline = self._now() + self.poses.move_timeout_s
                     break
             if all_ready:
                 for axis in targets:
                     self._sent.pop(axis, None)
                 return
-            self._sleep(0.03)
-        raise RuntimeError(f"timed out waiting for axes {sorted(targets)}{detail}")
+            self._sleep(.015)
+        raise RuntimeError(f"timed out waiting for axes {sorted(targets)}{detail} Z/X/R={state}")
+
+    def _verify_xr(self, state):
+        axes = arm_feedback(state, self._now(), require_stamp=bool(self.poses.limits))
+        for k in ("x", "r"):
+            pos, row = axes[k]
+            if self._held_xr is not None:
+                held = self._held_xr[k]
+                if (not _target_matches(row, held) or abs(pos-held) > 1.5
+                        or (self._held_xr["echo_"+k] and "target" not in row)):
+                    goals = dict(x=self._held_xr["x"], r=self._held_xr["r"],
+                                 z=axes["z"][1].get("target",axes["z"][0]))
+                    is_view = any(all(abs(goals[a]-getattr(view,a)) <= .005 for a in "xrz")
+                                  for view in (self.poses.place_view,self.poses.turntable_view,self.poses.qr_view))
+                    label = "拍照位" if is_view else "工作位"
+                    values = ", ".join(f"{a.upper()}={axes[a][0]:.2f}/{goals[a]:.2f}" for a in "xrz")
+                    raise RuntimeError(f"{label}位置偏差过大 ({values})，{k.upper()} 锁定目标已改变，禁止下降")
+            if (row["state_name"] != "READY" or row.get("moving") is not False or row.get("home_active")
+                    or row.get("arrived") is False or abs(pos-number(row.get("target", pos), k)) > 1.5):
+                raise RuntimeError(f"{k.upper()} 未到位，禁止下降")
+
+    def _hold_xr(self, tx, tr, feedback):
+        self._held_xr = dict(x=tx, r=tr, echo_x="target" in _axis_info(feedback,1),
+                             echo_r="target" in _axis_info(feedback,2))
+
+    def _rotation_guard(self, state):
+        """The encoder allowance for a waypoint never lowers the hardware gate."""
+        live, row = arm_feedback(state, self._now(), require_stamp=bool(self.poses.limits))["z"]
+        gate = self._safe_height()
+        target = number(row.get("target", live), "Z 目标")
+        if (live < gate or target < gate or row.get("home_active")
+                or row.get("state_name") != "READY" or row.get("moving") is not False):
+            raise RuntimeError(f"Z 旋转联锁未满足 (live={live:.2f}mm, safe={gate:.2f}mm, target={target:.2f}mm)")
+
+    def _lift_guard(self, state):
+        plan = self._overlap
+        axes = arm_feedback(state, self._now())
+        z, info = axes["z"]
+        if (info.get("home_active") or info.get("limit_sw") or "target" not in info
+                or not _target_matches(info, plan["z"]) or z < plan["gate"]
+                or z < plan["last"]-.25 or z > plan["z"]+1.5):
+            raise RuntimeError("抬升联动中 Z 失去上行或安全高度，禁止继续")
+        if info["state_name"] == "READY" and (info.get("moving") or not info.get("arrived")
+                                               or z < plan["z"]-SAFE_Z_READBACK_TOL_MM):
+            raise RuntimeError("抬升联动中 Z 提前停止")
+        plan["last"] = max(z, plan["last"])
+
+    def _poll_lift(self, state, targets):
+        plan = self._overlap
+        if plan["started"]:
+            self._lift_guard(state)
+            return
+        z, row = arm_feedback(state, self._now())["z"]
+        # Re-reading the same status or the old pre-command echo is not ascent.
+        if (row["rx_mono"] <= self._sent[0] or "target" not in row or not _target_matches(row, plan["z"])
+                or row["state_name"] != "MOVING" or not row.get("moving")):
+            return
+        prior, plan["last"] = plan["last"], z
+        if z < plan["gate"] or z <= prior or z <= plan["start"]:
+            return
+        self._lift_guard(state)
+        self._verify_xr(state)
+        plan["started"] = True
+        if plan["tray"] is not None:
+            token = LIFT_DISPATCH.set(self)
+            try:
+                plan["deadline"] = self._start_tray(plan["tray"], linked=True)
+            finally:
+                LIFT_DISPATCH.reset(token)
+        for axis, k in ((1, "x"), (2, "r")):
+            goal = plan[k]
+            if _needs_move(state, axis, goal):
+                self._cmd(2, axis, round(goal*100), getattr(self.poses, k+"_speed"),
+                          getattr(self.poses, k+"_accel"))
+                targets[axis] = goal
+
+    def _lift_transfer(self, tx, tr, goal, tray=None, *, park=False):
+        """Return a linked servo deadline or None to take the serial path."""
+        gate = self._safe_height()+5.
+        if not self.poses.lift_overlap or not self.poses.limits or goal < gate or self._overlap:
+            return None
+        goal = self._target("z", goal)
+        live, state = self._pose_feedback()
+        if (live["z"] >= goal-.5 or "target" not in _axis_info(state, 0)
+                or not (tray is not None or _needs_move(state, 1, tx) or _needs_move(state, 2, tr))):
+            return None
+        self._verify_xr(state)
+        plan = dict(z=goal, x=self._target("x", tx), r=self._target("r", tr), tray=tray,
+                    start=live["z"], last=live["z"], gate=gate, started=False, deadline=0.)
+        self._overlap = plan
+        try:
+            self._cmd(2, 0, round(goal*100), self.poses.z_speed, self.poses.z_accel)
+            self._wait_axes({0: goal}, park=park)
+            if not plan["started"]:
+                # No intermediate sample (short/instant move). Require the
+                # same measured clearance as the serial path before XR.
+                reached, snapshot = self._pose_feedback()
+                if (reached["z"] < goal-SAFE_Z_READBACK_TOL_MM or
+                        not _target_matches(_axis_info(snapshot, 0), goal)):
+                    raise RuntimeError(f"未达到要求的安全高度 (live={reached['z']:.2f}mm, safe={goal:.2f}mm)")
+                return None
+            self._hold_xr(tx, tr, state)
+            return plan["deadline"]
+        except Exception as exc:
+            self._abort_axes(exc)
+            raise
+        finally:
+            self._overlap = None
 
     def _recover_timeout(self, feedback):
         # Pre-motion only. Verify every axis before issuing even one CLEAR_FAULT.
@@ -668,8 +914,16 @@ class _WorkcellMotion:
         current, feedback = self._pose_feedback()
         if not _needs_move(feedback, 0, target) and (current["z"] >= self._safe_height() or target < self._safe_height()):
             return
-        self._cmd(2, 0, round(target * 100), self.poses.z_speed, self.poses.z_accel)
-        self._wait_axes({0: target})
+        down = current["z"] > target
+        if down:
+            self._verify_xr(feedback)
+        floor = max(self.poses.auto_safe_z, self._safe_height())
+        try:
+            self._cmd(2, 0, round(target * 100), self.poses.z_speed, self.poses.z_accel)
+            self._wait_axes({0: target}, soft_z=down and target < floor-1., lowering=down)
+        except Exception as exc:
+            self._abort_axes(exc)
+            raise
 
     def _ensure_safe_z(self, goal, *, floor=False, error="Z 未达到安全高度"):
         """Return one READY snapshot for the following move. Never lower for clearance."""
@@ -704,26 +958,41 @@ class _WorkcellMotion:
         tr = self._target("r", target_r_deg)
         safe = self._safe_height()
         req_z = max(safe, safe_z_mm if safe_z_mm is not None else self.poses.travel.z)
+        if self._lift_transfer(tx, tr, req_z, park=park) is not None:
+            return
         reason = "Z 实测高度低于旋转联锁" if req_z == safe else "未达到要求的安全高度"
         feedback = self._ensure_safe_z(req_z, floor=True, error=reason + "，禁止伸臂或转动")
         self._issue_xr(tx, tr, feedback, park=park)
 
     def _issue_xr(self, tx, tr, feedback, *, park=False):
         pending = {}
-        for axis, k, value in ((1, "x", tx), (2, "r", tr)):
-            if _needs_move(feedback, axis, value):
-                self._cmd(2, axis, round(value * 100), getattr(self.poses, k+"_speed"),
-                          getattr(self.poses, k+"_accel"))
-                pending[axis] = value
-        if pending:
-            self._wait_axes(pending, tol=1.5, park=park)
+        try:
+            for axis, k, value in ((1, "x", tx), (2, "r", tr)):
+                if _needs_move(feedback, axis, value):
+                    self._cmd(2, axis, round(value * 100), getattr(self.poses, k+"_speed"),
+                              getattr(self.poses, k+"_accel"))
+                    pending[axis] = value
+            if pending:
+                self._wait_axes(pending, tol=1.5, park=park)
+        except Exception as exc:
+            self._abort_axes(exc)
+            raise
+        self._hold_xr(tx, tr, feedback)
 
     def _move_gripper(self, slot: int, fallback_pos: int) -> None:
         before_grip, cal = self._read_gripper_state()
-        before_rx = before_grip.get("rx_mono")
+        before_grip = before_grip or {}
+        if (self.require_live_gripper and before_grip.get("online") is not True or (cal or {}).get("active")
+                or before_grip.get("online") is False or before_grip.get("valid") is False
+                or before_grip.get("err") or before_grip.get("err_status") or before_grip.get("cal_active")):
+            raise RuntimeError("夹爪未就绪或标定中")
+        before_rx = _grip_sample(before_grip)
         before_pos = before_grip.get("pos")
         live = bool(before_grip)
         mask = int((cal or {}).get("captured_mask") or 0)
+        opened = (cal or {}).get("open_raw") if mask & 4 else None
+        opened = self.poses.fallback_open_pos if opened is None else opened
+        issued = self._now()
         if mask & (1 << slot):
             self._cmd(20, slot, 0, self.poses.grip_speed, 0)
         else:
@@ -738,7 +1007,12 @@ class _WorkcellMotion:
         low = high = 0
         while True:
             self._check_stop()
-            grip, _ = self._read_gripper_state()
+            grip, live_cal = self._read_gripper_state()
+            grip = grip or {}
+            if (grip.get("online") is False or grip.get("err") or (live_cal or {}).get("active")
+                    or grip.get("valid") is False or grip.get("err_status")
+                    or grip.get("cal_active") or not 0 <= grip.get("age_ms", 0) <= 1500):
+                raise RuntimeError("夹爪离线、标定中、反馈超龄或故障")
             now = self._now()
             elapsed = now - start
             if now >= deadline:
@@ -750,22 +1024,58 @@ class _WorkcellMotion:
 
             # Timestamped feedback must advance. Re-reading a cached frame
             # cannot establish either movement or a zero-speed interval.
-            rx = grip.get("rx_mono")
+            rx = _grip_sample(grip)
             unstamped = last_rx is None and "rx_mono" not in grip
             timely = (type(rx) in (int, float) and 0 <= now - rx <= .6
                       and (last_rx is None or rx >= last_rx))
             moving = grip.get("moving")
-            if type(moving) is not bool or not (unstamped or timely):
+            if (type(moving) is not bool or not (unstamped or timely)
+                    or self.require_live_gripper and (not timely or rx <= issued
+                            or grip.get("online") is not True or grip.get("age_ms",0) > 600)):
                 still_since = hold_until = None
             elif unstamped or last_rx is None or rx > last_rx:
-                if last_rx is not None and rx - last_rx > .6:
-                    still_since = None
+                fast = (self.poses.fast_gripper and grip.get("online") is True and not unstamped
+                        and grip.get("valid", True))
+                if last_rx is not None and rx - last_rx > (.12 if fast else .6):
+                    still_since = hold_until = None
                 last_rx = rx
                 pos = grip.get("pos")
                 has_pos = type(pos) in (int, float) and math.isfinite(pos)
                 displaced = has_pos and type(before_pos) in (int, float) and abs(pos - before_pos) >= 8
                 seen_motion = seen_motion or moving or displaced
                 stopped = not moving and (seen_motion or elapsed >= max(.55, settle))
+                if slot == 2:
+                    # A READY bit at the old closed angle is not an open claw.
+                    if has_pos and abs(pos-opened) <= 60 and (unstamped or rx > issued):
+                        if not moving:
+                            return
+                        if fast:
+                            low, high = min(low, pos), max(high, pos)
+                            if still_since is None or high-low > 3:
+                                still_since = rx
+                                low = high = pos
+                            if rx-still_since >= .08:
+                                return
+                    else:
+                        still_since = None
+                    self._sleep(min(.015, deadline-now))
+                    continue
+                if fast and slot == 0:
+                    # Continuous distinct feedback, including the pressure hold.
+                    # Never declare a closed claw from the previous idle position.
+                    speed = grip.get("speed")
+                    if (seen_motion and has_pos and abs(pos-opened) > 60 and rx > start
+                            and (speed == 0 or (speed is None and not moving))):
+                        low, high = min(low, pos), max(high, pos)
+                        if still_since is None or high-low > 3:
+                            still_since = rx
+                            low = high = pos
+                        if rx-still_since >= .10+.06-1e-8:
+                            return
+                    else:
+                        still_since = None
+                    self._sleep(.015)
+                    continue
 
                 # A loaded servo may stay marked moving. Require a bounded
                 # position range over distinct zero-speed samples during close.
@@ -780,6 +1090,8 @@ class _WorkcellMotion:
                 else:
                     still_since = None
 
+                if slot == 0 and self.require_live_gripper:
+                    stopped = stopped and has_pos and abs(pos-opened) > 60
                 if not stopped:
                     hold_until = None
                 elif slot != 0:
@@ -818,6 +1130,9 @@ class _WorkcellMotion:
 
     def guard_tray(self, *, linked=False):
         self._check_stop()
+        if linked and self._overlap and self._overlap["started"]:
+            self.poses.tray_turntable.validate_bus()
+            return self._lift_guard(self._read_arm_state())
         return self.poses.tray_turntable.guard(
             self._read_arm_state() or {}, self._now(), self._tray_limits(),
             require_stamp=bool(self.poses.limits), linked=linked)
@@ -866,17 +1181,32 @@ class _WorkcellMotion:
             raise ValueError("取放测试需要指定槽号")
         pose = self._tray_slot_pose(tray_idx)
         if action == "test_pick":
-            self.gripper_open()
-        self._ensure_safe_z(pose.safe_z, floor=True)
-        self.guard_tray(linked=True)
-        tray_deadline = self._now()
-        if tray_idx is not None:
-            tray_deadline = self._start_tray(self.poses.tray_turntable.target(tray_idx), linked=True)
-            self._linked_tray_floor = pose.safe_z
-        try:
-            self.move_xr(pose.x, pose.r, pose.safe_z)
-        finally:
-            self._linked_tray_floor = None
+            self.ensure_gripper_open()
+        target = self.poses.tray_turntable.target(tray_idx) if tray_idx is not None else None
+        staged, self._staged_tray = self._staged_tray, None
+        tray_deadline = None
+        if (action == "test_pick" and staged and staged[:2] == (tray_idx, target)
+                and 0. <= self._now()-staged[2] <= .8):
+            # A completed go_safe can cover only its immediate successor.
+            # Resolve the new ring and re-check every axis before a descent.
+            self.guard_tray(linked=True)
+            _, state = self._pose_feedback()
+            if all(_axis_info(state,i).get("arrived") is True and "target" in _axis_info(state,i)
+                   and not _needs_move(state,i,goal) for i,goal in enumerate((pose.safe_z,pose.x,pose.r))):
+                tray_deadline = self._now()
+        if tray_deadline is None:
+            tray_deadline = self._lift_transfer(pose.x, pose.r, pose.safe_z, target)
+        if tray_deadline is None:
+            self._ensure_safe_z(pose.safe_z, floor=True)
+            self.guard_tray(linked=True)
+            tray_deadline = self._now()
+            if tray_idx is not None:
+                tray_deadline = self._start_tray(target, linked=True)
+                self._linked_tray_floor = pose.safe_z
+            try:
+                self.move_xr(pose.x, pose.r, pose.safe_z)
+            finally:
+                self._linked_tray_floor = None
         self.guard_tray(linked=True)
         self._ensure_safe_z(pose.safe_z)
         self._wait_tray(tray_deadline, linked=True)
@@ -887,10 +1217,13 @@ class _WorkcellMotion:
             return
         if action == "test_place":
             self.gripper_open()
+            if self._on_return_view is not None:
+                self._on_return_view()
         else:
             self.gripper_close()
-        self.move_z(pose.safe_z)
-        self.guard_tray(linked=True)
+        if not self._chain_lift:
+            self.move_z(pose.safe_z)
+            self.guard_tray(linked=True)
 
     def _resolve_z(
         self, kind: str, slot_pose: SlotPose, *, stacked: bool = False, use_tof: bool = False,
@@ -926,11 +1259,17 @@ class _WorkcellMotion:
 
     def move_to_pose(self, pose: AxisPose) -> None:
         target = self._target("z", pose.z)
-        _, feedback = self._pose_feedback()
+        live, feedback = self._pose_feedback()
         self._target("x", pose.x)
         self._target("r", pose.r)
         if _needs_move(feedback, 1, pose.x) or _needs_move(feedback, 2, pose.r):
-            self.move_xr(pose.x, pose.r, max(self._safe_height(), self.poses.auto_safe_z))
+            floor = max(self._safe_height(), self.poses.auto_safe_z)
+            # A quantised travel endpoint just below the absolute gate is
+            # unsuitable for rotation. Lift to the higher destination first.
+            if (self._safe_height()-SAFE_Z_READBACK_TOL_MM <= live["z"] < self._safe_height()
+                    and _settled_z_target(_axis_info(feedback, 0), self._safe_height())):
+                floor = max(floor, target)
+            self.move_xr(pose.x, pose.r, floor)
         if target >= self._safe_height():
             self._ensure_safe_z(target)
         else:
@@ -955,38 +1294,60 @@ class _WorkcellMotion:
             opened = self.poses.fallback_open_pos
         pos = grip.get("pos")
         moving = grip.get("moving")
-        rx = grip.get("rx_mono")
-        fresh = rx is None or (type(rx) in (int, float) and 0.0 <= self._now() - rx <= 0.6)
+        rx = _grip_sample(grip)
+        fresh = "rx_mono" not in grip or (rx is not None and 0. <= self._now()-rx <= .6)
         if (
             fresh
-            and grip.get("online", True) is not False
+            and grip.get("online", True) is not False and not grip.get("err")
+            and grip.get("valid", True) and not grip.get("err_status")
+            and not cal.get("active") and not grip.get("cal_active") and 0 <= grip.get("age_ms", 0) <= 600
+            and (not self.require_live_gripper or (rx is not None and grip.get("online") is True))
             and pos is not None
             and moving is False
-            and abs(int(pos) - int(opened)) <= 35
+            and abs(int(pos) - int(opened)) <= (60 if self.poses.fast_gripper else 35)
         ):
             return
         self.gripper_open()
 
-    def require_shift_gripper(self):
-        # Every transfer is scheduled BETWEEN complete tray/ring operations.
-        # Never open an unknown or loaded claw merely to pass this interlock.
-        grip, cal = self._read_gripper_state()
-        grip, cal = grip or {}, cal or {}
-        opened = cal.get("open_raw") if int(cal.get("captured_mask") or 0) & 4 else None
-        if opened is None:
-            opened = self.poses.fallback_open_pos
-        if (cal.get("active") or grip.get("online") is not True or grip.get("err")
-                or grip.get("moving") is not False or type(grip.get("rx_mono")) not in (float, int)
-                or not 0. <= self._now()-grip["rx_mono"] <= .6
-                or type(grip.get("pos")) not in (float, int)
-                or not 0 <= opened <= 4095 or not abs(grip["pos"]-opened) <= 35):
-            raise RuntimeError("补行程要求空爪张开且反馈新鲜、在线、无故障并已停稳")
+    def require_shift_gripper(self, wait_s=0., *, moving_check=False):
+        """Wait only before motion. Never open a possibly loaded claw."""
+        deadline = self._now()+max(0., number(wait_s, "夹爪等待"))
+        while True:
+            self._check_stop()
+            grip, cal = self._read_gripper_state()
+            grip, cal = grip or {}, cal or {}
+            opened = cal.get("open_raw") if int(cal.get("captured_mask") or 0) & 4 else None
+            if opened is None:
+                opened = self.poses.fallback_open_pos
+            stamp, pos = _grip_sample(grip), grip.get("pos")
+            now = self._now()
+            age = now-stamp if stamp is not None else math.inf
+            active = bool(cal.get("active") or grip.get("cal_active"))
+            moving = grip.get("moving")
+            good = (not active and grip.get("online") is True and not grip.get("err")
+                    and grip.get("valid", True) and not grip.get("err_status")
+                    and 0. <= age <= 1.5 and 0 <= grip.get("age_ms", 0) <= 1500
+                    and type(pos) in (int, float) and type(opened) in (int, float)
+                    and 0 <= opened <= 4095 and abs(pos-opened) <= 80)
+            if good and moving is False:
+                self._gripper_jitter = None
+                return
+            if good and moving is True and moving_check and abs(pos-opened) <= 60:
+                if self._gripper_jitter is None:
+                    self._gripper_jitter = now
+                if now-self._gripper_jitter <= .15:
+                    return
+            if now >= deadline or grip.get("err") or active:
+                raise RuntimeError("补行程要求空爪张开且反馈新鲜、在线、无故障并已停稳 "
+                                   f"(pos={pos}, open={opened}, moving={moving}, online={grip.get('online')}, "
+                                   f"err={grip.get('err')}, age={age:.3f}, cal_active={active})")
+            self._sleep(min(.02, max(.0001, deadline-now)))
 
     def park_for_ring_shift(self):
         """Raise first and retract. Return command echoes to lock during OPS."""
-        self.require_shift_gripper()
+        self.require_shift_gripper(wait_s=1.2)
         floor = max(self.poses.auto_safe_z, self._safe_height())
-        tx = self._target("x", 0.)
+        tx = self._target("x", 2.)
         live, feedback = self._pose_feedback()
         target = number(_axis_info(feedback, 0).get("target"), "Z 目标")
         if target < floor - 1e-6:
@@ -1002,8 +1363,8 @@ class _WorkcellMotion:
         live, feedback = self._pose_feedback()
         targets = {k: number(_axis_info(feedback, i).get("target"), k) for i, k in enumerate("zxr")}
         if (not ring_z_ready(self.poses, live["z"], targets["z"])
-                or abs(live["x"]) > 1. or targets["x"] != 0.):
-            raise RuntimeError("补行程前必须达到安全 Z 并收回 X 至 0±1 mm")
+                or not -.5 <= live["x"] <= 4. or targets["x"] != 2.):
+            raise RuntimeError("补行程前必须达到安全 Z 并收回 X 至 2 mm（实测 -0.5 至 4 mm）")
         self.require_shift_gripper()
         return targets
 
@@ -1023,21 +1384,44 @@ class _WorkcellMotion:
     def _pick_at_coords(
         self, tx: float, tr: float, safe_z: float, z_resolver,
     ) -> None:
-        self.gripper_open()
+        self.ensure_gripper_open()
         self.move_xr(tx, tr, safe_z)
         work_z = float(z_resolver())
         self.move_z(work_z)
         self.gripper_close()
-        self.move_z(safe_z)
+        # Every caller immediately hands off to the checked tray transfer.
+        if not self.poses.lift_overlap or not self.poses.limits:
+            self.move_z(safe_z)
+
+    def approach_ring(self, tx, tr, safe_z):
+        """Finish every release from larger R, including the calibration pass."""
+        if self.poses.ring_one_way and self.poses.limits:
+            upper = self.poses.limits["r"]["max_limit"]
+            tray_r = self.poses.tray_turntable.load_pose.r
+            pre = min(upper-5., max(tr+18., tray_r))
+            current = self._position()["r"]
+            if current < tr+min(18., max(.5, pre-tr)):
+                if pre <= tr+.35:
+                    raise ValueError("R 单向趋近余量不足，请调整停靠位或关闭单向趋近")
+                self.move_xr(tx, pre, safe_z)
+                if self._position()["r"] <= tr+.35:
+                    raise RuntimeError("R 预靠未到位，禁止反向落料")
+        self.move_xr(tx, tr, safe_z)
 
     def _place_at_coords(
-        self, tx: float, tr: float, safe_z: float, z_resolver,
+        self, tx: float, tr: float, safe_z: float, z_resolver, *, next_tray=None, departing=False,
     ) -> None:
-        self.move_xr(tx, tr, safe_z)
+        self.approach_ring(tx, tr, safe_z)
         target_z = float(z_resolver())
         self.move_z(target_z)
         self.gripper_open()
-        self.move_z(safe_z)
+        if next_tray is not None:
+            self.tray_action(next_tray, "go_safe")
+            self._staged_tray = next_tray, self.poses.tray_turntable.target(next_tray), self._now()
+        elif departing:
+            self.move_to_travel()
+        else:
+            self.move_z(safe_z)
 
     def pick_turntable_slot_to_tray(
         self,
@@ -1112,7 +1496,14 @@ class _WorkcellMotion:
             checked("x", hit["x"], self.poses.limits)
             checked("r", hit["r"], self.poses.limits)
             z = checked("z", hit["z"], self.poses.limits)
-            return SlotPose(hit["x"], hit["r"], z, self.poses.auto_safe_z), z
+            safe = self.poses.auto_safe_z
+            if not stacked and self.poses.compact_ring_z:
+                tray = self.poses.tray_turntable.load_pose
+                minimum = max(self._safe_height()+15., z+110., tray.work_z+15.,
+                              self.poses.work_z.get(Z_KEYS[2], z)+15.)
+                if tray.saved and minimum <= safe:
+                    safe = checked("z", minimum, self.poses.limits)
+            return SlotPose(hit["x"], hit["r"], z, safe), z
         if ring_id not in self.poses.ring_slots:
             raise KeyError(f"unknown ring slot: {ring_id!r}")
         ring_pose = self.poses.ring_slots[ring_id]
@@ -1123,12 +1514,20 @@ class _WorkcellMotion:
             z = checked("z", ring_height(ring_pose, stacked), self._tray_limits())
         return ring_pose, z
 
-    def place_tray_to_ring(self, tray_idx: int, ring_id: int, *, stacked: bool = False, ring_hit=None) -> None:
+    def place_tray_to_ring(self, tray_idx: int, ring_id: int, *, stacked: bool = False,
+                           ring_hit=None, next_tray=None, departing=False) -> None:
+        if next_tray is not None:
+            self._tray_slot_pose(slot_index(next_tray))
         ring_pose, z = self._ring_target(ring_id, stacked, ring_hit=ring_hit)
-        self.tray_action(slot_index(tray_idx), "test_pick")
+        self._chain_lift = bool(self.poses.lift_overlap and self.poses.limits)
+        try:
+            self.tray_action(slot_index(tray_idx), "test_pick")
+        finally:
+            self._chain_lift = False
         self._place_at_coords(
             ring_pose.x, ring_pose.r, ring_pose.safe_z,
-            lambda: z,
+            lambda: z, **(dict(next_tray=next_tray, departing=departing)
+                         if next_tray is not None or departing else {}),
         )
 
     def pick_ring_to_tray(self, ring_id: int, tray_idx: int, *, stacked=False, ring_hit=None) -> None:
@@ -1178,8 +1577,13 @@ class ArmWorkcellExecutor(_WorkcellMotion):
         self._check_stop()
         self.move_z(cfg.grab_z_mm)
         self.gripper_close()
-        self.move_z(safe_z)
-        self.tray_action(tray_idx, "test_place")
+        if not self.poses.lift_overlap or not self.poses.limits:
+            self.move_z(safe_z)
+        self._chain_lift = bool(return_to_view and self.poses.lift_overlap and self.poses.limits)
+        try:
+            self.tray_action(tray_idx, "test_place")
+        finally:
+            self._chain_lift = False
         if return_to_view:
             self.move_xr(view.x, view.r, safe_z)
             self.move_to_pose(view)

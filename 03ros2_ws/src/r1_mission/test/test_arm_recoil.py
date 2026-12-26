@@ -205,13 +205,13 @@ def test_no_rebasing_on_repeated_recoil(tmp_path):
 def test_chassis_never_settles(tmp_path):
     r = Rig(tmp_path)
     start = enter(r)
-    jitter(r, start, duration=8.)
+    jitter(r, start, duration=11.)
     with pytest.raises(MotionError, match="静态采样时底盘未停稳.*18.00 mm/s.*1.500 mm"):
         r.session._capture()
-    assert 6.99 <= r.time-start <= 7.01
+    assert 9.99 <= r.time-start <= 10.01
 
 
-@pytest.mark.parametrize("duration", [2.6, 7.1])
+@pytest.mark.parametrize("duration", [2.6, 7.1, 10.1])
 def test_pixel_recoil(tmp_path, duration):
     r = Rig(tmp_path)
     start = enter(r)
@@ -220,15 +220,15 @@ def test_pixel_recoil(tmp_path, duration):
             return dict(r.captured, stable=False, detail="余振 8.4 px")
         return r.captured
     r.session.align._frame = camera
-    if duration < 4.:
+    if duration < 10.:
         result = r.session._capture()
         assert len(set(result.stamps)) == 5
         assert min(result.stamps)/1e9 >= start+duration
-        assert 2.75 <= r.time-start < 3.
+        assert duration+.15 <= r.time-start < duration+.40
     else:
         with pytest.raises(MotionError, match="目标不稳定.*frames=.*detected=.*stable=0.*pending=.*detail=余振 8.4 px"):
             r.session._capture()
-        assert 6.99 <= r.time-start <= 7.01
+        assert 9.99 <= r.time-start <= 10.01
 
 
 def test_no_frame_during_recoil_still_fails_in_1200_ms(tmp_path):
@@ -362,4 +362,4 @@ def test_median_rejects_scattered_votes_even_with_stable_bit(tmp_path):
     r.session.align._frame = scatter
     with pytest.raises(MotionError, match="目标不稳定.*detail=scattered votes"):
         r.session._capture()
-    assert 6.99 <= r.time-start <= 7.01
+    assert 9.99 <= r.time-start <= 10.01

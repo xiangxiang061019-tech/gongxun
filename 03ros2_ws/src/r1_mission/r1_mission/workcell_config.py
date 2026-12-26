@@ -65,20 +65,24 @@ def update_file(path, patch, *, expected=None, replace_keys=(), before_replace=N
             # Run it once, even if the atomic replacement needs a retry.
             if before_replace is not None:
                 before_replace()
-            # A transient Windows handle without delete sharing can veto
-            # replacement even after fsync. Retry the same atomic operation,
-            # never remove the old file or fall back to an in-place write.
-            for pause in (.01, .025, .05, None):
-                try:
-                    os.replace(name, path)
-                    break
-                except PermissionError as exc:
-                    if pause is None or getattr(exc, "winerror", None) not in (5, 32, 33):
-                        raise
-                    time.sleep(pause)
+            replace_json(name, path)
         finally:
             Path(name).unlink(missing_ok=True)
         return doc
+
+
+def replace_json(name, path):
+    # A transient Windows handle without delete sharing can veto
+    # replacement even after fsync. Retry the same atomic operation,
+    # never remove the old file or fall back to an in-place write.
+    for pause in (.01, .025, .05, None):
+        try:
+            os.replace(name, path)
+            return
+        except PermissionError as exc:
+            if pause is None or getattr(exc, "winerror", None) not in (5, 32, 33):
+                raise
+            time.sleep(pause)
 
 
 def number(v, label):
@@ -200,7 +204,7 @@ def arm_feedback(arm, now, *, require_stamp=True, lock=None):
             elif info.get("motor_ok") is False:
                 reason = "motor_ok=False"
             else:
-                reason = next((key for key in ("fault", "bus_faulted", "motion_blocked")
+                reason = next((key for key in ("fault", "bus_faulted", "motion_blocked", "estop", "emergency_stop")
                                if info.get(key)), "")
         if reason:
             raise RuntimeError(f"{k.upper()} 轴{reason} {arm_detail(k, info, lock)}")

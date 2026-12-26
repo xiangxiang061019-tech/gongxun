@@ -14,6 +14,7 @@
 #define SERVO_RX_DMA_SIZE 64U
 #define SERVO_RX_RING_SIZE 128U
 #define SERVO_REPLY_TIMEOUT_MS 20U
+#define SERVO_RX_RESTART_MS 20U
 #define SERVO_TX_TIMEOUT_MS 10U
 #define SERVO_WAKE_FLAG 1U
 #define SERVO_LINK_TIMEOUT_MS 1000U
@@ -391,6 +392,7 @@ static void servo_init(void)
     servo_id = SERVO_ID;
     memset(&telemetry, 0, sizeof(telemetry));
     next_poll = SERVO_REQ_PING;
+    last_poll_ms = next_attempt_ms = rx_retry_ms = HAL_GetTick();
     active_req = SERVO_REQ_NONE;
     servo_rx_abort = servo_tx_abort = (uart_abort_t){0};
     rx_head = 0U;
@@ -889,7 +891,7 @@ static void servo_poll(void)
             if ((int32_t)(now - rx_retry_ms) < 0) return;
             if (active_req != SERVO_REQ_NONE) next_attempt_ms = now + SERVO_RETRY_MS;
             active_req = SERVO_REQ_NONE;
-            rx_retry_ms = now + SERVO_POLL_PERIOD_MS;
+            rx_retry_ms = now + SERVO_RX_RESTART_MS;
         }
         rx_armed = 0U;
         if (uart_abort_step(&servo_rx_abort, &huart6, HAL_UART_AbortReceive_IT,
@@ -952,7 +954,7 @@ static void servo_poll(void)
         default: return;
         }
     }
-    last_poll_ms = request_ms = now;
+    last_poll_ms = request_ms = next_attempt_ms = now;
     if (!sent) {
         active_req = SERVO_REQ_NONE;
         next_attempt_ms = now + SERVO_RETRY_MS;
@@ -967,7 +969,7 @@ void servo_task(void *argument)
     for (;;) {
         safety_beat(SAFETY_BEAT_SERVO);
         servo_poll();
-        (void)osThreadFlagsWait(SERVO_WAKE_FLAG, osFlagsWaitAny, SERVO_TX_TIMEOUT_MS);
+        (void)osThreadFlagsWait(SERVO_WAKE_FLAG, osFlagsWaitAny, SERVO_POLL_PERIOD_MS);
     }
 }
 

@@ -169,7 +169,7 @@ def test_save_preview_ready_and_no_blind_trial(cell):
     assert model.inverse(*p.hand_eye_scan["ring_centers_px"][2])[0] == pytest.approx(94.7)
     plans = reply["rings"]
     assert plans["1"]["reach"] == plans["2"]["reach"] == "direct"
-    assert plans["3"]["step_mm"] < 0 and plans["3"]["x"] == pytest.approx(84.)
+    assert plans["3"]["step_mm"] < 0 and plans["3"]["x"] == pytest.approx(74.)
     info = c.post("readiness")
     assert info["ready"] and all(info["lamps"].values()), info["errors"]
     assert info["solutions"]["1"] == plans
@@ -267,6 +267,7 @@ def test_repair_legacy_height_without_silent_override(cell, name, key, bad):
     before = c.p.read_bytes()
     doc = c.n.get_workcell_poses()
     assert doc["poses"][name][key] == bad and "请修正" in doc["warnings"][name]
+    c.refresh()
     with pytest.raises(ValueError):
         c.n.workcell_pose_command(dict(action="go", pose=name, use_stack_z=key=="stack_z"))
     assert not c.calls and c.p.read_bytes() == before

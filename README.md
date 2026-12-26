@@ -13,15 +13,14 @@
 
 固件工程入口为 `01OPS/MDK-ARM/ops9.uvprojx` 和 `02Lower/MDK-ARM/S2.uvprojx`。
 
-## 当前版本（`main` · 实车可用保底基线）
+## 当前分支版本（`feat/r512-l92-speed-accuracy` · 提速与三环精校）
 
-- **下位机 `02Lower`**：`F429-R5.11`（OPS-9 原生段路线控制、X42S 512 kbps 共享总线、R 轴 S 曲线 + ZVD 抑振、Z 轴无开关反馈寻顶回零、机械臂安全联锁）。
-- **上位机 `03ros2_ws/src`**：`Layer 91 / 62`（`20261224-turntable-fresh-stop-grab`）配合冻结基线包 `r1_base`、`r1_bringup`、`r1_interfaces`、`r1_navigation`、`r1_qr`、`r1_vision`：
-  - 原料区转盘支持 3D 手眼直抓与新鲜转停门控（严格按任务码顺序抓取）；
-  - 加工区 / 暂存区支持相机-OPS 外参看图直抓、直行补行程与固定站 `Update_OPS` 偏航刷新；
-  - 对应离线迭代候选版本（`F429-R5.12 + Layer 92` 提速与三环精校）位于独立分支 `feat/r512-l92-speed-accuracy`。
-
-> 说明：2026-12-24 现场基于本基线（`F429-R5.11 + Layer 91`）叠加临时热补丁已完成 8/8 全场流程实测；上述热补丁已正式收编于 `feat/r512-l92-speed-accuracy` 分支的 `Layer 92`。
+- **下位机 `02Lower`**：`F429-R5.12`（R 轴 2 脉冲 ZV 抑振 + 450°/s / 900°/s² 上限、Z/X 原生高速 `0xFD`、夹爪 40 Hz 恒定遥测、精确 Z 旋转联锁）。
+- **上位机 `03ros2_ws/src`**：`Layer 92 / 63`（`20261224-speed-accuracy-l92`）配合冻结基线包 `r1_base`、`r1_bringup`、`r1_interfaces`、`r1_navigation`、`r1_qr`、`r1_vision`：
+  - 正式收编 2026-12-24 现场 8 项稳定热补丁（含 `STORAGE_2` 外圈三环优先配准与回退、补行程 `X=2 mm`、空爪容错、下行工作 Z 软着陆与卡滞重试）；
+  - 修正手眼质心高度反投影并新增一键三环自动闭环精校（含径向畸变 `k1_radial` 联合拟合、独立复放验收、R 轴单向趋近与单环微调）；
+  - 新增抬升-XR/托盘联动、快夹爪、回程相位跟踪（严格按 `batch.colors` 顺序）、`stations-95` 速度档与多项可切换提速开关。
+- **实车可用保底基线**：位于 `main` 分支及标签 `v20261224-working-r511-l91`（`F429-R5.11 + Layer 91`）。
 
 在已安装依赖并完成构建的 ROS 2 Humble 环境中运行现有回归测试。
 

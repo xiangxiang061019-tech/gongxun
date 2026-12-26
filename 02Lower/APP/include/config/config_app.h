@@ -198,8 +198,8 @@
 #define SERVO_ID                          1U
 #define SERVO_TRAY_ID                     2U /* 车载储料转盘总线舵机默认 ID（与夹爪共用 USART6 总线） */
 #define SERVO_BAUDRATE                1000000U /* 官方例程值；先测 1M */
-#define SERVO_POLL_PERIOD_MS              20U  /* 指令下发/解析周期 */
-#define SERVO_POSITION_POLL_MS           100U
+#define SERVO_POLL_PERIOD_MS               5U  /* USART6 两次请求的最小间隔 */
+#define SERVO_POSITION_POLL_MS            20U  /* 从上次有效回包计时，电流查询插在两次位置读取之间 */
 #define SERVO_RETRY_MS                   150U  /* 无应答后重试间隔，避免刷屏式重发 */  /* 空闲时读位置周期 */
 /* Three-point gripper calibration. The center point must be mechanically
  * between closed and open; raw position differences must be visible enough

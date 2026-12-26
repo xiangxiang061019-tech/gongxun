@@ -1,5 +1,10 @@
 """ID 2 rotary tray. A suggested encoder tick is never a taught slot."""
 from dataclasses import asdict, dataclass, field
+from contextvars import ContextVar
+
+# Only the executor currently dispatching the single linked op=28 may
+# present a rising-Z proof to the independent ROS/UI transport guards.
+LIFT_DISPATCH = ContextVar("lift_dispatch", default=None)
 
 from .workcell_config import FACTORY, arm_positions, checked, number
 
@@ -92,6 +97,19 @@ class TrayTurntableConfig:
     def guard(self, arm, now, limits, *, require_stamp=True, linked=False):
         from .arm_executor import SAFE_Z_READBACK_TOL_MM, _settled_z_target
         self.validate_bus()
+        proof = LIFT_DISPATCH.get() if linked else None
+        if proof is not None:
+            plan = proof._overlap
+            if (not plan or not plan["started"] or not self.load_pose.saved
+                    or self.load_pose.safe_z != plan["z"]
+                    or plan["gate"] < limits["z"]["safe"]+5.
+                    or plan["tray"] not in (self.target(i) for i in range(3)
+                                              if self.captured_mask & (1 << i))):
+                raise RuntimeError("旋转托盘抬升许可与标定不一致")
+            checked("z", plan["z"], limits)
+            proof._lift_guard(arm)
+            proof._verify_xr(arm)
+            return
         pos = arm_positions(arm, now, require_stamp=require_stamp)
         z = arm.get("0") or arm.get(0)
         target = number(z.get("target", pos["z"]), "Z 目标")
@@ -109,7 +127,8 @@ class TrayTurntableConfig:
         checked("z", target, limits)
         if z.get("home_active") or abs(pos["z"] - target) > tolerance:
             raise RuntimeError(f"禁止转盘，实测 Z 未停稳 (live={pos['z']:.2f}mm, target={target:.2f}mm)")
-        if pos["z"] < floor and not at_floor:
+        if (pos["z"] < limits["z"]["safe"] or target < limits["z"]["safe"]
+                or (pos["z"] < floor and not at_floor)):
             raise RuntimeError(f"禁止转盘，请先停稳并将实测 Z 抬至 {floor:g} mm 以上 "
                                f"(live={pos['z']:.2f}mm, safe={floor:.2f}mm, target={target:.2f}mm)")
         return pos

@@ -22,6 +22,8 @@
 #define RK_TX_WAKE_FLAG 1U
 #define RK_TXQ_MAXLEN   128U
 #define RK_TX_TIMEOUT_MS 15U
+#define RK_GRIP_PERIOD_MS 25U
+#define RK_GRIP_OFFSET_MS 18U
 #define RK_STATUS_FRAME_SIZE (RK_PROTOCOL_HEADER_SIZE + RK_STATUS_PAYLOAD_SIZE + RK_PROTOCOL_CRC_SIZE)
 #if RK_STATUS_FRAME_SIZE > RK_TXQ_MAXLEN
 #error Chassis status must fit in one TX queue item
@@ -80,14 +82,13 @@ static void publish_telemetry(uint32_t slot)
         rk_link_send_status(&snapshot);
         if (!snapshot.segments.token) rk_tx_nav_status(&snapshot);
 #if SERVO_ENABLE
-        rk_link_send_gripper_status();
         if (slot % 4U == 0U)
             rk_link_send_gripper_cal_status();
 #endif
         if (slot % 20U == 0U) rk_link_send_diag_status();
     }
     /* 视觉伺服需要高频位置/状态：X、R 每 50ms(20Hz) 上报，Z 每 100ms(10Hz, 奇数拍)。
-     * 偶数拍最多 5 帧底盘/夹爪/诊断 + 2 帧臂 = 7 帧 < RK_TXQ_DEPTH(8)。 */
+     * 偶数拍最多 6 帧，夹爪位置错峰独立上报。 */
     if (snapshot.segments.token) rk_tx_segment_status(&snapshot.segments);
     arm_status_t arm_status;
     if ((slot & 1U) != 0U && arm_get_status(ARM_AXIS_Z, &arm_status))
@@ -213,6 +214,11 @@ void rk_tx_task(void *argument)
 {
     uint32_t slot = 0U;
     uint32_t next_publish = osKernelGetTickCount();
+#if SERVO_ENABLE
+    /* 18 and 43 ms: keep clear of the 50 ms batch even with a
+     * full OPS line and ACKs on both links. */
+    uint32_t next_grip = next_publish + RK_GRIP_OFFSET_MS;
+#endif
     (void)argument;
     rk_tx_thread = osThreadGetId();
     for (;;) {
@@ -220,6 +226,15 @@ void rk_tx_task(void *argument)
         safety_beat(SAFETY_BEAT_RKTX);
         rk_tx_service(now);
         rk_tx_debug_service(now);
+#if SERVO_ENABLE
+        /* Service one frame per deadline, never a burst after a late wake.
+         * ACK queues keep priority over all periodic traffic. */
+        if ((int32_t)(now - next_grip) >= 0) {
+            rk_link_send_gripper_status();
+            next_grip += RK_GRIP_PERIOD_MS;
+            if ((int32_t)(now - next_grip) >= 0) next_grip = now + RK_GRIP_PERIOD_MS;
+        }
+#endif
         if ((int32_t)(now - next_publish) >= 0) {
             publish_telemetry(slot++);
             next_publish += 50U;
@@ -228,6 +243,9 @@ void rk_tx_task(void *argument)
         rk_tx_service(osKernelGetTickCount());
         rk_tx_debug_service(osKernelGetTickCount());
         uint32_t wake = next_publish;
+#if SERVO_ENABLE
+        if ((int32_t)(next_grip - wake) < 0) wake = next_grip;
+#endif
         uint32_t primary_deadline = rk_tx_abort.pending ?
             rk_tx_abort.deadline : rk_tx_deadline_ms;
         uint32_t debug_deadline = rk_debug_tx_abort.pending ?

@@ -373,8 +373,7 @@ static void test_rotate_gate(void)
     arm_execute(29U, r, 22001);
     arm_execute(29U, z, 0);
     assert(g_r_safe_z_mm == 50.0f);
-    /* R5.4 tolerates encoder scatter, never a low Z target. Model the
-     * settled commanded height as well as the live encoder in this rig. */
+    /* R5.12: both commanded and measured Z must reach the floor. */
     g[z].target_mm = 49.0f;
     g[z].pos_mm = 49.0f;
     const uint8_t ops[] = {ARM_CMD_MOVE_ABS, ARM_CMD_JOG, ARM_CMD_SET_VEL};
@@ -384,13 +383,22 @@ static void test_rotate_gate(void)
         assert(g[r].state == ARM_STATE_READY && g[r].last_reject == ARM_REJECT_Z_LOW);
     }
     g[z].pos_mm = 50.0f;
+    g[z].pos_tenths = arm_mm_to_tenths(z,g[z].pos_mm);
     assert(!arm_z_safe_for_rotate());
     g[z].target_mm = 50.0f;
     g[z].pos_mm = 48.99f;
     assert(!arm_z_safe_for_rotate());
     g[z].pos_mm = 49.0f;
-    assert(arm_z_safe_for_rotate());
+    assert(!arm_z_safe_for_rotate());
+    g[z].pos_mm = 49.99f;
+    assert(!arm_z_safe_for_rotate());
+    for (unsigned i = 0; i < sizeof(ops); ++i) {
+        g[r].last_reject = ARM_REJECT_NONE;
+        arm_execute(ops[i], r, 1000);
+        assert(g[r].state == ARM_STATE_READY && g[r].last_reject == ARM_REJECT_Z_LOW);
+    }
     g[z].pos_mm = 50.0f;
+    assert(arm_z_safe_for_rotate());
     arm_execute(ARM_CMD_MOVE_ABS, r, 1000);
     assert(g[r].state == ARM_STATE_MOVING && g[r].last_reject == ARM_REJECT_NONE);
     for (unsigned i = 0; i < sizeof(ops); ++i) {
@@ -414,6 +422,7 @@ static void test_rotate_gate(void)
     assert(g_r_safe_z_mm == 220.0f && !arm_z_safe_for_rotate());
     arm_execute(29U, r, 0);
     g[z].pos_mm = 0.0f;
+    g[z].pos_tenths = 0;
     assert(arm_get_status(r, &echo) && echo.r_rotate_min_z_cmm == 0U);
     assert(g_r_safe_z_mm == 0.0f && arm_z_safe_for_rotate());
     g[z].homed = 0;

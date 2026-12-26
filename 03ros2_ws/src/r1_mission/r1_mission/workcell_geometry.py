@@ -146,6 +146,14 @@ def model_for(poses):
         view = reference.get("view_pose") if isinstance(reference, dict) else None
         if not isinstance(view, dict) or any(view.get(k) != getattr(poses.place_view, k) for k in "xrz"):
             raise ValueError("手眼观测位已改变，请重新扫描并解算")
+    if reference and any(k in reference for k in ("turntable_model", "fine_binding", "three_ring_drop")):
+        from .hand_eye import _binding
+        from dataclasses import asdict
+        raw = reference.get("turntable_model")
+        report = reference.get("three_ring_drop")
+        if (not isinstance(raw, dict) or not isinstance(report, dict)
+                or reference.get("fine_binding") != _binding(poses.hand_eye_scan, asdict(model), raw)):
+            raise ValueError("三环精校、转盘模型与扫描不匹配，请重新绑定")
     return model
 
 
@@ -165,11 +173,16 @@ def ring_observation(poses, idx, stacked=False, pixels=(), *, ground_plane=False
     if type(idx) is not int or idx not in (1, 2, 3):
         raise ValueError("环号无效")
     model = model_for(poses)
-    from .camera_ops_extrinsic import active, ground_pixels, principal_point
+    from .camera_ops_extrinsic import active, ground_pixels, principal_point, OuterRings, outer_for_stack
     ext = active(poses)
     if ext:
         if not pixels:
             raise ValueError("看图直抓需要本次完整三环像素，禁止使用旧工位基准")
+        if isinstance(pixels, OuterRings):
+            if not stacked or not outer_for_stack(poses):
+                raise ValueError("外圈观测位与二层不一致，禁止使用地面像素")
+            pts = ground_pixels(ext, pixels, stacked=False, image_order=True)
+            return model, pts[idx-1], poses.work_z.get(Z_KEYS[2]), "二层外圈三环实测"
         if ground_plane:
             # Labelled ground coordinates from the registration that updated OPS.
             # A stacked exposure has already been projected about (cx, cy).
@@ -181,6 +194,10 @@ def ring_observation(poses, idx, stacked=False, pixels=(), *, ground_plane=False
                                 scan=getattr(poses, "hand_eye_scan", None))
         source = "二层反投影" if stacked else "三环实测"
         return model, pts[idx-1], poses.work_z.get(Z_KEYS[2 if stacked else 1]), source
+    if ground_plane:
+        reference = ((poses.visual_docs.get("rings") or {}).get("reference") or {}).get("ring_centers_px")
+        pts = check_ring_geometry(pixels, reference)
+        return model, pts[idx-1], poses.work_z.get(Z_KEYS[2 if stacked else 1]), "补行程地面复拍"
     layer = "stacking" if stacked else "rings"
     ground = poses.visual_docs.get("rings") or {}
     doc = poses.visual_docs.get(layer) or {}
@@ -213,7 +230,10 @@ def ring_observation(poses, idx, stacked=False, pixels=(), *, ground_plane=False
 
 def ring_solution(poses, idx, stacked=False, pixels=()):
     model, uv, z, source = ring_observation(poses, idx, stacked, pixels)
-    x, r = model.inverse(*uv, limits=poses.limits)
+    from .speed_accuracy import trim_for
+    dx, dr = trim_for(poses, idx)
+    x, r = model.inverse(*uv)
+    x, r = checked("x", x+dx, poses.limits), checked("r", r+dr, poses.limits)
     return dict(x=x, r=r, z=z, source=source)
 
 

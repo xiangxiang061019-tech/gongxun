@@ -157,7 +157,8 @@ def test_logged_residual_and_hard_stop(tmp_path, calibration):
     if calibration:
         assert math.hypot(dx, dy) > .65 and not any(any(v) for _, v in r.commands)
     else:
-        assert math.hypot(dx, dy) <= .65 and abs(yaw) <= .15
+        assert math.hypot(dx, dy) <= 2. and abs(yaw) <= .35
+        assert not any(any(v) for _, v in r.commands)
     r.field.clearance = lambda pose: .0039
     with pytest.raises(MotionError, match="净空"):
         safe_target(r.field, r.true, target, exact=True)
@@ -166,7 +167,8 @@ def test_logged_residual_and_hard_stop(tmp_path, calibration):
     assert not any(r.vel_out)
 
 
-@pytest.mark.parametrize("layer,limit", [("rings",3.5), ("stacking",3.5), ("turntable",4.5)])
+@pytest.mark.parametrize("layer,limit", [("rings",3.5), ("stacking",3.5), ("turntable",4.5),
+                                          ("rings",5.5), ("stacking",5.5), ("turntable",6.)])
 def test_worst_is_removed_instead_of_oldest(layer, limit):
     frames = [(((x, 0.),), 543., i) for i, x in enumerate((0., -limit, 19., 0., limit))]
     assert _median_frame(frames, False, layer) is None
@@ -225,9 +227,16 @@ def test_origin_boundary_is_inclusive(tmp_path, stage, limit):
     assert r.store.read(r.layer)["micro_calibration"]["complete"]
 
 
-@pytest.mark.parametrize("speed,angle,ok", [(44.,2.,True), (44.2,1.9,False), (34.,2.1,False)])
+@pytest.mark.parametrize("speed,angle,ok", [
+    (44.,2.,True), (44.2,1.9,False), (34.,2.1,False),
+    (44.2,1.9,True), (34.,2.1,True), (55.2,1.9,False), (34.,3.6,False),
+])
 def test_formal_deviation_window_and_precision(tmp_path, speed, angle, ok):
     r = Replay(tmp_path, "ROUGH_1", angle, speed-30.)
+    # A precision finish retains the original window. Exercise both modes at the same inputs.
+    r.drive.precision_finish = (speed, angle, ok) in {
+        (44., 2., True), (44.2, 1.9, False), (34., 2.1, False),
+    }
     r.set_arm("rings")
     r.drive.wait()
     r.leg, r.start, r.t0, r.active = "微动 Y", r.true, r.time, True
@@ -238,7 +247,9 @@ def test_formal_deviation_window_and_precision(tmp_path, speed, angle, ok):
         x, y, yaw = displacement(result, target)
         assert math.hypot(x,y) <= .65 and abs(yaw) <= .15
     else:
-        with pytest.raises(MotionError, match="dist_limit_mm=44.000.*yaw_limit_deg=2.000"):
+        window = ("dist_limit_mm=44.000.*yaw_limit_deg=2.000" if r.drive.precision_finish
+                  else "dist_limit_mm=55.000.*yaw_limit_deg=3.500")
+        with pytest.raises(MotionError, match=window):
             r.drive.move(target)
     assert not any(r.vel_out)
 

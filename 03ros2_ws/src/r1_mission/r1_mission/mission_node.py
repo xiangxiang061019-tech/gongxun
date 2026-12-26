@@ -63,7 +63,7 @@ from .ops_controller import settings_snapshot
 from .run_recorder import (
     BASE_CONTROL_PARAMETERS, SMOOTHER_CONTROL_PARAMETERS, RunRecorder, load_config_snapshot,
 )
-from .station_ops import StationOpsRunner
+from .station_ops import StationOpsRunner, station_dwell
 from .below_grab import MaterialFrame, valid_material_report
 from .task_code import parse_task_code
 from .visual_align import DEFAULT_ALIGN_CONFIG_PATH, StationAlignConfig
@@ -500,6 +500,7 @@ class MissionNode(Node):
             stop_requested=self._arm_stop_reason,
             sleep_fn=self._sleep_interruptible,
         )
+        self.arm_executor.require_live_gripper = True
         self.station_ops = StationOpsRunner(
             set_vision_mode=self._set_vision_mode,
             publish_twist=self._publish_station_twist,
@@ -1006,12 +1007,22 @@ class MissionNode(Node):
         self, future, timeout_s: float, *, cancelable: bool = True
     ) -> bool:
         deadline = time.monotonic() + timeout_s
+        # The arm and camera services return on another executor worker.
+        # Wake on the real completion instead of charging a 20 ms sleep to
+        # every short RPC. Leave the cancellable navigation path unchanged.
+        wake = None
+        if not cancelable and callable(getattr(future, "add_done_callback", None)):
+            wake = threading.Event()
+            future.add_done_callback(lambda _: wake.set())
         while rclpy.ok() and not future.done():
             if cancelable and self._cancel_event.is_set():
                 return False
             if time.monotonic() >= deadline:
                 return False
-            time.sleep(0.02)
+            if wake is None:
+                time.sleep(0.02)
+            else:
+                wake.wait(min(.02, max(0., deadline-time.monotonic())))
         return future.done()
 
     def _trigger(self, client, timeout, label):
@@ -1298,6 +1309,11 @@ class MissionNode(Node):
         with self._station_lock:
             self._lower_gripper = {
                 "pos": int(pos),
+                "speed": struct.unpack_from("<H", raw, 18)[0],
+                "age_ms": struct.unpack_from("<H", raw, 4)[0],
+                "cal_active": bool(flags & 4),
+                "valid": bool(flags & 2),
+                "err_status": int(raw[26]),
                 "err": int(err),
                 "online": bool(flags & 0x01),
                 "moving": bool(moving),
@@ -1376,6 +1392,7 @@ class MissionNode(Node):
             self._workcell_poses.tray_turntable.require(self._workcell_poses.limits)
         self.arm_executor.poses = self._workcell_poses
         self.arm_executor._sent.clear()
+        self.arm_executor._held_xr = self.arm_executor._staged_tray = None
         self.arm_executor.move_to_travel()
 
     def _on_set_parameters(self, params):
@@ -1426,6 +1443,7 @@ class MissionNode(Node):
         self._workcell_poses = poses
         self.arm_executor.poses = poses
         self.arm_executor._sent.clear()
+        self.arm_executor._held_xr = self.arm_executor._staged_tray = None
         self.arm_executor.move_to_travel()
 
     def _make_station_session(self, stage):
@@ -1517,7 +1535,7 @@ class MissionNode(Node):
         if stage not in FIXED or cp is None or cp.stage != stage:
             raise DriveError(f"{stage} 不是当前固定站，禁止 Update_OPS")
         from .ops_calibration import pose_mm
-        from .camera_ops_extrinsic import active, MAX_MM, STACK_MM, register_ground
+        from .camera_ops_extrinsic import active, RUNTIME_RING_MM, STACK_MM, register_ground
         ext = active(getattr(getattr(self, "arm_executor", None), "poses", None))
         truth = getattr(align_res, "true_pose", None)
         limit = 1.2
@@ -1526,8 +1544,9 @@ class MissionNode(Node):
         if truth is not None:
             from .ring_assist import check_envelope
             from .station_nudge import safe_target
-            stacked = stage == "STORAGE_2" and not getattr(self, "_active_align_only", False)
-            limit = STACK_MM if stacked else MAX_MM
+            stacked = (stage == "STORAGE_2" and not getattr(self, "_active_align_only", False)
+                       and not getattr(align_res, "outer_rings", False))
+            limit = STACK_MM if stacked else RUNTIME_RING_MM
             check_envelope(map_pose(cp), truth)
             safe_target(self.drive.field, truth, truth, exact=True)
             if not self._ops_corrector.cfg.correct_yaw or len(align_res.ring_pixels) != 3:
@@ -1537,10 +1556,10 @@ class MissionNode(Node):
                     or abs(fit.max_mm-align_res.xy_mm) > 1.e-6 or abs(fit.angle_deg-align_res.angle_deg) > 1.e-6):
                 raise DriveError("三环真值或残差与静态观测不一致，禁止 Update_OPS")
         # A direct frame reports 3-point shape residuals, not a parking
-        # error. The angular bound covers the 3 mm middle-point gate.
+        # error. Check local angular scatter, not the independently verified mount angle.
         if (not align_res.aligned or align_res.stage != stage or align_res.fallback
                 or not 0. <= align_res.xy_mm <= limit
-                or not 0. <= align_res.angle_deg <= (1.25 if truth is not None else .4)):
+                or not 0. <= align_res.angle_deg <= (math.degrees(math.atan2(limit, 138.))+.1 if truth is not None else .4)):
             raise DriveError("固定站视觉残差未达标，禁止 Update_OPS")
         self._wait_arm_window()
         with self._ops_lock:
@@ -2064,7 +2083,10 @@ class MissionNode(Node):
                     )
                     return self._mission_failed(goal_handle, result, str(exc))
 
-            if not self._wait_cancelable(checkpoint.dwell_s):
+            # Only shorten the scripted pause after a completed workcell step.
+            # Keep the OPS rest checks and navigation-only timing untouched.
+            dwell_s = station_dwell(checkpoint.dwell_s, self.enable_station_ops and not align_only)
+            if not self._wait_cancelable(dwell_s):
                 self.recorder.record_leg(
                     index=index,
                     stage=checkpoint.stage,
@@ -2083,7 +2105,7 @@ class MissionNode(Node):
                 target_pose=map_pose(checkpoint),
                 metrics=self.drive.last_leg_metrics,
                 ok=True,
-                dwell_s=checkpoint.dwell_s,
+                dwell_s=dwell_s,
             )
 
         result.success = True
