@@ -1,500 +1,451 @@
 #include "ops9_control.h"
+#include "app_config.h"
+#include "calibration.h"
+#include "usart.h"
 #include <math.h>
 #include <string.h>
 
-static control_para_t control_para;
-#if !OPS9_ENCODER_ENABLED
-static float last_yaw;
+/* The sample, validated angle and command service share a foreground tick.
+ * Thus each angle consumes an entire prefix. Projections never pop data.
+ * A slot stores one ms of signed Q8 pulses and a Q30 radian increment.
+ * 350 * 65535 * 256 * 2^30 fits int64_t. */
+#define ONE 1073741824
+#define INV_ONE (1.0f / (float)ONE)
+#define TAU (2.0f * OPS9_PI)
+typedef struct { int32_t a, b, rate; } interval_t;
+typedef struct { int64_t ca, cb, sa, sb; } sums_t;
+typedef struct {
+    sums_t sum;
+    int32_t c, s, cos_tail_q32, sin_q32, arc_tail_q32, previous;
+} gyro_run_t;
+typedef struct { float x, y; } xy_t;
+
+static interval_t pending_wheels[OPS9_BRIDGE_MS];
+_Static_assert(sizeof(interval_t) == 12U && OPS9_BRIDGE_MS >= 350U, "replay budget");
+static uint16_t pending, epoch_id;
+static gyro_run_t preview;
+static int64_t pending_angle;
+static uint32_t last_tick;
+static uint8_t ops9_direction, valid, degraded, loaded, hold, rate_history, moving;
+static const IMU_para_t *sensor;
+static ops9_cal_t geometry;
+static float ax, bx, ay, by;
+static xy_t lever, confirmed, residual;
+static int32_t origin_x, origin_y, yaw_turns;
+static float yaw_origin, yaw_left, epoch_yaw;
+static ops_position_t held;
+
+static void rotate_direction(float *x, float *y)
+{
+    float a = *x, b = *y;
+    if (ops9_direction == 0U) { *x = -a; *y = -b; }
+    else if (ops9_direction == 1U) { *x = -b; *y = a; }
+    else if (ops9_direction == 3U) { *x = b; *y = -a; }
+}
+
+static void configure_solver(void)
+{
+    float a = geometry.alpha[0], b = geometry.alpha[1];
+    float m = TAU * OPS9_WHEEL_RADIUS_M / (256.0f * OPS9_ENCODER_PULSES * sinf(b - a));
+    ax = m * geometry.scale[0] * sinf(b);
+    bx = -m * geometry.scale[1] * sinf(a);
+    ay = -m * geometry.scale[0] * cosf(b);
+    by = m * geometry.scale[1] * cosf(a);
+    rotate_direction(&ax, &ay);
+    rotate_direction(&bx, &by);
+    /* v9/R11: convert solver X to forward in the body frame before yaw. */
+    ax = -ax;
+    bx = -bx;
+    lever.x = geometry.lx;
+    lever.y = geometry.ly;
+    rotate_direction(&lever.x, &lever.y);
+}
+
+/* l is O->P in forward/left axes. Recover O by adding (R0 - R1) l. */
+static xy_t lever_delta(float start, float end)
+{
+    xy_t d = {0};
+    if ((lever.x != 0.0f || lever.y != 0.0f) && start != end)
+    {
+        float c = cosf(start) - cosf(end), s = sinf(start) - sinf(end);
+        d.x = c * lever.x - s * lever.y;
+        d.y = s * lever.x + c * lever.y;
+    }
+    return d;
+}
+
+static xy_t world_add(xy_t p, float dx, float dy, float yaw)
+{
+    float c = cosf(yaw), s = sinf(yaw);
+    p.x += dx * c - dy * s;
+    p.y += dx * s + dy * c;
+    return p;
+}
+
+static float sinc_half(float d)
+{
+    float q = d * d;
+    if (q > 0.25f) return sinf(0.5f * d) / (0.5f * d);
+    return 1.0f - q * (1.0f / 24.0f) + q * q * (1.0f / 1920.0f)
+                - q * q * q * (1.0f / 322560.0f);
+}
+
+static inline int32_t rounded30(int64_t p)
+{
+    return (int32_t)((p + (1LL << 29)) >> 30);
+}
+
+/* Moving a small Q30 factor to Q32 preserves ties and puts the
+ * rounded result in the high word. |small| <= 0.07 radians in Q30. */
+static inline int32_t rounded32(int64_t p)
+{
+    return (int32_t)((p + (1LL << 31)) >> 32);
+}
+
+static inline int32_t small_mul30(int32_t a, int32_t small)
+{
+    return rounded32((int64_t)a * (small * 4));
+}
+
+static void reset_run(gyro_run_t *g)
+{
+    g->sum = (sums_t){0};
+    g->c = ONE;
+    g->s = 0;
+    g->previous = INT32_MAX;
+}
+
+static inline void add_pulses(sums_t *sum, const interval_t *w, int32_t c, int32_t s)
+{
+    sum->ca += (int64_t)w->a * c;
+    sum->cb += (int64_t)w->b * c;
+    sum->sa += (int64_t)w->a * s;
+    sum->sb += (int64_t)w->b * s;
+}
+
+/* tan(d/2)/(d/2) = 1 + tail. The small positive tail fits signed
+ * Q32. This equals rounded30(x*(ONE+tail_q30)) bit for bit, with the
+ * fractional product in the low half of a native long multiply. */
+static inline int32_t arc_weight(int32_t x, int32_t tail_q32)
+{
+    return x + rounded32((int64_t)x * tail_q32);
+}
+
+/* Integrate a varying gyro history one millisecond at a time. The
+ * midpoint phasor times sinc(d/2) equals the endpoint average times
+ * tan(d/2)/(d/2). For replay, |d| <= 0.035 + pi/90. */
+#if defined(__ARMCC_VERSION)
+__attribute__((always_inline))
 #endif
-
-static float shortest_yaw_delta(float from_rad, float to_rad)
+static inline void gyro_step(gyro_run_t *g, const interval_t *w, int32_t d)
 {
-    float delta = to_rad - from_rad;
-    if (delta < -OPS9_PI) delta += 2.0f * OPS9_PI;
-    else if (delta > OPS9_PI) delta -= 2.0f * OPS9_PI;
-    return delta;
-}
-
-#if OPS9_ENCODER_ENABLED
-/* Each sample spans at least one tick. Reserve one FIFO slot. */
-#define ODOM_WHEEL_QUEUE_LEN (OPS9_ODOM_MAX_YAW_GAP_MS + 2U)
-/* Bounded replay spans multiple foreground passes at a slow IMU rate. */
-#define ODOM_MAX_REPLAY_AGE_MS (OPS9_ODOM_MAX_YAW_GAP_MS + 20U)
-typedef struct
-{
-    encoder_sample_t wheels;
-    uint8_t direction;
-} odom_step_t;
-
-static odom_step_t pending_wheels[ODOM_WHEEL_QUEUE_LEN];
-static uint16_t wheel_head, wheel_tail;
-static uint8_t ops9_direction;
-static imu_heading_sample_t yaw_left, yaw_right;
-static uint8_t have_yaw_right;
-static float yaw_rate_rad_per_ms;
-static float yaw_left_continuous, yaw_right_continuous;
-static uint8_t solver_direction;
-static uint8_t solver_direction_valid;
-static float solver_sine0, solver_cosine0, solver_sine1, solver_cosine1;
-static float solver_inv_det;
-
-/* Compare nearby uint32_t ticks without signed overflow or losing wrap. */
-static uint8_t tick_before(uint32_t a, uint32_t b)
-{
-    return (uint8_t)((uint32_t)(a - b) >= 0x80000000U);
-}
-
-static void encoder_angles(uint8_t direction, float *alpha0, float *alpha1)
-{
-    /* Keep the four historical mounting-direction conventions, but express
-     * each one as two measurement directions for the inverse solver. */
-    *alpha0 = OPS9_ENCODER0_ALPHA_RAD;
-    *alpha1 = OPS9_ENCODER1_ALPHA_RAD;
-    switch (direction)
+    int32_t c = g->c, s = g->s, nc, ns;
+    if (d != g->previous)
     {
-        case 0U:
-            *alpha0 += OPS9_PI;
-            *alpha1 += OPS9_PI;
-            break;
-        case 1U:
-            *alpha0 += OPS9_PI / 2.0f;
-            *alpha1 += OPS9_PI / 2.0f;
-            break;
-        case 3U:
-            *alpha0 += 3.0f * OPS9_PI / 2.0f;
-            *alpha1 -= OPS9_PI / 2.0f;
-            break;
-        case 2U:
-        default:
-            break;
+        /* The squares are nonnegative. Share the second and fourth
+         * order terms across sin, cos and the midpoint weight. */
+        uint32_t q = (uint32_t)small_mul30(d, d);
+        uint32_t q4 = (uint32_t)small_mul30((int32_t)q, (int32_t)q);
+        /* |d| < .07 makes q4 < 26000. Ceil(2^22/120) and ceil(2^20/24)
+         * give exact quotients on [0,65535] with just 32-bit products.
+         * The errors in the numerators are 56*q4 and 8*q4, each below
+         * the respective power of two, even at UINT16_MAX. */
+        int32_t q6 = (int32_t)(q / 6U);
+        int32_t q4_120 = (int32_t)((q4 * 34953U) >> 22);
+        int32_t q4_24 = (int32_t)((q4 * 43691U) >> 20);
+        g->cos_tail_q32 = 4 * (q4_24 - (int32_t)(q >> 1));
+        g->sin_q32 = 4 * (d + small_mul30(d, q4_120 - q6));
+        g->arc_tail_q32 = 4 * ((q6 >> 1) + q4_120);
+        g->previous = d;
     }
+    /* The unit term of cos(d) is exact. Only its tail and sin(d)
+     * enter the two rounded products, algebraically identical to Q30. */
+    nc = c + rounded32((int64_t)c * g->cos_tail_q32 - (int64_t)s * g->sin_q32);
+    ns = s + rounded32((int64_t)s * g->cos_tail_q32 + (int64_t)c * g->sin_q32);
+    add_pulses(&g->sum, w, arc_weight(c + ((nc - c) >> 1), g->arc_tail_q32),
+                           arc_weight(s + ((ns - s) >> 1), g->arc_tail_q32));
+    g->c = nc;
+    g->s = ns;
 }
 
-static uint8_t solve_body_displacement(uint8_t direction, float d0, float d1,
-    float delta_yaw, float *dx, float *dy)
+/* Constant endpoint-interpolated motion. Apply the common half-step
+ * rotation and sinc exactly once, after accumulating both pulse trains. */
+static sums_t sum_run(float rate)
 {
-    float corrected0, corrected1;
-    if (solver_direction_valid == 0U || solver_direction != direction)
+    int32_t c = ONE, s = 0;
+    int32_t dc = (int32_t)(cosf(rate) * (float)ONE);
+    int32_t ds = (int32_t)(sinf(rate) * (float)ONE);
+    sums_t sum = {0};
+    uint32_t i;
+    for (i = 0U; i < pending; ++i)
     {
-        float alpha0, alpha1, determinant;
-        encoder_angles(direction, &alpha0, &alpha1);
-        solver_sine0 = sinf(alpha0);
-        solver_cosine0 = cosf(alpha0);
-        solver_sine1 = sinf(alpha1);
-        solver_cosine1 = cosf(alpha1);
-        determinant = solver_cosine0 * solver_sine1 - solver_sine0 * solver_cosine1;
-        if (fabsf(determinant) < OPS9_POSE_DET_MIN) return 0U;
-        solver_inv_det = 1.0f / determinant;
-        solver_direction = direction;
-        solver_direction_valid = 1U;
+        int32_t nc = rounded30((int64_t)c * dc - (int64_t)s * ds);
+        int32_t ns = rounded30((int64_t)s * dc + (int64_t)c * ds);
+        add_pulses(&sum, &pending_wheels[i], c, s);
+        c = nc;
+        s = ns;
     }
-
-    corrected0 = d0 - OPS9_ENCODER0_ROT_COEFF_M * delta_yaw;
-    corrected1 = d1 - OPS9_ENCODER1_ROT_COEFF_M * delta_yaw;
-    *dx = (corrected0 * solver_sine1 - solver_sine0 * corrected1) * solver_inv_det;
-    *dy = (solver_cosine0 * corrected1 - corrected0 * solver_cosine1) * solver_inv_det;
-    return 1U;
+    return sum;
 }
 
-static uint8_t append_wheels(uint8_t direction, const encoder_sample_t *sample)
+static xy_t displacement(const sums_t *sum, float half_step)
 {
-    uint16_t next = (uint16_t)((wheel_head + 1U) % ODOM_WHEEL_QUEUE_LEN);
-    if (next == wheel_tail ||
-        (uint32_t)(sample->end_ms - sample->start_ms) > ODOM_MAX_REPLAY_AGE_MS)
-        return 0U;
-    pending_wheels[wheel_head].wheels = *sample;
-    pending_wheels[wheel_head].direction = direction;
-    wheel_head = next;
-    return 1U;
+    /* R(yaw0) R(phi) acts on the forward/left columns for both paths. */
+    float ca = (float)sum->ca * INV_ONE, cb = (float)sum->cb * INV_ONE;
+    float sa = (float)sum->sa * INV_ONE, sb = (float)sum->sb * INV_ONE;
+    float x = ax * ca + bx * cb - ay * sa - by * sb;
+    float y = ay * ca + by * cb + ax * sa + bx * sb;
+    float m = sinc_half(half_step);
+    return world_add((xy_t){0}, x * m, y * m, yaw_left + yaw_origin + 0.5f * half_step);
 }
 
-static uint8_t integrate_wheels(uint32_t capture_ms)
+static void clear_history(void)
 {
-    unsigned budget = OPS9_ODOM_STEPS_PER_TASK;
-    const float scale = 2.0f * OPS9_PI * OPS9_WHEEL_RADIUS_M / OPS9_ENCODER_PULSES;
-    while (wheel_tail != wheel_head && budget > 0U)
+    pending = moving = 0U;
+    rate_history = 1U;
+    pending_angle = 0;
+    reset_run(&preview);
+}
+
+static float sensor_rate(void)
+{
+    if (!sensor->rate_available || sensor->zupt) return 0.0f;
+    return (sensor->gyro_z_dps - sensor->gyro_z_bias_dps) * (0.001f * OPS9_RAD_PER_DEG);
+}
+
+static void append_interval(int32_t a, int32_t b, int32_t rate)
+{
+    interval_t *w = &pending_wheels[pending++];
+    w->a = a;
+    w->b = b;
+    w->rate = rate;
+    pending_angle += rate;
+    if (a || b) moving = 1U;
+    gyro_step(&preview, w, rate);
+}
+
+static uint8_t append_wheels(const wheel_sample_t *sample, uint32_t dt)
+{
+    int32_t a = sample->count[0], b = sample->count[1];
+    int32_t rate = (int32_t)(sensor_rate() * (float)ONE);
+    if (!dt || dt > OPS9_BRIDGE_MS - pending ||
+        a < -65535 || a > 65535 || b < -65535 || b > 65535) return 0U;
+    rate_history &= sensor->rate_available;
+    a *= 256;
+    b *= 256;
+    if (dt == 1U) append_interval(a, b, rate);
+    else
     {
-        const odom_step_t *step = &pending_wheels[wheel_tail];
-        const encoder_sample_t *sample = &step->wheels;
-        const uint8_t direction = step->direction;
-        const uint32_t start_ms = control_para.pose_tick_ms;
-        uint32_t end_ms, segment_ms, interval_ms;
-        float fraction, delta_yaw, heading, dx, dy;
-
-        if (!tick_before(start_ms, sample->end_ms) || tick_before(start_ms, sample->start_ms) ||
-            (uint32_t)(capture_ms - start_ms) > ODOM_MAX_REPLAY_AGE_MS)
-            return 0U;
-        if (have_yaw_right == 0U)
+        /* A late poll supplies one aggregate. Split it uniformly, without
+         * losing the remainder or fabricating extra net pulses. */
+        int32_t n;
+        for (n = (int32_t)dt; n > 0; --n)
         {
-            imu_heading_result_t result = IMU_heading_take(&yaw_right);
-            if (result == IMU_HEADING_EMPTY) break; /* Never extrapolate. */
-            if (result == IMU_HEADING_LOST) return 0U;
-            --budget;
-            if (yaw_right.tick_ms == yaw_left.tick_ms)
+            int32_t da = a / n, db = b / n;
+            append_interval(da, db, rate);
+            a -= da;
+            b -= db;
+        }
+    }
+    return 1U;
+}
+
+static void integrate_wheels(float right)
+{
+    int32_t wraps = 0;
+    /* A 2000 dps gyro can reach a half turn in just 90 ms. Select
+     * the turn count independently of the stream degradation limit. */
+    uint8_t history = (uint8_t)(rate_history && pending >= 90U);
+    float measured = history ? (float)pending_angle * INV_ONE : 0.0f;
+    float delta = right - yaw_left;
+    while (delta - measured > OPS9_PI) { delta -= TAU; --wraps; }
+    while (delta - measured < -OPS9_PI) { delta += TAU; ++wraps; }
+    if (moving)
+    {
+        float rate = (delta - measured) / (float)pending;
+        xy_t step, next;
+        if (history)
+        {
+            int32_t correction = (int32_t)(rate * (float)ONE);
+            gyro_run_t run;
+            uint32_t i;
+            reset_run(&run);
+            for (i = 0; i < pending; ++i)
             {
-                yaw_left_continuous += shortest_yaw_delta(yaw_left.yaw_rad, yaw_right.yaw_rad);
-                yaw_left = yaw_right;
-                continue;
+                const interval_t *w = &pending_wheels[i];
+                gyro_step(&run, w, w->rate + correction);
             }
-            interval_ms = (uint32_t)(yaw_right.tick_ms - yaw_left.tick_ms);
-            if (interval_ms > OPS9_ODOM_MAX_YAW_GAP_MS) return 0U;
-            delta_yaw = shortest_yaw_delta(yaw_left.yaw_rad, yaw_right.yaw_rad);
-            yaw_rate_rad_per_ms = delta_yaw / (float)interval_ms;
-            yaw_right_continuous = yaw_left_continuous + delta_yaw;
-            have_yaw_right = 1U;
-            /* Loading a bracket and applying a segment are both bounded work. */
-            if (budget == 0U) break;
+            step = displacement(&run.sum, 0.0f);
         }
-        if (tick_before(start_ms, yaw_left.tick_ms)) return 0U;
-        if (!tick_before(start_ms, yaw_right.tick_ms))
+        else
         {
-            /* The START baseline may be later than the first buffered IMU sample. */
-            yaw_left = yaw_right;
-            yaw_left_continuous = yaw_right_continuous;
-            have_yaw_right = 0U;
-            --budget;
-            continue;
+            sums_t sum = sum_run(rate);
+            step = displacement(&sum, rate);
         }
-
-        end_ms = tick_before(yaw_right.tick_ms, sample->end_ms) ? yaw_right.tick_ms : sample->end_ms;
-        segment_ms = (uint32_t)(end_ms - start_ms);
-        /* If an overrun interval crosses a bracket boundary, apportion its
-         * pulses by duration; their exact subinterval times are unknown. */
-        fraction = (start_ms == sample->start_ms && end_ms == sample->end_ms) ? 1.0f :
-            (float)segment_ms / (float)(uint32_t)(sample->end_ms - sample->start_ms);
-        delta_yaw = yaw_rate_rad_per_ms * (float)segment_ms;
-        heading = yaw_left.yaw_rad + yaw_rate_rad_per_ms *
-            ((float)(uint32_t)(start_ms - yaw_left.tick_ms) + 0.5f * (float)segment_ms);
-        if (solve_body_displacement(direction, (float)sample->count[0] * scale * fraction,
-            (float)sample->count[1] * scale * fraction, delta_yaw, &dx, &dy) == 0U)
-            return 0U;
-
-        control_para.chassis_line.x += dx;
-        control_para.chassis_line.y += dy;
-        if (dx != 0.0f || dy != 0.0f)
-        {
-            const float s = sinf(heading);
-            const float c = cosf(heading);
-            /* Apply the measured axis polarity after rotating into world coordinates. */
-            control_para.chassis_pos.x -= dx * c - dy * s;
-            control_para.chassis_pos.y += dx * s + dy * c;
-        }
-        control_para.chassis_pos.z = end_ms == yaw_right.tick_ms ? yaw_right_continuous :
-            yaw_left_continuous + yaw_rate_rad_per_ms * (float)(uint32_t)(end_ms - yaw_left.tick_ms);
-        control_para.pose_tick_ms = end_ms;
-        if (end_ms == sample->end_ms)
-            wheel_tail = (uint16_t)((wheel_tail + 1U) % ODOM_WHEEL_QUEUE_LEN);
-        if (end_ms == yaw_right.tick_ms)
-        {
-            yaw_left = yaw_right;
-            yaw_left_continuous = yaw_right_continuous;
-            have_yaw_right = 0U;
-        }
-        --budget;
+        /* Compensated summation for long integrations. */
+        step.x -= residual.x;
+        step.y -= residual.y;
+        next.x = confirmed.x + step.x;
+        next.y = confirmed.y + step.y;
+        residual.x = (next.x - confirmed.x) - step.x;
+        residual.y = (next.y - confirmed.y) - step.y;
+        confirmed = next;
     }
-    return 1U;
-}
-#endif
-
-void Control_init(void)
-{
-    uint8_t i;
-    memset(&control_para, 0, sizeof(control_para));
-#if OPS9_ENCODER_ENABLED
-    IMU_heading_end();
-    wheel_head = wheel_tail = 0U;
-    have_yaw_right = 0U;
-    solver_direction_valid = 0U;
-    ops9_direction = OPS9_DEFAULT_DIRECTION;
-#else
-    last_yaw = 0.0f;
-#endif
-    for (i = 0U; i < 2U; ++i)
-        control_para.control_encoder_point[i] = get_encoder_para_point(i);
-    control_para.control_imu_point = get_imu_para_point();
+    yaw_turns += wraps;
+    yaw_left = right;
+    clear_history();
 }
 
-uint8_t Control_start(const IMU_para_t *imu)
+static int32_t sat32(int64_t x)
 {
-    uint32_t irq_state;
-#if OPS9_ENCODER_ENABLED
-    imu_heading_sample_t anchor;
-    if (imu->frame_valid == 0U || imu->heading_gap_ms > OPS9_ODOM_MAX_YAW_GAP_MS ||
-        (uint32_t)(HAL_GetTick() - imu->last_update_tick) > OPS9_ODOM_MAX_YAW_GAP_MS)
-        return 0U;
-#else
-    if (imu->frame_valid == 0U ||
-        (uint32_t)(HAL_GetTick() - imu->last_update_tick) > OPS9_IMU_TIMEOUT_MS)
-        return 0U;
-#endif
-    Control_init();
-    /* Keep the first heading and encoder baseline ordered with respect to
-     * USART/DMA callbacks, even if the first new frame arrives during START. */
-    irq_state = __get_PRIMASK();
-    __disable_irq();
-#if OPS9_ENCODER_ENABLED
-    if (IMU_heading_begin(&anchor) == 0U)
+    if (x >= INT32_MAX) return INT32_MAX;
+    return x <= INT32_MIN ? INT32_MIN : (int32_t)x;
+}
+
+static int32_t coordinate(int32_t origin, float metres)
+{
+    float cmm = metres * 100000.0f;
+    if (cmm >= 4294967296.0f) return INT32_MAX;
+    if (cmm <= -4294967296.0f) return INT32_MIN;
+    return sat32((int64_t)origin + (int64_t)(cmm + (cmm < 0.0f ? -0.5f : 0.5f)));
+}
+
+void Control_position(ops_position_t *position)
+{
+    float yaw = yaw_left + yaw_origin + (float)pending_angle * INV_ONE;
+    float md = yaw * (1000.0f * OPS9_DEG_PER_RAD);
+    xy_t offset = lever_delta(epoch_yaw, yaw);
+    if (hold) { *position = held; return; }
+    if (moving)
     {
-        __set_PRIMASK(irq_state);
-        return 0U;
+        xy_t d = displacement(&preview.sum, 0.0f);
+        offset.x += d.x;
+        offset.y += d.y;
     }
-    yaw_left = anchor;
-    yaw_left_continuous = anchor.yaw_rad;
-    control_para.chassis_pos.z = anchor.yaw_rad;
-#else
-    IMU_para_t latest;
-    IMU_get_snapshot(&latest);
-    if (latest.frame_valid == 0U ||
-        (uint32_t)(HAL_GetTick() - latest.last_update_tick) > OPS9_IMU_TIMEOUT_MS)
+    position->x_cmm = coordinate(origin_x, confirmed.x + offset.x);
+    position->y_cmm = coordinate(origin_y, confirmed.y + offset.y);
+    position->yaw_mdeg = sat32((int64_t)yaw_turns * 360000 +
+                               (int32_t)(md + (md < 0.0f ? -0.5f : 0.5f)));
+}
+
+static void rebase(int32_t x, int32_t y, int32_t yaw)
+{
+    float base = sensor->yaw;
+    if (sensor->age_ms && sensor->rate_available && !sensor->zupt)
     {
-        __set_PRIMASK(irq_state);
-        return 0U;
+        /* Reuse the actual gyro integral. Extrapolating the last rate over
+         * the whole interval is wrong after a reversal or a second zero. */
+        if (valid && rate_history) base = yaw_left + (float)pending_angle * INV_ONE;
+        else base += sensor_rate() * (float)sensor->age_ms;
+        while (base > OPS9_PI) base -= TAU;
+        while (base < -OPS9_PI) base += TAU;
     }
-    last_yaw = latest.yaw;
-    control_para.chassis_pos.z = last_yaw;
-#endif
-    /* START resets position, not the IMU angle reference. */
-    control_para.pose_tick_ms = Encoder_init();
-    control_para.pose_valid = 1U;
-    __set_PRIMASK(irq_state);
-    return 1U;
-}
-
-void Control_stop(void)
-{
-#if OPS9_ENCODER_ENABLED
-    IMU_heading_end();
-    wheel_head = wheel_tail = 0U;
-    have_yaw_right = 0U;
-#endif
-    control_para.pose_valid = 0U;
-    Encoder_stop();
-}
-
-void Control_task(uint8_t direction)
-{
-#if OPS9_ENCODER_ENABLED
-    encoder_sample_t sample;
-    uint8_t captured, i;
-#else
-    IMU_para_t imu;
-    (void)direction;
-#endif
-    if (control_para.pose_valid == 0U) return;
-    control_para.chassis_line.x = 0.0f;
-    control_para.chassis_line.y = 0.0f;
-#if OPS9_ENCODER_ENABLED
-    if (direction < 4U) ops9_direction = direction;
-    captured = Encoder_task(&sample);
-    if (IMU_heading_healthy() != 0U &&
-        (captured == 0U || append_wheels(ops9_direction, &sample) != 0U) &&
-        integrate_wheels(sample.end_ms) != 0U && IMU_heading_healthy() != 0U &&
-        (uint32_t)(sample.end_ms - control_para.pose_tick_ms) <= ODOM_MAX_REPLAY_AGE_MS)
+    Encoder_reset_accum();
+    clear_history();
+    confirmed = residual = (xy_t){0};
+    origin_x = x;
+    origin_y = y;
+    yaw_left = base;
+    /* Reduce in integer units before converting. This keeps even signed
+     * wire extrema precise to a millidegree without summing whole turns. */
+    if (!yaw)
     {
-        for (i = 0U; i < 2U; ++i)
-        {
-            const encoder_para_t *encoder = control_para.control_encoder_point[i];
-            control_para.wheel_para[i].angle = (float)encoder->total_count *
-                (2.0f * OPS9_PI / OPS9_ENCODER_PULSES);
-            control_para.wheel_para[i].len = control_para.wheel_para[i].angle * OPS9_WHEEL_RADIUS_M;
-            control_para.wheel_para[i].rate = encoder->rate;
-            control_para.wheel_para[i].speed = encoder->rate * OPS9_WHEEL_RADIUS_M;
-        }
+        yaw_origin = -base;
+        yaw_turns = 0;
+        epoch_yaw = 0.0f;
+    }
+    else
+    {
+        yaw_turns = yaw / 360000;
+        yaw_origin = (float)(yaw % 360000) * (OPS9_RAD_PER_DEG / 1000.0f) - base;
+        while (yaw_origin > OPS9_PI) { yaw_origin -= TAU; ++yaw_turns; }
+        while (yaw_origin < -OPS9_PI) { yaw_origin += TAU; --yaw_turns; }
+        epoch_yaw = yaw_left + yaw_origin;
+    }
+    hold = 0U;
+    valid = 1U;
+}
+
+/* Single foreground writer. ISR-visible changes are limited to the
+ * short encoder snapshot. Never touch any IMU filter or validity state. */
+void Control_zero_pose(int32_t x_cmm, int32_t y_cmm, int32_t yaw_mdeg)
+{
+    uint32_t mask = Serial_lock();
+    rebase(x_cmm, y_cmm, yaw_mdeg);
+    if (++epoch_id == 0U) epoch_id = 1U;
+    Serial_unlock(mask);
+}
+
+void Control_set_cal(const ops9_cal_t *cal, uint8_t persisted)
+{
+    ops_position_t p;
+    Control_position(&p);
+    geometry = *cal;
+    loaded = persisted;
+    configure_solver();
+    Control_zero_pose(p.x_cmm, p.y_cmm, p.yaw_mdeg);
+}
+
+void Control_init(uint8_t direction)
+{
+    loaded = Cal_load(&geometry);
+    ops9_direction = direction;
+    configure_solver();
+    epoch_id = valid = hold = 0U;
+    degraded = 1U;
+    origin_x = origin_y = yaw_turns = 0;
+    yaw_left = yaw_origin = epoch_yaw = 0.0f;
+    confirmed = residual = (xy_t){0};
+    clear_history();
+}
+
+void Control_hold(void)
+{
+    Control_position(&held);
+    valid = 0U;
+    hold = degraded = 1U;
+}
+
+void Control_tick(uint32_t now, const wheel_sample_t *wheel, const IMU_para_t *imu)
+{
+    uint32_t dt = now - last_tick;
+    uint32_t gap = imu->heading_gap_ms, slack = gap / 2U;
+    last_tick = now;
+    sensor = imu;
+    if (slack < 5U) slack = 5U;
+    degraded = (uint8_t)(!imu->frame_valid || imu->age_ms > OPS9_DEGRADED_MS ||
+        (gap && imu->age_ms > gap + slack));
+    if (imu->busy)
+    {
+        if (!wheel->quiet) hold = 0U;
         return;
     }
-#else
-    IMU_get_snapshot(&imu);
-    if (imu.frame_valid != 0U &&
-        (uint32_t)(HAL_GetTick() - imu.last_update_tick) <= OPS9_IMU_TIMEOUT_MS)
+    if (!epoch_id)
     {
-        control_para.chassis_pos.z += shortest_yaw_delta(last_yaw, imu.yaw);
-        last_yaw = imu.yaw;
-        control_para.pose_tick_ms = imu.last_update_tick;
+        if (imu->fresh) Control_zero_pose(0, 0, 0);
         return;
     }
-#endif
-    control_para.pose_valid = 0U;
-    ++control_para.imu_invalid_samples;
+    if (hold)
+    {
+        if (!wheel->quiet) hold = 0U;
+        else if (imu->fresh) rebase(held.x_cmm, held.y_cmm, held.yaw_mdeg);
+        return;
+    }
+    if (!valid) return;
+    if (!append_wheels(wheel, dt) ||
+        (pending > OPS9_ODOM_MAX_YAW_GAP_MS && !imu->rate_available))
+    {
+        valid = 0U; /* Do not claim recovery of a missing wheel trajectory. */
+        return;
+    }
+    if (imu->fresh) integrate_wheels(imu->yaw);
 }
 
-const control_para_t *get_control_para_point(void)
+const ops9_cal_t *Control_get_cal(void) { return &geometry; }
+uint16_t Control_epoch(void) { return epoch_id; }
+uint16_t Control_flags(void)
 {
-    return &control_para;
-}
-
-/* Startup/session orchestration lives in this existing build unit. */
-#include "ops9_session.h"
-#include "robot_com.h"
-#include "encoder.h"
-#include "imu.h"
-
-static ops9_session_state_t session_state;
-static uint8_t session_direction;
-#if OPS9_ENCODER_ENABLED
-static uint32_t last_reported_pose_ms;
-#endif
-static imu_hw_cal_status_t reported_hw_cal_status;
-
-static uint8_t hw_cal_active(imu_hw_cal_status_t status)
-{
-    return (uint8_t)(status == IMU_HW_CAL_STARTING ||
-        status == IMU_HW_CAL_RUNNING || status == IMU_HW_CAL_STOPPING ||
-        status == IMU_HW_CAL_TX_ERROR);
-}
-
-static void report_boot_zero_error(void)
-{
-    Robot_com_reply(IMU_boot_zero_error() == IMU_BOOT_ZERO_TX_ERROR ?
-        "ERR,IMU_ZERO_TX\r\n" : "ERR,IMU_ZERO_TIMEOUT\r\n");
-}
-
-static const char *session_name(void)
-{
-    switch (session_state)
-    {
-        case OPS9_WAIT_START: return "WAIT";
-        case OPS9_CALIBRATING: return "CALIBRATING";
-        case OPS9_RUNNING: return "RUNNING";
-        default: return "ERROR";
-    }
-}
-
-void Ops9_session_init(void)
-{
-    session_state = OPS9_WAIT_START;
-    session_direction = OPS9_DEFAULT_DIRECTION;
-    reported_hw_cal_status = IMU_HW_CAL_IDLE;
-    Robot_com_set_streaming(0U);
-    Control_init();
-    Control_stop();
-}
-
-ops9_session_state_t Ops9_session_state(void) { return session_state; }
-
-void Ops9_session_task(void)
-{
-    uint8_t command;
-    uint8_t status_requested = 0U;
-    uint8_t just_started = 0U;
-    IMU_para_t imu;
-    while (Robot_com_take_command(&command) != 0U)
-    {
-        if (command == ROBOT_CMD_START)
-        {
-            IMU_get_snapshot(&imu);
-            if (hw_cal_active(imu.hw_cal_status) != 0U)
-                Robot_com_reply("ERR,IMUCAL_ACTIVE\r\n");
-            else if (IMU_boot_zero_error() != IMU_BOOT_ZERO_NO_ERROR)
-                report_boot_zero_error();
-            else if (session_state == OPS9_RUNNING) Robot_com_reply("OK,RUNNING\r\n");
-            else if (session_state == OPS9_CALIBRATING) Robot_com_reply("OK,CALIBRATING\r\n");
-            else
-            {
-                Robot_com_set_streaming(0U);
-                Control_stop();
-                /* HWT101 handles power-on calibration internally. START only
-                 * establishes the OPS9 pose origin and begins reporting. */
-                session_state = OPS9_CALIBRATING;
-                Robot_com_reply("OK,CALIBRATING\r\n");
-            }
-        }
-        else if (command == ROBOT_CMD_STOP)
-        {
-            Robot_com_set_streaming(0U);
-            Control_stop();
-            session_state = OPS9_WAIT_START;
-            Robot_com_reply("OK,STOP\r\n");
-        }
-        else if (command == ROBOT_CMD_STATUS) status_requested = 1U;
-        else if (command == ROBOT_CMD_IMU_CAL)
-        {
-            Robot_com_set_streaming(0U);
-            Control_stop();
-            session_state = OPS9_WAIT_START;
-            if (IMU_boot_zero_error() != IMU_BOOT_ZERO_NO_ERROR)
-                report_boot_zero_error();
-            else if (IMU_boot_zero_pending() != 0U)
-                Robot_com_reply("ERR,IMU_ZERO_PENDING\r\n");
-            else if (IMU_hw_bias_calibration_start() != 0U)
-            {
-                reported_hw_cal_status = IMU_HW_CAL_STARTING;
-                Robot_com_reply("OK,IMUCAL_START,KEEP_STILL_MS=20000\r\n");
-            }
-            else Robot_com_reply("ERR,IMUCAL_BUSY\r\n");
-        }
-        else if (command == ROBOT_CMD_IMU_CAL_CANCEL)
-        {
-            IMU_get_snapshot(&imu);
-            if (hw_cal_active(imu.hw_cal_status) != 0U)
-            {
-                IMU_hw_bias_calibration_cancel();
-                Robot_com_reply("OK,IMUCAL_STOPPING\r\n");
-            }
-            else Robot_com_reply("ERR,IMUCAL_IDLE\r\n");
-        }
-        else if (command == 0x22U)
-        {
-            Robot_com_set_streaming(0U);
-            NVIC_SystemReset();
-            return;
-        }
-        else if (command >= 0x30U && command <= 0x33U)
-            session_direction = (uint8_t)(command - 0x30U);
-    }
-    IMU_get_snapshot(&imu);
-    if (imu.hw_cal_status != reported_hw_cal_status)
-    {
-        reported_hw_cal_status = imu.hw_cal_status;
-        if (imu.hw_cal_status == IMU_HW_CAL_DONE)
-            Robot_com_reply("OK,IMUCAL_DONE\r\n");
-        else if (imu.hw_cal_status == IMU_HW_CAL_CANCELLED)
-            Robot_com_reply("OK,IMUCAL_CANCELLED\r\n");
-        else if (imu.hw_cal_status == IMU_HW_CAL_TX_ERROR)
-            Robot_com_reply("ERR,IMUCAL_TX\r\n");
-    }
-    if (session_state == OPS9_CALIBRATING)
-    {
-        IMU_get_snapshot(&imu);
-        if (IMU_boot_zero_error() != IMU_BOOT_ZERO_NO_ERROR)
-        {
-            session_state = OPS9_WAIT_START;
-            report_boot_zero_error();
-        }
-        else if (IMU_boot_zero_done() != 0U && Control_start(&imu) != 0U)
-        {
-            session_state = OPS9_RUNNING;
-#if OPS9_ENCODER_ENABLED
-            last_reported_pose_ms = control_para.pose_tick_ms;
-#endif
-            Robot_com_reply("OK,READY\r\n");
-            Robot_com_set_streaming(1U);
-            just_started = 1U;
-        }
-    }
-    if (session_state == OPS9_RUNNING && just_started == 0U)
-    {
-        Control_task(session_direction);
-        if (control_para.pose_valid == 0U)
-        {
-            /* Do not stream an apparently healthy pose after losing the
-             * time-aligned wheel/heading history. A new START is required. */
-            Control_stop();
-            Robot_com_set_streaming(0U);
-            session_state = OPS9_POSE_ERROR;
-        }
-    }
-    /* Report the state after odometry has checked this tick's history. */
-    if (status_requested != 0U) Robot_com_report_status(session_name());
-    if (session_state == OPS9_RUNNING && just_started == 0U)
-    {
-#if OPS9_ENCODER_ENABLED
-        /* Do not give the last confirmed pose a new sequence while waiting
-         * for another bracket. A consumer treats each sequence as new data. */
-        if (control_para.pose_tick_ms != last_reported_pose_ms && Robot_com_send_data() != 0U)
-            last_reported_pose_ms = control_para.pose_tick_ms;
-#else
-        (void)Robot_com_send_data();
-#endif
-        if ((HAL_GetTick() % 100U) < OPS9_TASK_PERIOD_MS) Robot_com_send_imu_diagnostic();
-    }
+    return (uint16_t)((valid ? POSE_VALID : 0U) |
+                      ((degraded || !valid) ? DEGRADED : 0U) |
+                      (loaded ? CAL_LOADED_FLASH : 0U));
 }

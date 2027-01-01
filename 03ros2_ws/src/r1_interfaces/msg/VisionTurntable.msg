@@ -1,0 +1,9 @@
+int64 exposure_ns
+bool detected
+float32 cx
+float32 cy
+float32 radius_px
+float32 phase_rad
+float32 speed_rad_s
+uint8 target
+string status

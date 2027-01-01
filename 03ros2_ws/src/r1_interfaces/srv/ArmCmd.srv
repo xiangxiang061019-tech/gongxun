@@ -1,0 +1,24 @@
+uint8 cmd
+uint8 axis_or_param
+uint8 flags
+uint16 z_lift_gate_cmm
+uint16 z_cruise_cmm
+uint16 drop_r_win_cdeg
+uint16 drop_x_win_cmm
+uint16 vert_margin_cmm
+int32 z_final_cmm
+int32 x_final_cmm
+int32 r_final_cdeg
+uint16 z_spd_x10
+uint16 z_acc
+uint16 x_spd_x10
+uint16 x_acc
+uint16 r_spd_x10
+uint16 r_acc
+uint16 tray_pos
+uint16 tray_spd
+---
+bool ok
+uint8 code
+int32 detail
+string message

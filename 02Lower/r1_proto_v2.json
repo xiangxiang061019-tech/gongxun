@@ -1,0 +1,467 @@
+{
+  "name": "R1-PROTO",
+  "version": 2,
+  "byte_order": "little",
+  "sof": "a55a",
+  "baud": 460800,
+  "uart": "8N1",
+  "header": "<2sBBHH",
+  "crc": {
+    "name": "CRC-16/CCITT-FALSE",
+    "poly": 4129,
+    "init": 65535,
+    "refin": false,
+    "refout": false,
+    "xorout": 0,
+    "coverage": "ver..payload",
+    "format": "<H"
+  },
+  "schema": 514,
+  "links": {
+    "OPS-LINK": {
+      "OPS_POSE": {
+        "type": 1,
+        "format": "<IHHiiihhhH",
+        "length": 28,
+        "fields": [
+          "tick_ms",
+          "epoch_id",
+          "flags",
+          "x_cmm",
+          "y_cmm",
+          "yaw_mdeg",
+          "gz_cdps",
+          "b53_mdps",
+          "b52_mdps",
+          "imu_age_ms"
+        ],
+        "hz": 100
+      },
+      "OPS_ACK": {
+        "type": 2,
+        "format": "<HBBHH6f",
+        "length": 32,
+        "fields": [
+          "req_seq",
+          "cmd",
+          "status",
+          "epoch_id",
+          "flags",
+          "scale0",
+          "scale1",
+          "alpha0_rad",
+          "alpha1_rad",
+          "lx_m",
+          "ly_m"
+        ]
+      },
+      "OPS_CMD": {
+        "type": 16,
+        "format": "<BBH24s",
+        "length": 28,
+        "fields": [
+          "cmd",
+          "subflags",
+          "reserved",
+          "arg"
+        ]
+      }
+    },
+    "R1-LINK": {
+      "CMD_ACK": {
+        "type": 128,
+        "format": "<HBBi",
+        "length": 8,
+        "fields": [
+          "req_seq",
+          "req_type",
+          "code",
+          "detail"
+        ]
+      },
+      "ROBOT_STATE": {
+        "type": 129,
+        "format": "<IHHHHiiihhhhhhhhBBiiiBBBBBBHBBHBBIBBBBIhhhBBHHHH",
+        "length": 96,
+        "fields": [
+          "tick_ms",
+          "sys_flags",
+          "ops_epoch_id",
+          "ops_age_ms",
+          "ops_seq",
+          "ekf_x_cmm",
+          "ekf_y_cmm",
+          "ekf_yaw_mdeg",
+          "vx_mms",
+          "vy_mms",
+          "wz_cdps",
+          "nullspace_res_mms",
+          "fl_rpm_x10",
+          "fr_rpm_x10",
+          "rr_rpm_x10",
+          "rl_rpm_x10",
+          "wheel_fault_mask",
+          "pd1_seq",
+          "z_cmm",
+          "x_cmm",
+          "r_cdeg",
+          "z_stat",
+          "x_stat",
+          "r_stat",
+          "z_fault",
+          "x_fault",
+          "r_fault",
+          "grip_pos",
+          "grip_flags",
+          "grip_load_pct",
+          "tray_pos",
+          "tray_flags",
+          "tray_age_10ms",
+          "traj_token",
+          "traj_state",
+          "traj_err",
+          "traj_seg_idx",
+          "traj_seg_count",
+          "traj_progress_cmm",
+          "traj_cte_cmm",
+          "traj_yaw_err_cdeg",
+          "cbf_min_h_cmm",
+          "traj_limit_flags",
+          "safety_fault_code",
+          "scale_x_x10000",
+          "scale_y_x10000",
+          "z_current_ma",
+          "proto_schema"
+        ],
+        "hz": 50
+      },
+      "DIAG_SNAPSHOT": {
+        "type": 130,
+        "format": "<IhhHHHHHHHHHHHhHHHHI8BIIIHH",
+        "length": 68,
+        "fields": [
+          "uptime_ms",
+          "ops_b53_mdps",
+          "ops_b52_mdps",
+          "ops_flags",
+          "ops_rx_drops",
+          "z_max_cmm",
+          "x_max_cmm",
+          "r_safe_z_cmm",
+          "z_cruise_cmm",
+          "grip_closed_raw",
+          "grip_open_raw",
+          "rls_kx",
+          "rls_ky",
+          "rls_kw",
+          "rls_cwx",
+          "bus3_peak_us",
+          "bus3_tx_fails",
+          "chassis_max_us",
+          "ekf_max_us",
+          "free_heap_bytes",
+          "stack0",
+          "stack1",
+          "stack2",
+          "stack3",
+          "stack4",
+          "stack5",
+          "stack6",
+          "stack7",
+          "rk_rx_bad_crc",
+          "rk_tx_drops_uart4",
+          "fw_build_id",
+          "r_backlash_cdeg",
+          "x_backlash_cmm"
+        ],
+        "hz": 2
+      },
+      "CHASSIS_MANUAL": {
+        "type": 16,
+        "format": "<iiiBBH",
+        "length": 16,
+        "fields": [
+          "vx_mms",
+          "vy_mms",
+          "wz_cdps",
+          "flags",
+          "res",
+          "ttl_ms"
+        ]
+      },
+      "TRAJ_BEGIN": {
+        "type": 17,
+        "format": "<BBHII11f",
+        "length": 56,
+        "fields": [
+          "sub",
+          "seg_count",
+          "flags",
+          "token",
+          "timeout_ms",
+          "tx",
+          "ty",
+          "angle",
+          "x_sign",
+          "y_sign",
+          "yaw_sign",
+          "yaw_offset",
+          "ox",
+          "oy",
+          "max_v_ms",
+          "max_w_rads"
+        ],
+        "sub": 0,
+        "flag_bits": {
+          "TRAJ_FLAG_FAST_DOCK": 0
+        }
+      },
+      "TRAJ_SEG": {
+        "type": 17,
+        "format": "<BBBBI18f4H",
+        "length": 88,
+        "fields": [
+          "sub",
+          "seg_idx",
+          "seg_flags",
+          "res",
+          "token",
+          "ax",
+          "ay",
+          "a_yaw",
+          "tax",
+          "tay",
+          "bx",
+          "by",
+          "b_yaw",
+          "tbx",
+          "tby",
+          "sweep",
+          "length",
+          "v_init",
+          "v_peak",
+          "v_final",
+          "a_max",
+          "ta_yaw",
+          "tb_yaw",
+          "d_left_cmm",
+          "d_right_cmm",
+          "cbf_margin_cmm",
+          "cbf_gamma_x100"
+        ],
+        "sub": 1
+      },
+      "TRAJ_COMMIT": {
+        "type": 17,
+        "format": "<BBHI",
+        "length": 8,
+        "fields": [
+          "sub",
+          "res",
+          "content_crc16",
+          "token"
+        ],
+        "sub": 2
+      },
+      "TRAJ_CTRL": {
+        "type": 18,
+        "format": "<BBHIhhhHHH",
+        "length": 20,
+        "fields": [
+          "action",
+          "mode",
+          "timeout_ms",
+          "token",
+          "dx_dmm",
+          "dy_dmm",
+          "dyaw_cdeg",
+          "vmax_mms",
+          "wmax_cdps",
+          "res"
+        ]
+      },
+      "ARM_CMD": {
+        "type": 32,
+        "format": "<BBBB5H3i6H2HH",
+        "length": 44,
+        "fields": [
+          "cmd",
+          "axis_or_param",
+          "flags",
+          "res",
+          "z_lift_gate_cmm",
+          "z_cruise_cmm",
+          "drop_r_win_cdeg",
+          "drop_x_win_cmm",
+          "vert_margin_cmm",
+          "z_final_cmm",
+          "x_final_cmm",
+          "r_final_cdeg",
+          "z_spd_x10",
+          "z_acc",
+          "x_spd_x10",
+          "x_acc",
+          "r_spd_x10",
+          "r_acc",
+          "tray_pos",
+          "tray_spd",
+          "res2"
+        ],
+        "flag_bits": {
+          "ARM_TRANSFER_TRAY": 0,
+          "ARM_TRANSFER_FAST": 1,
+          "ARM_ARCH_EARLY_DROP": 2,
+          "ARM_SHORT_DROP": 3,
+          "ARM_ARCH_WAIT_TRAY": 4
+        },
+        "set_config": {
+          "5": {
+            "name": "r_backlash_cdeg",
+            "field": "z_final_cmm",
+            "min": 0,
+            "max": 300
+          },
+          "6": {
+            "name": "x_backlash_cmm",
+            "field": "z_final_cmm",
+            "min": 0,
+            "max": 300
+          }
+        }
+      },
+      "SERVO_CMD": {
+        "type": 33,
+        "format": "<BBH6H",
+        "length": 16,
+        "fields": [
+          "cmd",
+          "servo_id",
+          "flags",
+          "pos_or_closed",
+          "spd_or_open",
+          "torque_en",
+          "res0",
+          "res1",
+          "res2"
+        ]
+      },
+      "OPS_CTRL": {
+        "type": 48,
+        "format": "<BBH24s",
+        "length": 28,
+        "fields": [
+          "cmd",
+          "subflags",
+          "reserved",
+          "arg"
+        ]
+      },
+      "SYS_CTRL": {
+        "type": 49,
+        "format": "<BBHii",
+        "length": 12,
+        "fields": [
+          "cmd",
+          "arg0",
+          "magic",
+          "val0",
+          "val1"
+        ]
+      }
+    }
+  },
+  "ops_flags": [
+    "POSE_VALID",
+    "ZUPT_LOCKED",
+    "DEGRADED",
+    "GYRO_VALID",
+    "IMU_VALID",
+    "CAL_LOADED_FLASH",
+    "IMUCAL_BUSY",
+    "ENCODER_QUIET"
+  ],
+  "sys_flags": [
+    "LINK",
+    "EN",
+    "ESTOP",
+    "STOPPED",
+    "MOTORS_OK",
+    "OPS_OK",
+    "OPS_ZUPT",
+    "GYRO_OK",
+    "WHEEL_FUSED",
+    "SLIP",
+    "CBF_ACT",
+    "ARCH_ACT",
+    "R_PREC",
+    "PD1_SHORT",
+    "PD1_LONG",
+    "SAFE_FAULT"
+  ],
+  "ack_codes": [
+    "OK",
+    "BAD_PARAM",
+    "BUSY",
+    "UNHOMED",
+    "Z_LOW",
+    "BAD_STATE",
+    "QUEUE_FULL",
+    "CRC_FAIL",
+    "OPS_FAULT",
+    "CONFLICT"
+  ],
+  "commands": {
+    "TRAJ_CTRL": {
+      "START": 1,
+      "PULSE": 2,
+      "ABORT": 3,
+      "NUDGE": 4
+    },
+    "ARM_CMD": {
+      "SINGLE_MOVE": 1,
+      "ARCH_TRANSFER": 2,
+      "HOME": 3,
+      "STOP": 4,
+      "SET_ZERO": 5,
+      "CLEAR_FAULT": 6,
+      "SET_CONFIG": 7
+    },
+    "SERVO_CMD": {
+      "GRIP_MOVE": 1,
+      "GRIP_TORQUE": 2,
+      "GRIP_SET_BOUNDS": 3,
+      "TRAY_MOVE": 4
+    },
+    "OPS_CMD": {
+      "ZERO_ORIGIN": 1,
+      "SET_POSE": 2,
+      "SET_CAL_SAVE": 3,
+      "IMU_BIAS_CAL": 4,
+      "GET_CAL": 5
+    },
+    "OPS_CTRL": {
+      "ZERO_ORIGIN": 1,
+      "SET_POSE": 2,
+      "SET_CAL_SAVE": 3,
+      "IMU_BIAS_CAL": 4,
+      "GET_CAL": 5,
+      "SET_SCALE_XY": 6
+    },
+    "SYS_CTRL": {
+      "ESTOP": 1,
+      "SERVICE_RESET": 2,
+      "WHEEL_DEBUG": 3,
+      "DEBUG_PORT_SUB": 4,
+      "RLS_RESET": 5
+    }
+  },
+  "golden": {
+    "OPS_POSE": "a55a020164001c00393000000200bb00393000007be5ffff905f010083ff0f00ecff0800cb0e",
+    "OPS_CMD": "a55a021007001c0001000000000000000000000000000000000000000000000000000000089a",
+    "OPS_ACK": "a55a020265002000070001000300bb000000803f0000803fdb0f493fe4cb164000000000000000004e76",
+    "OPS_CTRL": "a55a023007001c00010000000000000000000000000000000000000000000000000000009823",
+    "CMD_ACK": "a55a02800100080007003000030000007ed0",
+    "ARM_CMD": "a55a0220ffff2c0002000f001027e8350807b004b80b58020000201c0000e02e0000a00fdc05b80b20039411e8030b08f4010000e07e",
+    "TRAJ_SEG": "a55a021102005800010008007c0000009a99193e9a99193edb0fc93f000000000000003f9a99193e6666263fdb0fc93f000000000000003f000000000000003f000000009a99193f000000009a99993f0000003e000000be983aa86190010807e0b4"
+  }
+}

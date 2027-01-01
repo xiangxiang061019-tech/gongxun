@@ -1,0 +1,11 @@
+uint8 cmd
+uint8 servo_id
+uint16 flags
+uint16 pos_or_closed
+uint16 spd_or_open
+uint16 torque_en
+---
+bool ok
+uint8 code
+int32 detail
+string message

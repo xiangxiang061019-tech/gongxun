@@ -1,7 +1,0 @@
-string action
-int8 wheel
-int32 rpm
-float32 position_scale
----
-bool success
-string message

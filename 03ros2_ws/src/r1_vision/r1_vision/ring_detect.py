@@ -1,75 +1,35 @@
-#!/usr/bin/env python3
-"""三圆环工位检测（椭圆同心聚类路线），纯检测层。
+"""GCCAR-STK-01-A3S station detector. No ROS or camera access.
 
-移植来源：参考工程 `code/ring_station_detector.py`（641 行，无 ROS 版本）。
-算法逐条保留，只改「不绑死那台相机的标定」和「怎么用」。
-
-════════════════════════════════════════════════════════════════════
-为什么沿用「Canny + fitEllipse + 同心聚类」而不是 HoughCircles
-════════════════════════════════════════════════════════════════════
-三圆环是**三个同心靶排成一列**，每个靶有 3~5 圈同心圆环（直径不同）。
-要认的是「三个靶心的位置 + 连线方向」，不是某一个圆：
-
-  · HoughCircles 对每圈都会给候选，同一靶的 5 圈 + 5 个重复解会互相抢
-    NMS 名额，而且它给的是「某个半径的圆」，不是「这组同心圆的共同圆心」；
-  · fitEllipse 天然把一圈的所有边缘点合成一个椭圆，同心聚类再把「圆心
-    相同、直径不同」的多圈并成一个靶 —— 这正是三环的物理结构；
-  · 而且椭圆拟合自带长短轴 → 顺便能算透视比和仿射残差，这是 Hough 给不了的。
-
-════════════════════════════════════════════════════════════════════
-为什么标定前只出像素、不伪造毫米
-════════════════════════════════════════════════════════════════════
-参考工程的 `ring_centers_px`（380.25, 633.50, 889.45）和 2x2 仿射是**那台相机
-那套镜头**上量出来的。本机主相机换了设备/换了安装高度，把这些数直接搬过来
-会得到「看着有小数、其实是错的」毫米值 —— 比赛里这种数比没有数更危险。
-
-所以本模块分两级：
-  · 未标定（默认）：只出三个圆心像素 + 连线 yaw + 质量指标；
-  · 标定后：像素偏差 × 2x2 仿射 → 毫米，再 × 3x3 → 底盘纠偏量。
-`calibrated` 字段让上层永远知道「现在这个毫米值能不能用」。
-
-════════════════════════════════════════════════════════════════════
-算法步骤（与原实现一一对应）
-════════════════════════════════════════════════════════════════════
- 1. 灰度 → GaussianBlur(5,5,1.2) → 配置 Canny（默认 60/160），缺环或低置信时先尝试 CLAHE 35/100，再按需尝试原灰度 20/60
- 2. findContours(RETR_LIST, CHAIN_APPROX_NONE)，点数 < 40 丢掉
- 3. 每条轮廓 fitEllipse → 短轴 < 25px / 长轴 > 320px / 短长比 < 0.25 丢掉
- 4. 圆心距离 ≤ 22px 的椭圆并查集聚类（同靶的多圈落进同一类）
- 5. 每类：支持数 ≥ 5 且「长轴分档」≥ 4 档 → 一个同心靶候选（靶心取中值）
- 6. 候选三元组：跨度 ≥ 0.14×图宽、中点在连线方向投影 0.2~0.8、
-    共线偏差 ≤ 0.07 → 打分（共线/间距均衡/直径比例/支持数）取最优
- 7. yaw = atan2(C3-C1)；透视比 = s12/s23；置信度/仿射残差
- 8. 连续 N 帧中值 + 圆心抖动 ≤ 1.5px → stable
- 9. 标定后才算毫米偏差与底盘纠偏量
-
-★ 为什么不在这里写 draw()：
-  板端画面在 r1_stream 手里（30fps 原始 JPEG），检测节点发 OverlaySet 图元，
-  由 r1_stream 在「有人在拉 ?overlay=1」时才画。检测节点自己画要多一次
-  1280x720 imdecode+imencode（约 17ms/帧），白烧 CPU 还会标注滞后。
-  本文件只保留一个 `annotate()` 给离线自检存图用，不进运行路径。
-
-用法：
-  python3 ring_detect.py --selftest            # 合成图自检（不需要实物）
-  python3 ring_detect.py --dump-config /path   # 导出配置模板
+A half-size FRST or an independently validated ellipse supplies seeds only.
+Both cold detection and tracking measure signed edges on the original image,
+solve a weighted four-parameter similarity in the level camera and return
+native sensor coordinates. A clipped pair is guidance only, never a pose.
+Re-loadable version 1 profiles keep their native reference pixels and affine.
 """
+
 from __future__ import annotations
 
-import argparse
 import json
 import math
 import os
 import sys
 import time
 from collections import deque
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from itertools import combinations
 
 import cv2
 import numpy as np
 
+if __name__ == "__main__" and not __package__:
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    __package__ = "r1_vision"
+
 # 配置里的像素门槛是按这个宽度标定的；换分辨率时按比例缩放
 REF_WIDTH = 1280.0
-DEFAULT_CALIB_PATH = '~/.config/r1_vision/ring_station.json'
+DEFAULT_CALIB_PATH = "~/.config/r1_vision/ring_station.json"
 CONFIG_VERSION = 1
 
 
@@ -83,7 +43,11 @@ class RingCfg:
     # ── 实物几何（标定前也知道，用来算残差/毫米）─────────────────
     center_spacing_mm: float = 150.0
     outer_diameter_mm: float = 95.0
-    ring1_side: str = 'left'
+    ring1_side: str = "left"
+    body_reference_uv: tuple = ()
+    direct: bool = False
+    predicted_span_px: float = 0.0
+    feature_plane: object | None = None
 
     # ── 图像筛选门槛（像素，按 ref_width 归一化后生效）──────────
     canny_low: int = 60
@@ -101,11 +65,12 @@ class RingCfg:
     roi_margin_px: int = 100
     roi_fallback_after_failures: int = 2
     ref_width: float = REF_WIDTH
+    mask_bottom_ratio: float = 0.0  # 0 disables, 0.86 masks rows at y >= 0.86*h
 
     # ── 标定与稳定 ────────────────────────────────────────────────
     reference_yaw_deg: float = 0.0
-    reference_centers_px: tuple = ()        # 空 = 未标定
-    image_to_station_affine: tuple = ()     # 空 = 未标定
+    reference_centers_px: tuple = ()  # 空 = 未标定
+    image_to_station_affine: tuple = ()  # 空 = 未标定
     minimum_confidence: float = 0.90
     stable_frame_count: int = 3
     maximum_center_jitter_px: float = 1.5
@@ -118,59 +83,93 @@ class RingCfg:
     @property
     def calibrated(self) -> bool:
         """参考圆心和 2x2 仿射都齐了才算标定过。"""
-        return (len(self.reference_centers_px) == 3
-                and len(self.image_to_station_affine) == 2)
+        return len(self.reference_centers_px) == 3 and len(self.image_to_station_affine) == 2
 
 
 def _default_doc() -> dict:
     """参考工程同格式的配置模板（未标定时 reference 里留空）。"""
     return {
-        'format_version': CONFIG_VERSION,
-        'profile_name': 'r1_main_camera',
-        'geometry': {
-            'center_spacing_mm': 150.0,
-            'outer_diameter_mm': 95.0,
-            'ring1_side': 'left',
+        "format_version": CONFIG_VERSION,
+        "profile_name": "r1_main_camera",
+        "geometry": {
+            "center_spacing_mm": 150.0,
+            "outer_diameter_mm": 95.0,
+            "ring1_side": "left",
         },
-        'detection': {
-            'canny_low': 60, 'canny_high': 160,
-            'min_contour_points': 40,
-            'min_minor_axis_px': 25.0, 'max_major_axis_px': 320.0,
-            'min_ellipse_aspect': 0.25,
-            'center_cluster_radius_px': 22.0,
-            'diameter_band_gap_px': 5.0,
-            'min_cluster_support': 5, 'min_diameter_bands': 4,
-            'min_station_span_ratio': 0.14,
-            'max_collinearity_error_ratio': 0.07,
-            'roi_margin_px': 100, 'roi_fallback_after_failures': 2,
-            'ref_width': REF_WIDTH,
+        "detection": {
+            "canny_low": 60,
+            "canny_high": 160,
+            "min_contour_points": 40,
+            "min_minor_axis_px": 25.0,
+            "max_major_axis_px": 320.0,
+            "min_ellipse_aspect": 0.25,
+            "center_cluster_radius_px": 22.0,
+            "diameter_band_gap_px": 5.0,
+            "min_cluster_support": 5,
+            "min_diameter_bands": 4,
+            "min_station_span_ratio": 0.14,
+            "max_collinearity_error_ratio": 0.07,
+            "roi_margin_px": 100,
+            "roi_fallback_after_failures": 2,
+            "ref_width": REF_WIDTH,
+            "mask_bottom_ratio": 0.0,
         },
-        'reference': {
-            'station_yaw_deg': 0.0,
+        "reference": {
+            "station_yaw_deg": 0.0,
             # ★ 标定前留空：填的是「三环居中摆正时」测到的三个圆心像素坐标
-            'ring_centers_px': [],
+            "ring_centers_px": [],
             # ★ 标定前留空：2x2 图像像素→工位毫米 的线性系数
-            'image_to_station_affine': [],
-            'minimum_confidence': 0.90,
-            'stable_frame_count': 3,
-            'maximum_center_jitter_px': 1.5,
-            'maximum_affine_residual': 0.35,
-            'perspective_ratio_range': [0.85, 1.15],
+            "image_to_station_affine": [],
+            "minimum_confidence": 0.90,
+            "stable_frame_count": 3,
+            "maximum_center_jitter_px": 1.5,
+            "maximum_affine_residual": 0.35,
+            "perspective_ratio_range": [0.85, 1.15],
         },
-        'acceptance': {
-            'maximum_position_error_mm': 2.0,
-            'maximum_angle_error_deg': 1.0,
+        "acceptance": {
+            "maximum_position_error_mm": 2.0,
+            "maximum_angle_error_deg": 1.0,
         },
-        'correction_calibration': {'chassis_image_to_motion': None},
+        "correction_calibration": {"chassis_image_to_motion": None},
     }
 
 
 def _matrix(raw, shape, name):
     arr = np.asarray(raw, dtype=float)
     if arr.shape != shape or not np.all(np.isfinite(arr)):
-        raise ValueError('%s 必须是有限数值的 %dx%d 矩阵'
-                         % (name, shape[0], shape[1]))
+        raise ValueError("%s 必须是有限数值的 %dx%d 矩阵" % (name, shape[0], shape[1]))
     return tuple(tuple(float(v) for v in row) for row in arr)
+
+
+def direct_axes(cfg, ext, plane=None):
+    """The physical R1->R3 vector is the negative longitudinal body axis."""
+    if not ext or not ext.get("rot_2x2"):
+        return replace(cfg, direct=True, feature_plane=plane)
+    a, b = ext["rot_2x2"][0]
+    if not np.isfinite([a, b]).all() or abs(np.hypot(a, b) - 1.0) > 1.0e-4:
+        raise ValueError("车体参考方向无效")
+    ppm = plane.focal / (plane.depth - plane.effective) if plane is not None else float(ext["ppm"])
+    return replace(
+        cfg,
+        direct=True,
+        ring1_side="left",
+        body_reference_uv=(-float(a), -float(b)),
+        predicted_span_px=300.0 * ppm,
+        feature_plane=plane,
+    )
+
+
+def ring_profile_path(path=None) -> str:
+    """Resolve the same default on the vision and mission processes.
+
+    An explicit tuning path takes precedence. No implicit load inside
+    load_ring_cfg() so the no-file fallback is always a fresh RingCfg.
+    """
+    path = str(path or "").strip()
+    if not path:
+        home = os.environ.get("R1_CONFIG_HOME")
+        path = os.path.join(home, "r1_vision", "ring_station.json") if home else DEFAULT_CALIB_PATH
+    return os.path.expanduser(path)
 
 
 def load_ring_cfg(path=None, overrides=None) -> RingCfg:
@@ -184,66 +183,56 @@ def load_ring_cfg(path=None, overrides=None) -> RingCfg:
     if path:
         resolved = os.path.expanduser(str(path))
         if os.path.exists(resolved):
-            with open(resolved, 'r', encoding='utf-8') as fh:
+            with open(resolved, "r", encoding="utf-8") as fh:
                 doc = json.load(fh)
-            if int(doc.get('format_version', CONFIG_VERSION)) != CONFIG_VERSION:
-                raise ValueError('圆环配置版本不受支持：%r'
-                                 % doc.get('format_version'))
+            if int(doc.get("format_version", CONFIG_VERSION)) != CONFIG_VERSION:
+                raise ValueError("圆环配置版本不受支持：%r" % doc.get("format_version"))
     if doc:
-        geom = doc.get('geometry', {})
-        det = doc.get('detection', {})
-        ref = doc.get('reference', {})
-        acc = doc.get('acceptance', {})
-        corr = (doc.get('correction_calibration') or {}).get(
-            'chassis_image_to_motion')
-        centers_raw = ref.get('ring_centers_px') or []
-        affine_raw = ref.get('image_to_station_affine') or []
+        geom = doc.get("geometry", {})
+        det = doc.get("detection", {})
+        ref = doc.get("reference", {})
+        acc = doc.get("acceptance", {})
+        corr = (doc.get("correction_calibration") or {}).get("chassis_image_to_motion")
+        centers_raw = ref.get("ring_centers_px") or []
+        affine_raw = ref.get("image_to_station_affine") or []
         centers = tuple((float(p[0]), float(p[1])) for p in centers_raw)
-        affine = _matrix(affine_raw, (2, 2), 'image_to_station_affine') \
-            if len(affine_raw) else ()
+        affine = _matrix(affine_raw, (2, 2), "image_to_station_affine") if len(affine_raw) else ()
         cfg = replace(
             cfg,
-            center_spacing_mm=float(geom.get('center_spacing_mm', 150.0)),
-            outer_diameter_mm=float(geom.get('outer_diameter_mm', 95.0)),
-            ring1_side=str(geom.get('ring1_side', 'left')),
-            canny_low=int(det.get('canny_low', 60)),
-            canny_high=int(det.get('canny_high', 160)),
-            min_contour_points=int(det.get('min_contour_points', 40)),
-            min_minor_axis_px=float(det.get('min_minor_axis_px', 25.0)),
-            max_major_axis_px=float(det.get('max_major_axis_px', 320.0)),
-            min_ellipse_aspect=float(det.get('min_ellipse_aspect', 0.25)),
-            center_cluster_radius_px=float(
-                det.get('center_cluster_radius_px', 22.0)),
-            diameter_band_gap_px=float(det.get('diameter_band_gap_px', 5.0)),
-            min_cluster_support=int(det.get('min_cluster_support', 5)),
-            min_diameter_bands=int(det.get('min_diameter_bands', 4)),
-            min_station_span_ratio=float(
-                det.get('min_station_span_ratio', 0.14)),
-            max_collinearity_error_ratio=float(
-                det.get('max_collinearity_error_ratio', 0.07)),
-            roi_margin_px=int(det.get('roi_margin_px', 100)),
-            roi_fallback_after_failures=int(
-                det.get('roi_fallback_after_failures', 2)),
-            ref_width=float(det.get('ref_width', REF_WIDTH)),
-            reference_yaw_deg=float(ref.get('station_yaw_deg', 0.0)),
+            center_spacing_mm=float(geom.get("center_spacing_mm", 150.0)),
+            outer_diameter_mm=float(geom.get("outer_diameter_mm", 95.0)),
+            ring1_side=str(geom.get("ring1_side", "left")),
+            canny_low=int(det.get("canny_low", 60)),
+            canny_high=int(det.get("canny_high", 160)),
+            min_contour_points=int(det.get("min_contour_points", 40)),
+            min_minor_axis_px=float(det.get("min_minor_axis_px", 25.0)),
+            max_major_axis_px=float(det.get("max_major_axis_px", 320.0)),
+            min_ellipse_aspect=float(det.get("min_ellipse_aspect", 0.25)),
+            center_cluster_radius_px=float(det.get("center_cluster_radius_px", 22.0)),
+            diameter_band_gap_px=float(det.get("diameter_band_gap_px", 5.0)),
+            min_cluster_support=int(det.get("min_cluster_support", 5)),
+            min_diameter_bands=int(det.get("min_diameter_bands", 4)),
+            min_station_span_ratio=float(det.get("min_station_span_ratio", 0.14)),
+            max_collinearity_error_ratio=float(det.get("max_collinearity_error_ratio", 0.07)),
+            roi_margin_px=int(det.get("roi_margin_px", 100)),
+            roi_fallback_after_failures=int(det.get("roi_fallback_after_failures", 2)),
+            ref_width=float(det.get("ref_width", REF_WIDTH)),
+            mask_bottom_ratio=float(det.get("mask_bottom_ratio", 0.0)),
+            reference_yaw_deg=float(ref.get("station_yaw_deg", 0.0)),
             reference_centers_px=centers,
             image_to_station_affine=affine,
-            minimum_confidence=float(ref.get('minimum_confidence', 0.90)),
-            stable_frame_count=int(ref.get('stable_frame_count', 3)),
-            maximum_center_jitter_px=float(
-                ref.get('maximum_center_jitter_px', 1.5)),
-            maximum_affine_residual=float(
-                ref.get('maximum_affine_residual', 0.35)),
+            minimum_confidence=float(ref.get("minimum_confidence", 0.90)),
+            stable_frame_count=int(ref.get("stable_frame_count", 3)),
+            maximum_center_jitter_px=float(ref.get("maximum_center_jitter_px", 1.5)),
+            maximum_affine_residual=float(ref.get("maximum_affine_residual", 0.35)),
             perspective_ratio_range=tuple(
-                float(v) for v in ref.get('perspective_ratio_range',
-                                          (0.85, 1.15))),
-            maximum_position_error_mm=float(
-                acc.get('maximum_position_error_mm', 2.0)),
-            maximum_angle_error_deg=float(
-                acc.get('maximum_angle_error_deg', 1.0)),
+                float(v) for v in ref.get("perspective_ratio_range", (0.85, 1.15))
+            ),
+            maximum_position_error_mm=float(acc.get("maximum_position_error_mm", 2.0)),
+            maximum_angle_error_deg=float(acc.get("maximum_angle_error_deg", 1.0)),
             chassis_image_to_motion=(
-                _matrix(corr, (3, 3), 'chassis_image_to_motion')
-                if corr else None),
+                _matrix(corr, (3, 3), "chassis_image_to_motion") if corr else None
+            ),
         )
     if overrides:
         cfg = replace(cfg, **_clean_overrides(overrides))
@@ -255,40 +244,67 @@ def _clean_overrides(raw: dict) -> dict:
     """只接受 RingCfg 认识的键，且 None 当没写。"""
     out = {}
     for key, value in (raw or {}).items():
-        if value is None or not hasattr(RingCfg, key) or key == 'calibrated':
+        if value is None or not hasattr(RingCfg, key) or key == "calibrated":
             continue
         out[key] = value
     return out
 
 
 def _validate_cfg(cfg: RingCfg) -> None:
+    if (
+        not all(
+            map(
+                math.isfinite,
+                (
+                    cfg.center_spacing_mm,
+                    cfg.outer_diameter_mm,
+                    cfg.predicted_span_px,
+                    cfg.ref_width,
+                ),
+            )
+        )
+        or cfg.predicted_span_px < 0.0
+    ):
+        raise ValueError("圆环几何和预测跨度须为有限有效值")
     if cfg.center_spacing_mm <= 0 or cfg.outer_diameter_mm <= 0:
-        raise ValueError('圆环实际尺寸必须大于0')
-    if cfg.ring1_side not in ('left', 'right'):
-        raise ValueError('ring1_side 只能是 left 或 right')
+        raise ValueError("圆环实际尺寸必须大于0")
+    if not 0.0 <= cfg.mask_bottom_ratio < 1.0 or not cfg.ref_width > 0.0:
+        raise ValueError("底盘遮罩起点须为 0（禁用）或 0 到 1 之间的比例")
+    if len(cfg.body_reference_uv) and (
+        len(cfg.body_reference_uv) != 2
+        or not np.isfinite(cfg.body_reference_uv).all()
+        or math.hypot(*cfg.body_reference_uv) < 1.0e-6
+    ):
+        raise ValueError("车体方向向量无效")
+    if cfg.ring1_side not in ("left", "right"):
+        raise ValueError("ring1_side 只能是 left 或 right")
     if cfg.reference_centers_px and len(cfg.reference_centers_px) != 3:
-        raise ValueError('参考基准必须包含三个圆心')
+        raise ValueError("参考基准必须包含三个圆心")
     if not 0 < cfg.canny_low < cfg.canny_high <= 255:
-        raise ValueError('Canny 阈值无效')
+        raise ValueError("Canny 阈值无效")
     if not 0.0 < cfg.min_ellipse_aspect <= 1.0:
-        raise ValueError('椭圆长短轴比例无效')
+        raise ValueError("椭圆长短轴比例无效")
     if cfg.min_cluster_support < 2 or cfg.min_diameter_bands < 2:
-        raise ValueError('同心轮廓支持数门槛过低')
+        raise ValueError("同心轮廓支持数门槛过低")
     if not 0.0 < cfg.minimum_confidence <= 1.0:
-        raise ValueError('置信度门槛无效')
+        raise ValueError("置信度门槛无效")
     if cfg.stable_frame_count < 2:
-        raise ValueError('稳定窗口至少需要2帧')
+        raise ValueError("稳定窗口至少需要2帧")
     if cfg.maximum_center_jitter_px <= 0:
-        raise ValueError('圆心抖动门槛必须大于0')
+        raise ValueError("圆心抖动门槛必须大于0")
     if len(cfg.perspective_ratio_range) != 2:
-        raise ValueError('透视比例范围必须包含上下界')
+        raise ValueError("透视比例范围必须包含上下界")
     lo, hi = cfg.perspective_ratio_range
     if not 0 < lo < hi:
-        raise ValueError('透视比例范围无效')
+        raise ValueError("透视比例范围无效")
     if len(cfg.image_to_station_affine) not in (0, 2):
-        raise ValueError('image_to_station_affine 必须是 2x2 或空')
-    if cfg.reference_centers_px and not np.isfinite(cfg.reference_centers_px).all():
-        raise ValueError("圆环基准像素非有限数，请重标")
+        raise ValueError("image_to_station_affine 必须是 2x2 或空")
+    if cfg.reference_centers_px and (
+        np.shape(cfg.reference_centers_px) != (3, 2)
+        or not np.isfinite(cfg.reference_centers_px).all()
+        or math.dist(cfg.reference_centers_px[0], cfg.reference_centers_px[2]) <= 1.0e-6
+    ):
+        raise ValueError("圆环基准像素无效，请重标")
     if cfg.image_to_station_affine:
         a = np.asarray(cfg.image_to_station_affine, dtype=float)
         matrices = [a]
@@ -299,10 +315,11 @@ def _validate_cfg(cfg: RingCfg) -> None:
             matrices.append(m[:2, :2] @ a)
         for matrix in matrices:
             if not np.isfinite(matrix).all() or not all(
-                    .10-1e-7 <= x <= .80+1e-7 for x in np.linalg.svd(matrix, compute_uv=False)):
+                0.10 - 1e-7 <= x <= 0.80 + 1e-7 for x in np.linalg.svd(matrix, compute_uv=False)
+            ):
                 raise ValueError("三环尺度超出 0.10–0.80 mm/px，请重标")
     if cfg.roi_margin_px < 0 or cfg.roi_fallback_after_failures < 1:
-        raise ValueError('ROI 跟踪配置无效')
+        raise ValueError("ROI 跟踪配置无效")
 
 
 # ════════════════════════════════════════════════════════════════════
@@ -314,12 +331,22 @@ class RingObs:
 
     center_x: float
     center_y: float
-    axis_x: float          # 拟合椭圆两轴全长（像素）
+    axis_x: float  # 拟合椭圆两轴全长（像素）
     axis_y: float
-    angle_deg: float       # 椭圆角度（cv2.fitEllipse 口径）
-    diameter_px: float     # 同心聚类得到的有效直径（近4档中值）
-    support: int           # 参与聚类的轮廓数
-    bands: int             # 长轴分档数
+    angle_deg: float  # 椭圆角度（cv2.fitEllipse 口径）
+    diameter_px: float  # 同心聚类得到的有效直径（近4档中值）
+    support: int  # 参与聚类的轮廓数
+    bands: int  # 独立有效墨线数
+    refined_ok: bool = False
+    refine_rms_px: float = math.inf
+    angular_coverage: float = 0.0
+    ring_band_count: int = 0
+    solid_bands: int = 0
+    dashed_bands: int = 0
+    coarse_method: str = ""
+    # Measured stroke-centre diameters in level pixels. Zero means missing.
+    outer_dashed_diameter_px: float = 0.0
+    solid5_diameter_px: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -330,7 +357,7 @@ class RingResult:
     stable: bool = False
     calibrated: bool = False
     confidence: float = 0.0
-    rings: tuple = ()                 # tuple[RingObs]
+    rings: tuple = ()  # tuple[RingObs]
     station_yaw_deg: float = 0.0
     angle_error_deg: float = 0.0
     error_x_mm: float = 0.0
@@ -343,12 +370,86 @@ class RingResult:
     perspective_ratio: float = math.inf
     within_tolerance: bool = False
     process_ms: float = 0.0
-    scope: str = 'full'
-    detail: str = '尚未识别'
+    scope: str = "full"
+    detail: str = "尚未识别"
+    refined_ok: bool = False
+    refine_rms_px: float = math.inf
+    angular_coverage: float = 0.0
+    ring_band_count: int = 0
+    solid_bands: int = 0
+    dashed_bands: int = 0
+    coarse_method: str = ""
+    # Measured stroke-centre diameters in level pixels. Zero means missing.
+    outer_dashed_diameter_px: float = 0.0
+    solid5_diameter_px: float = 0.0
+    rigid_residual_px: float = math.inf
+    pitch_px: float = 0.0
+    u_mid: float = 0.0
+    v_mid: float = 0.0
+    level_centers: tuple = ()
+    exposure_centers_px: tuple = ()  # instantaneous native grid before temporal smoothing
+    guidance_px: tuple = ()
+    middle_index: int = -1
+    missing_ring: int = 0
+    reacquired: bool = False
+    failure: str = ""
+    _lens: object = field(default=None, repr=False, compare=False)
+
+    @property
+    def solved_centers_px(self) -> tuple:
+        """R1, R2, R3 in native pixels. Keep the observation list measured-only."""
+        if self.scope == "occlusion" and self.detected and len(self.level_centers) == 3:
+            native = self._lens.native(np.asarray(self.level_centers, dtype=float))
+            return tuple(tuple(map(float, point)) for point in native)
+        return self.centers_px
+
+    @property
+    def recovery_cue(self):
+        """Only the measured middle crosses the legacy one-point ROS bridge."""
+        if (
+            self.scope == "partial_pair"
+            and not self.detected
+            and not self.stable
+            and len(self.rings) == 2
+            and self.middle_index in (0, 1)
+            and self.missing_ring == (1 if self.middle_index == 0 else 3)
+            and all(r.refined_ok for r in self.rings)
+        ):
+            return self.rings[self.middle_index]
+        return None
 
     @property
     def centers_px(self) -> tuple:
         return tuple((r.center_x, r.center_y) for r in self.rings)
+
+
+def ring_metrics(result):
+    """JSON diagnostics for both individual observations and the station."""
+    item = {}
+    for name in (
+        "refined_ok",
+        "refine_rms_px",
+        "angular_coverage",
+        "ring_band_count",
+        "solid_bands",
+        "dashed_bands",
+        "coarse_method",
+        "outer_dashed_diameter_px",
+        "solid5_diameter_px",
+        "rigid_residual_px",
+        "pitch_px",
+        "guidance_px",
+        "middle_index",
+        "missing_ring",
+        "reacquired",
+        "failure",
+    ):
+        if hasattr(result, name):
+            value = getattr(result, name)
+            if isinstance(value, float):
+                value = round(value, 5) if math.isfinite(value) else None
+            item[name] = value
+    return item
 
 
 @dataclass
@@ -365,18 +466,30 @@ class _Candidate:
     center: np.ndarray
     support: int
     bands: int
-    ellipse: _Ellipse
+    ellipse: _Ellipse | None
     diameter_px: float
+    chart_radius_px: float = 0.0
 
 
 # ════════════════════════════════════════════════════════════════════
 # 图像 → 同心靶候选
 # ════════════════════════════════════════════════════════════════════
-def _union_find(parent, index):
-    while parent[index] != index:
-        parent[index] = parent[parent[index]]
-        index = parent[index]
-    return index
+def _components(xy, radius):
+    """Transitive radius clusters. Propagate component ids in NumPy, including chains."""
+    labels = np.arange(len(xy))
+    if len(xy) < 2:
+        return labels
+    diff = xy[:, None] - xy[None]
+    near = np.einsum("ijk,ijk->ij", diff, diff) <= radius**2
+    first, second = np.nonzero(np.tril(near, -1))
+    while first.size:
+        u, v = labels[first], labels[second]
+        roots = labels.copy()
+        np.minimum.at(roots, np.maximum(u, v), np.minimum(u, v))
+        labels = roots[roots[labels]]
+        separate = labels[first] != labels[second]
+        first, second = first[separate], second[separate]
+    return labels
 
 
 def _blur(image):
@@ -384,58 +497,88 @@ def _blur(image):
     return cv2.GaussianBlur(gray, (5, 5), 1.2)
 
 
-def _extract_observations(image, cfg: RingCfg, k: float, *, weak=False):
-    """Canny + 全部轮廓的椭圆拟合（带几何过滤）。"""
-    blurred = _blur(image) if image.ndim == 3 else image
-    edges = cv2.Canny(blurred, cfg.canny_low, cfg.canny_high)
-    # Uniform sensor noise can produce 15k+ contours before any ellipse
-    # test. Preserve locally busy fields with quiet paper/background tiles.
-    density = cv2.countNonZero(edges) / edges.size
-    if weak and density > .12:
-        return []
-    if density > .08:
-        tiles = cv2.resize(edges, (16, 9), interpolation=cv2.INTER_AREA)
-        if np.count_nonzero(tiles > 15) >= .95 * tiles.size:
-            return []
-    contours, _ = cv2.findContours(edges, cv2.RETR_LIST,
-                                   cv2.CHAIN_APPROX_NONE)
-    min_minor = cfg.min_minor_axis_px * k
-    max_major = cfg.max_major_axis_px * k
-    out = []
+def _ellipse_seed(contour):
+    """A filled ellipse has principal area moments a²/4 and b²/4.
+
+    Keep the sampled least-squares ellipse for open arcs and broken edges.
+    Only complete, near-elliptic contours can take the moment shortcut. The
+    result seeds the native image pass, which uses independent radial samples.
+    """
+    moments = cv2.moments(contour)
+    area = moments["m00"]
+    if area > 110.0:
+        xx, yy, xy = (moments[k] / area for k in ("mu20", "mu02", "mu11"))
+        trace = xx + yy
+        gap = math.hypot(xx - yy, 2 * xy)
+        if (
+            gap < trace
+            and abs(area - 2.0 * math.pi * math.sqrt((trace - gap) * (trace + gap))) < 0.004 * area
+        ):
+            theta = 0.5 * math.degrees(math.atan2(2 * xy, xx - yy))
+            axes = math.sqrt(8.0 * (trace - gap)), math.sqrt(8.0 * (trace + gap))
+            return (moments["m10"] / area, moments["m01"] / area), axes, theta + 90.0
+    stride = max(1, len(contour) // 56)
+    seed = contour if stride == 1 else np.ascontiguousarray(contour[::stride])
+    return cv2.fitEllipse(seed)
+
+
+def _extract_observations(image, cfg: RingCfg, k: float):
+    """Rank closed contours by shape and area *before* fitting any ellipses."""
+    edges = cv2.Canny(image, cfg.canny_low, cfg.canny_high)
+    contours, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_NONE)
+    lower, upper = cfg.min_minor_axis_px * k, cfg.max_major_axis_px * k
+    ranked = []
     for contour in contours:
-        if len(contour) < cfg.min_contour_points:
+        if len(contour) < max(5, cfg.min_contour_points):
             continue
-        center, axes, angle = cv2.fitEllipse(contour)
+        _, _, w, h = cv2.boundingRect(contour)
+        if min(w, h) < 0.8 * lower or max(w, h) > 1.15 * upper:
+            continue
+        area = cv2.contourArea(contour)
+        length = cv2.arcLength(contour, True)
+        circularity = 4.0 * math.pi * area / max(1.0, length * length)
+        if circularity < 0.22:
+            # Canny traces a broken arc out and back. Its enclosed area may
+            # be almost zero even with 300 degrees of good ink. Rank that
+            # arc by its hull, with a penalty compared to a closed stroke.
+            if length < 2.0 * max(w, h) or min(w, h) < 0.58 * max(w, h):
+                continue
+            hull = cv2.convexHull(contour)
+            area = cv2.contourArea(hull)
+            length = cv2.arcLength(hull, True)
+            circularity = 0.66 * 4.0 * math.pi * area / max(1.0, length * length)
+            if circularity < 0.47:
+                continue
+        if not 0.28 * lower**2 < area < upper**2:
+            continue
+        closure = min(1.0, area / (math.pi * 0.25 * w * h))
+        score = circularity * closure * math.sqrt(area)
+        ranked.append((score, contour))
+    ranked.sort(key=lambda item: -item[0])
+    out = []
+    for _, contour in ranked[:256]:
+        center, axes, angle = _ellipse_seed(contour)
         major, minor = max(axes), min(axes)
-        if (minor < min_minor or major > max_major
-                or minor / max(major, 1e-9) < cfg.min_ellipse_aspect):
-            continue
-        out.append(_Ellipse(center=np.asarray(center, dtype=np.float64),
-                            axes=(float(axes[0]), float(axes[1])),
-                            angle_deg=float(angle),
-                            major=float(major), minor=float(minor)))
+        if lower <= minor <= major <= upper and minor >= major * cfg.min_ellipse_aspect:
+            out.append(
+                _Ellipse(
+                    np.asarray(center, dtype=float),
+                    tuple(map(float, axes)),
+                    float(angle),
+                    float(major),
+                    float(minor),
+                )
+            )
     return out
 
 
 def _cluster_observations(observations, cfg: RingCfg, k: float):
     """圆心相近的椭圆并成一类 → 同心靶候选。"""
-    parent = list(range(len(observations)))
-    radius = cfg.center_cluster_radius_px * k
-    # Same pair order and Euclidean radius. Avoid creating one numpy array
-    # and dispatching linalg.norm for each possible pair of ellipse centres.
-    xy = [(float(o.center[0]), float(o.center[1])) for o in observations]
-    for first, (x, y) in enumerate(xy):
-        for second in range(first):
-            u, v = xy[second]
-            if abs(x - u) <= radius and math.hypot(x - u, y - v) <= radius:
-                a = _union_find(parent, first)
-                b = _union_find(parent, second)
-                if a != b:
-                    parent[b] = a
-
+    xy = np.asarray([o.center for o in observations], float).reshape(-1, 2)
+    labels = _components(xy, cfg.center_cluster_radius_px * k)
     groups = {}
-    for index, obs in enumerate(observations):
-        groups.setdefault(_union_find(parent, index), []).append(obs)
+    for label, obs in zip(labels, observations):
+        groups.setdefault(label, []).append(obs)
 
     gap = cfg.diameter_band_gap_px * k
     candidates = []
@@ -445,39 +588,52 @@ def _cluster_observations(observations, cfg: RingCfg, k: float):
         for diameter in diameters:
             if not bands or diameter - bands[-1] > gap:
                 bands.append(diameter)
-        if (len(group) < cfg.min_cluster_support
-                or len(bands) < cfg.min_diameter_bands):
+        # A three-band seed still requires signed multi-band energy proof.
+        if len(group) < min(3, cfg.min_cluster_support) or len(bands) < min(
+            3, cfg.min_diameter_bands
+        ):
             continue
         center = np.median(np.asarray([i.center for i in group]), axis=0)
-        effective = float(np.median(diameters[-min(4, len(diameters)):]))
+        effective = float(np.median(diameters[-min(4, len(diameters)) :]))
         tolerance = max(6.0 * k, effective * 0.08)
-        centered = [i for i in group
-                    if np.linalg.norm(i.center - center) <= tolerance] or group
+        centered = [i for i in group if math.dist(i.center, center) <= tolerance] or group
         outer = max(centered, key=lambda i: i.major)
-        candidates.append(_Candidate(
-            center=center, support=len(group), bands=len(bands),
-            ellipse=_Ellipse(center=center.copy(), axes=outer.axes,
-                             angle_deg=outer.angle_deg,
-                             major=outer.major, minor=outer.minor),
-            diameter_px=effective))
+        candidates.append(
+            _Candidate(
+                center=center,
+                support=len(group),
+                bands=len(bands),
+                ellipse=_Ellipse(
+                    center=center.copy(),
+                    axes=outer.axes,
+                    angle_deg=outer.angle_deg,
+                    major=outer.major,
+                    minor=outer.minor,
+                ),
+                diameter_px=effective,
+            )
+        )
     return candidates
 
 
 def _select_triple(candidates, image_width, cfg: RingCfg):
     """在候选里挑「共线的三个靶」，按打分取最优。"""
+    # Bound C(n,3) in busy images. Such dense ambiguity must not command a move.
+    if len(candidates) > 16:
+        return None
     best = None
     for triple in combinations(candidates, 3):
         points = np.asarray([item.center for item in triple])
         span, first, third = max(
-            (float(np.linalg.norm(points[a] - points[b])), a, b)
-            for a in range(3) for b in range(a))
+            (float(np.linalg.norm(points[a] - points[b])), a, b) for a in range(3) for b in range(a)
+        )
         if span < image_width * cfg.min_station_span_ratio:
             continue
         middle = 3 - first - third
         line = points[third] - points[first]
         offset = points[middle] - points[first]
         fraction = float(np.dot(offset, line) / (span * span))
-        perpendicular = abs(float(line[0]*offset[1]-line[1]*offset[0])) / span
+        perpendicular = abs(float(line[0] * offset[1] - line[1] * offset[0])) / span
         collinearity = perpendicular / span
         if not 0.2 < fraction < 0.8:
             continue
@@ -485,9 +641,19 @@ def _select_triple(candidates, image_width, cfg: RingCfg):
             continue
 
         ends = [triple[first], triple[third]]
-        axis = 1 if abs(line[0]) < .05*abs(line[1]) else 0
-        ring1, ring3 = sorted(ends, key=lambda i: i.center[axis],
-                              reverse=cfg.ring1_side == 'right')
+        # A signed body axis, then the saved directed reference, never a near-90° x test.
+        axis = cfg.body_reference_uv
+        if not len(axis) and cfg.reference_centers_px:
+            axis = np.subtract(cfg.reference_centers_px[2], cfg.reference_centers_px[0])
+            if cfg.ring1_side == "right":
+                axis = -axis
+        if len(axis) == 0:
+            axis = (1.0, 0.0) if abs(line[0]) >= abs(line[1]) else (0.0, 1.0)
+        ring1, ring3 = sorted(
+            ends,
+            key=lambda item: float(np.dot(item.center, axis)),
+            reverse=cfg.ring1_side == "right",
+        )
         ordered = (ring1, triple[middle], ring3)
         s12 = float(np.linalg.norm(ordered[1].center - ordered[0].center))
         s23 = float(np.linalg.norm(ordered[2].center - ordered[1].center))
@@ -502,498 +668,687 @@ def _select_triple(candidates, image_width, cfg: RingCfg):
                 penalty += 0.25 - ratio
             elif ratio > 1.10:
                 penalty += ratio - 1.10
-        score = (8.0 * collinearity + 0.35 * balance
-                 + 2.0 * penalty - 0.015 * support)
+        score = 8.0 * collinearity + 0.35 * balance + 2.0 * penalty - 0.015 * support
         if best is None or score < best[0]:
             best = (score, ordered, collinearity)
     return best
-
-
-def _partial_middle(candidates, cfg):
-    # Never label a side ring as the centre. A single qualified concentric
-    # cluster must lie strictly inside half of the calibrated pitch.
-    if not cfg.calibrated or not 1 <= len(candidates) <= 2:
-        return None
-    left, mid, right = cfg.reference_centers_px
-    pitch = math.dist(left, right)/2.
-    near = [c for c in candidates if math.dist(c.center, mid) < .46*pitch
-            and .32*pitch < c.diameter_px < .85*pitch
-            and c.bands >= 4 and c.support >= 5]
-    if len(near) != 1:
-        return None
-    item = near[0]
-    return RingObs(float(item.center[0]), float(item.center[1]),
-                   float(item.ellipse.axes[0]), float(item.ellipse.axes[1]),
-                   float(item.ellipse.angle_deg), float(item.diameter_px),
-                   int(item.support), int(item.bands))
-
-
-def _raw_detection(image, cfg: RingCfg, k: float, partial=None, *, weak=False):
-    """一张图 → 原始几何观测（未做稳定判定）。返回 None 表示没找到三环。"""
-    observations = _extract_observations(image, cfg, k, weak=weak)
-    if weak and len(observations) > 192:  # bound the quadratic clustering pass
-        return None
-    if not observations:
-        return None
-    candidates = _cluster_observations(observations, cfg, k)
-    if len(candidates) < 3:
-        if partial is not None:
-            item = _partial_middle(candidates, cfg)
-            if item is not None:
-                partial.append(item)
-        return None
-    selection = _select_triple(candidates, image.shape[1], cfg)
-    if selection is None:
-        return None
-    _, ordered, collinearity = selection
-
-    s12 = float(np.linalg.norm(ordered[1].center - ordered[0].center))
-    s23 = float(np.linalg.norm(ordered[2].center - ordered[1].center))
-    perspective = s12 / s23
-    geometry = math.exp(-10.0 * collinearity
-                        - 0.5 * abs(math.log(perspective)))
-    support = min(i.support for i in ordered) / 10.0
-    bands = min(i.bands for i in ordered) / 6.0
-    confidence = min(1.0, 0.55 * geometry
-                     + 0.25 * min(support, 1.0)
-                     + 0.20 * min(bands, 1.0))
-
-    # 「中间靶椭圆 vs 三环中心距」的一致性 → 仿射残差。
-    # 这一步只用像素和已知毫米尺寸，不需要标定也能算。
-    image_x_per_mm = (ordered[2].center - ordered[0].center) \
-        / (2.0 * cfg.center_spacing_mm)
-    outer = ordered[1].ellipse
-    theta = math.radians(outer.angle_deg)
-    rotation = np.asarray([[math.cos(theta), -math.sin(theta)],
-                           [math.sin(theta), math.cos(theta)]])
-    shape = rotation @ np.diag([(outer.axes[0] * 0.5) ** 2,
-                                (outer.axes[1] * 0.5) ** 2]) @ rotation.T
-    radius_mm = cfg.outer_diameter_mm * 0.5
-    remaining = shape / (radius_mm * radius_mm) - np.outer(
-        image_x_per_mm, image_x_per_mm)
-    eigenvalues = np.linalg.eigvalsh((remaining + remaining.T) * 0.5)
-    largest = max(float(eigenvalues[-1]), 0.0)
-    residual = (abs(float(eigenvalues[0])) / largest
-                if largest > 1e-9 else math.inf)
-    return {
-        # ★ 必须是 tuple(tuple(...))：写成 tuple(<genexpr> for item in ...)
-        #   会把每个元素变成生成器对象，下游 np.asarray 得到 1-D 数组
-        #   （实测 _make_roi 里 points[:, 0] → IndexError）。
-        'centers': tuple(tuple(float(v) for v in item.center)
-                         for item in ordered),
-        'candidates': ordered,
-        'confidence': float(confidence),
-        'yaw': math.degrees(math.atan2(
-            float(ordered[2].center[1] - ordered[0].center[1]),
-            float(ordered[2].center[0] - ordered[0].center[0]))),
-        'perspective': float(perspective),
-        'residual': float(residual),
-    }
-
-
-def _adaptive_detection(image, cfg: RingCfg, k: float, partial=None):
-    """At most one triple per exposure, with independent contour support."""
-    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-    blurred = cv2.GaussianBlur(gray, (5, 5), 1.2)
-    if cfg.canny_high <= 60:
-        # An explicitly weak first pass must not authorize partial motion either.
-        return _raw_detection(blurred, cfg, k, weak=True)
-    primary = _raw_detection(blurred, cfg, k, partial)
-    if primary is not None and primary['confidence'] >= cfg.minimum_confidence:
-        return primary
-
-    # Use the same 6 x 4 layout on the full station and its tracking crop.
-    # Keep this object local: an HTTP preview may run concurrently.
-    # A constant frame has no edge information for either retry.
-    lo, hi, _, _ = cv2.minMaxLoc(gray)
-    if lo == hi:
-        return primary
-    equalized = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(6, 4)).apply(gray)
-    enhanced = cv2.GaussianBlur(equalized, (5, 5), 1.2)
-    for source, low, high in ((enhanced, 35, 100), (blurred, min(20, cfg.canny_low), 60)):
-        # Weak passes never supply partial movement cues. Reuse all the
-        # clutter limits and check the full quality gate before selection.
-        trial = replace(cfg, canny_low=low, canny_high=high)
-        hit = _raw_detection(source, trial, k, weak=True)
-        if (hit is not None and hit['confidence'] >= cfg.minimum_confidence
-                and hit['residual'] <= cfg.maximum_affine_residual
-                and cfg.perspective_ratio_range[0] <= hit['perspective'] <= cfg.perspective_ratio_range[1]):
-            return hit
-    return primary
 
 
 def _normalize_angle(angle):
     return (float(angle) + 180.0) % 360.0 - 180.0
 
 
-# ════════════════════════════════════════════════════════════════════
-# 检测器
-# ════════════════════════════════════════════════════════════════════
-class RingStationDetector:
-    """全图搜索 → ROI 跟踪 → 连续帧中值锁稳定。
+def rigid_station(centers, weights):
+    """Weighted four-DoF fit of c_i = mid + i * [dx,dy], i in {-1,0,1}.
 
-    ★ 为什么先全图再 ROI：
-       全图 Canny 要 4~8ms，10Hz 下占不了多少，但 ROI 能把它降到 1~2ms
-       并把「同屏还有别的同心圆（物料端面、螺丝孔）」绝大多数挡在外面。
-       代价是物料一动就要重新全图找，所以失败了 N 帧自动回退全图。
-    ★ 为什么稳定判定要求「连续 N 帧抖动 ≤ 1.5px」：
-       Hough/椭圆拟合在低对比度下每帧会跳 3~8px。不判抖动的结果是
-       「毫米误差跟着抖」，下游拿它做纠偏会来回打。
+    The polar representation of the two fitted slopes gives yaw and 150 mm
+    pitch. Test all independent observations, including low-weight ones.
     """
+    xy = np.asarray(centers, dtype=np.float64)
+    w = np.asarray(weights, dtype=np.float64)
+    if (
+        xy.shape != (3, 2)
+        or w.shape != (3,)
+        or not np.isfinite(xy).all()
+        or not np.isfinite(w).all()
+        or min(w) <= 0.0
+    ):
+        raise ValueError("invalid station observations")
+    total, slope, square = w.sum(), w[2] - w[0], w[2] + w[0]
+    determinant = total * square - slope * slope
+    if determinant < 1.0e-12:
+        raise ValueError("degenerate station")
+    a, b = w @ xy, w[2] * xy[2] - w[0] * xy[0]
+    mid = (square * a - slope * b) / determinant
+    step = (total * b - slope * a) / determinant
+    model = np.array([mid - step, mid, mid + step])
+    delta = xy - model
+    residual = float(np.sqrt(np.max(np.einsum("ij,ij->i", delta, delta))))
+    return model, math.hypot(*step), math.degrees(math.atan2(step[1], step[0])), residual
 
-    def __init__(self, cfg: RingCfg):
-        # Respect tighter on-site limits. A loose JSON override cannot relax
-        # the hard acceptance gates for either the main pass or a recovery.
-        self.cfg = replace(cfg, minimum_confidence=max(.90, cfg.minimum_confidence),
-                           maximum_center_jitter_px=min(1.5, cfg.maximum_center_jitter_px),
-                           maximum_affine_residual=min(.35, cfg.maximum_affine_residual))
-        self._samples = deque(maxlen=max(2, cfg.stable_frame_count))
-        self._roi = None
-        self._roi_failures = 0
-        self._k = 1.0
+
+def _unclipped(level, radius, lens, shape):
+    """Require the complete physical rim, including the software mask."""
+    from .radial import rays
+
+    border = lens.native(np.asarray(level)[:, None, :] + radius * rays(48))
+    h, w = shape[:2]
+    return ((border.min(axis=1) > 1.0) & (border.max(axis=1) < (w - 2.0, h - 2.0))).all(axis=1)
+
+
+def _empty_slot(frame, lens, center, radius, seeds):
+    """Require an unobstructed, blank alternative before suggesting a recovery."""
+    from .radial import rays
+
+    if any(math.dist(seed.center, center) < radius for seed in seeds):
+        return False
+    # A missed detection is not evidence of empty paper. Check concentric
+    # strokes, shadow edges and coloured objects in the actual native image.
+    radial = np.linspace(0.0, radius, 64)[:, None, None]
+    uv = np.rint(lens.native(center + radial * rays(72))).astype(int)
+    h, w = frame.shape[:2]
+    if (uv < 0).any() or (uv >= (w, h)).any():
+        return False
+    sample = frame[uv[:, :, 1], uv[:, :, 0]].astype(np.float32)
+    if sample.ndim == 3:
+        if np.percentile(np.ptp(sample, axis=2), 90) > 50:
+            return False
+        sample = sample.mean(axis=2)
+    return np.median(sample) > 35 and np.percentile(np.ptp(sample, axis=0), 75) < 55
+
+
+def _outer(fit):
+    if fit.legacy:
+        return max(fit.diameters)
+    return fit.dashed6 or fit.solid5 * (95.0 / 85.0)
+
+
+def _diameter_error(fits, expected):
+    """On the level plane, estimate the outer scale and test the two strokes.
+
+    A missing dashed line remains missing. The independent solid-5 scale is
+    converted with the drawing's 85:95 ratio only for the consistency test.
+    """
+    e = max(abs(_outer(fit) / expected - 1.0) for fit in fits)
+    for hit in fits:
+        if hit.solid5 and hit.dashed6:
+            e = max(e, abs((hit.solid5 / hit.dashed6) * (95.0 / 85.0) - 1.0))
+    return e
+
+
+def _observations(fits, level, native, lens, method):
+    # Estimate native ellipse axes from projected opposite diameters without
+    # ever moving a centre to the midpoint of a perspective ellipse.
+    r = np.array([_outer(row) * 0.5 for row in fits])
+    if lens.enabled:
+        points = level[:, None, :] + r[:, None, None] * _CARDINAL
+        uv = lens.native(points)
+        u, v = uv[:, 0] - uv[:, 2], uv[:, 1] - uv[:, 3]
+        xx, yy = u[:, 0] ** 2 + v[:, 0] ** 2, u[:, 1] ** 2 + v[:, 1] ** 2
+        xy2 = 2 * (u[:, 0] * u[:, 1] + v[:, 0] * v[:, 1])
+        gap = np.hypot(xx - yy, xy2)
+        major, minor = (
+            np.sqrt(0.5 * (xx + yy + gap)),
+            np.sqrt(np.maximum(0.0, 0.5 * (xx + yy - gap))),
+        )
+        angle = np.degrees(0.5 * np.arctan2(xy2, xx - yy))
+    else:
+        major = minor = 2.0 * r
+        angle = np.zeros(len(fits))
+    observations = []
+    for i, fit in enumerate(fits):
+        count = fit.solid_bands + fit.dashed_bands
+        observations.append(
+            RingObs(
+                float(native[i, 0]),
+                float(native[i, 1]),
+                float(major[i]),
+                float(minor[i]),
+                float(angle[i]),
+                math.sqrt(major[i] * minor[i]),
+                fit.support,
+                count,
+                refined_ok=True,
+                refine_rms_px=fit.rms,
+                angular_coverage=fit.coverage,
+                ring_band_count=count,
+                solid_bands=fit.solid_bands,
+                dashed_bands=fit.dashed_bands,
+                coarse_method=method,
+                outer_dashed_diameter_px=fit.dashed6,
+                solid5_diameter_px=fit.solid5,
+            )
+        )
+    return tuple(observations)
+
+
+_CARDINAL = np.array([[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0]])
+
+
+def _metrics(fits):
+    return dict(
+        refine_rms_px=max(r.rms for r in fits),
+        angular_coverage=min(r.coverage for r in fits),
+        solid_bands=min(r.solid_bands for r in fits),
+        dashed_bands=min(r.dashed_bands for r in fits),
+        ring_band_count=min(r.solid_bands + r.dashed_bands for r in fits),
+        solid5_diameter_px=fits[1].solid5,
+        outer_dashed_diameter_px=fits[1].dashed6,
+    )
+
+
+class _Rejected(ValueError):
+    def __init__(self, reason, **fields):
+        super().__init__(reason)
+        self.fields = fields
+
+
+class RingStationDetector:
+    """Track first. Reacquire on the same frame. Never promote a seed."""
+
+    def __init__(self, cfg: RingCfg, *, optics=None):
+        _validate_cfg(cfg)
+        self.optics = optics
+        self.cfg = replace(
+            cfg,
+            minimum_confidence=max(0.90, cfg.minimum_confidence),
+            maximum_center_jitter_px=min(1.5, cfg.maximum_center_jitter_px),
+            maximum_affine_residual=min(0.35, cfg.maximum_affine_residual),
+        )
+        self._samples = deque(maxlen=cfg.stable_frame_count + 1)
+        self.reset()
 
     def reset(self):
-        """换模式/换工位时清 ROI 和稳定窗口，防止沿用旧坐标。"""
         self._samples.clear()
-        self._roi = None
-        self._roi_failures = 0
+        self._track = None
+        self._view = self._lens = self._anchor = None
+        self.search_ms = 0.0
+        self.refined_count = 0
+        self.coarse_ms = 0.0
 
-    def _make_roi(self, raw, shape):
-        points = np.asarray(raw['centers'])
-        half = max(max(item.ellipse.axes) for item in raw['candidates']) / 2.0
-        margin = self.cfg.roi_margin_px * self._k + half
-        height, width = shape[:2]
-        return (max(0, int(math.floor(points[:, 0].min() - margin))),
-                max(0, int(math.floor(points[:, 1].min() - margin))),
-                min(width, int(math.ceil(points[:, 0].max() + margin))),
-                min(height, int(math.ceil(points[:, 1].max() + margin))))
+    def _scale(self, lens):
+        cfg = self.cfg
+        axis = cfg.body_reference_uv
+        span = cfg.predicted_span_px
+        if cfg.reference_centers_px and (not len(axis) or not span):
+            ref = lens.points(cfg.reference_centers_px)
+            if not len(axis):
+                # Saved points are already in physical slot order. Undo the
+                # optional side flip once, before the common sorting step.
+                axis = tuple(ref[0] - ref[2] if cfg.ring1_side == "right" else ref[2] - ref[0])
+            if not span:
+                span = math.dist(ref[2], ref[0])
+        return axis, span * 0.5
 
-    @staticmethod
-    def _offset(raw, x0, y0):
-        if raw is None:
-            return None
-        raw['centers'] = tuple((x + x0, y + y0) for x, y in raw['centers'])
-        for item in raw['candidates']:
-            item.center = item.center + np.asarray([x0, y0], dtype=np.float64)
-            item.ellipse.center = item.center.copy()
-        return raw
-
-    def _find(self, frame):
-        if self._roi is None:
-            return _adaptive_detection(frame, self.cfg, self._k, self._partial), 'full'
-        x0, y0, x1, y1 = self._roi
-        raw = _adaptive_detection(frame[y0:y1, x0:x1], self.cfg, self._k)
-        raw = self._offset(raw, x0, y0)
-        if raw is not None:
-            self._roi_failures = 0
-            return raw, 'roi'
-        self._roi_failures += 1
-        if self._roi_failures < self.cfg.roi_fallback_after_failures:
-            return None, 'roi'
-        self._roi_failures = 0
-        return _adaptive_detection(frame, self.cfg, self._k, self._partial), 'full_fallback'
-
-    def detect(self, frame) -> RingResult:
-        """检测一帧。frame 为 BGR 原图（原图像素）。"""
-        started = time.perf_counter()
-        if frame is None or getattr(frame, 'ndim', 0) != 3 \
-                or frame.shape[2] != 3:
-            raise ValueError('圆环检测要求 BGR 彩色图像')
-        k = float(frame.shape[1]) / float(self.cfg.ref_width)
-        self._k = k if k > 0 else 1.0
-
-        self._partial = []
-        raw, scope = self._find(frame)
-        elapsed = (time.perf_counter() - started) * 1000.0
-        if raw is None:
-            self._samples.clear()
-            if self._partial:
-                self._roi = None
-                return RingResult(process_ms=elapsed, scope="partial", detected=False,
-                                  calibrated=True, rings=tuple(self._partial),
-                                  detail="仅有中环候选，只允许一次沿车道恢复视野")
-            return RingResult(process_ms=elapsed, scope=scope,
-                              calibrated=self.cfg.calibrated,
-                              detail='没有找到满足几何约束的三个圆环')
+    def _seeds(self, gray, lens, method):
+        from . import ring_frst
 
         cfg = self.cfg
-        self._roi = self._make_roi(raw, frame.shape)
-
-        quality = None
-        if raw['confidence'] < cfg.minimum_confidence:
-            quality = '三圆环识别置信度不足（%.2f < %.2f）' \
-                % (raw['confidence'], cfg.minimum_confidence)
-        elif raw['residual'] > cfg.maximum_affine_residual:
-            quality = '局部仿射模型残差过大'
-        elif not (cfg.perspective_ratio_range[0] <= raw['perspective']
-                  <= cfg.perspective_ratio_range[1]):
-            quality = '圆环透视比超出适用范围'
-
-        rings = tuple(
-            RingObs(center_x=float(item.center[0]),
-                    center_y=float(item.center[1]),
-                    axis_x=float(item.ellipse.axes[0]),
-                    axis_y=float(item.ellipse.axes[1]),
-                    angle_deg=float(item.ellipse.angle_deg),
-                    diameter_px=float(item.diameter_px),
-                    support=int(item.support), bands=int(item.bands))
-            for item in raw['candidates'])
-
-        if quality is not None:
-            self._samples.clear()
-            return RingResult(
-                detected=True, confidence=raw['confidence'], rings=rings,
-                station_yaw_deg=raw['yaw'], affine_residual=raw['residual'],
-                perspective_ratio=raw['perspective'], process_ms=elapsed,
-                scope=scope, calibrated=cfg.calibrated, detail=quality)
-
-        self._samples.append(raw)
-        centers = []
-        for index in range(3):
-            xs = [s['centers'][index][0] for s in self._samples]
-            ys = [s['centers'][index][1] for s in self._samples]
-            centers.append((float(np.median(xs)), float(np.median(ys))))
-        centers = tuple(centers)
-
-        jitter = 0.0
-        for sample in self._samples:
-            for index in range(3):
-                jitter = max(jitter, math.hypot(
-                    sample['centers'][index][0] - centers[index][0],
-                    sample['centers'][index][1] - centers[index][1]))
-        stable = bool(len(self._samples) == cfg.stable_frame_count
-                      and jitter <= cfg.maximum_center_jitter_px)
-
-        yaw_errors = [_normalize_angle(s['yaw'] - cfg.reference_yaw_deg)
-                      for s in self._samples]
-        angle_error = float(np.median(yaw_errors))
-        yaw = _normalize_angle(cfg.reference_yaw_deg + angle_error)
-
-        # 用中值圆心重建结果里的靶（覆盖 raw 的单帧抖动值）
-        rings = tuple(
-            replace(obs, center_x=centers[i][0], center_y=centers[i][1])
-            for i, obs in enumerate(rings))
-
-        confidence = float(np.median([s['confidence'] for s in self._samples]))
-        residual = float(np.median([s['residual'] for s in self._samples]))
-        perspective = float(np.median([s['perspective']
-                                       for s in self._samples]))
-
-        if not cfg.calibrated:
-            if not stable:
-                detail = '等待稳定观测（%d/%d，抖动 %.2fpx）' % (
-                    len(self._samples), cfg.stable_frame_count, jitter)
-            else:
-                detail = '三环已稳定（未标定：只有像素，无毫米误差）'
-            return RingResult(
-                detected=True, stable=stable, calibrated=False,
-                confidence=confidence, rings=rings, station_yaw_deg=yaw,
-                angle_error_deg=angle_error,
-                affine_residual=residual, perspective_ratio=perspective,
-                within_tolerance=False, process_ms=elapsed, scope=scope,
-                detail=detail)
-
-        affine = np.asarray(cfg.image_to_station_affine)
-        errors = []
-        for center, reference in zip(centers, cfg.reference_centers_px):
-            errors.append(affine @ (np.asarray(center)
-                                    - np.asarray(reference)))
-        error_x, error_y = (float(v) for v in errors[1])
-        position_error = max(float(np.linalg.norm(e)) for e in errors)
-        within = bool(stable
-                      and position_error <= cfg.maximum_position_error_mm
-                      and abs(angle_error) <= cfg.maximum_angle_error_deg)
-        correction = None
-        if cfg.chassis_image_to_motion is not None:
-            correction = np.asarray(cfg.chassis_image_to_motion) @ np.asarray(
-                (error_x, error_y, angle_error))
-
-        if not stable:
-            detail = '等待稳定观测（%d/%d，抖动 %.2fpx）' % (
-                len(self._samples), cfg.stable_frame_count, jitter)
-        elif within:
-            detail = '工位视觉残差已达到验收精度'
+        h, w = gray.shape
+        _, pitch = self._scale(lens)
+        if pitch:
+            r = pitch * cfg.outer_diameter_mm / (4.0 * cfg.center_spacing_mm)
+            # Jacobian-adjusted normals vote in level pixels.
+            low = high = r
         else:
-            detail = '工位偏差超出验收精度'
+            low, high = 0.032 * w, 0.09 * w
+        if method == "frst":
+            start = time.perf_counter()
+            hits = ring_frst.search(gray, low, high, lens=lens)
+            self.coarse_ms = (time.perf_counter() - start) * 1000.0
+        else:
+            k = w / cfg.ref_width
+            # Local contrast recovery is strictly a coarse operation.
+            blur = cv2.GaussianBlur(gray, (3, 3), 0.66)
+            obs = _extract_observations(blur, cfg, k)
+            groups = _cluster_observations(obs, cfg, k)
+            lo, hi = cv2.minMaxLoc(gray)[:2]
+            if len(groups) < 3 and hi > lo:
+                enhanced = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(6, 4)).apply(gray)
+                weak = replace(
+                    cfg, canny_low=min(30, cfg.canny_low), canny_high=min(80, cfg.canny_high)
+                )
+                for sigma in (0.66, 1.0):
+                    alternative = _cluster_observations(
+                        _extract_observations(cv2.GaussianBlur(enhanced, (3, 3), sigma), weak, k),
+                        weak,
+                        k,
+                    )
+                    if len(alternative) >= 3:
+                        groups = alternative
+                        break
+            groups.sort(key=lambda item: (item.bands, item.support), reverse=True)
+            groups = groups[:16]
+            # The outer continuous contour is solid 5. Its 0.91 scale is
+            # a seed only. Signed edge fitting measures the two strokes.
+            if len(groups) < 2:
+                return []
+            hits = ring_frst.validate(
+                gray,
+                [x.center for x in groups],
+                max(3, int(0.50 * low)),
+                int(1.12 * high + 0.5),
+                lens=lens,
+            )
+        if len(hits) < 2:
+            return []
+        native = np.array([(hit.x, hit.y) for hit in hits]) * 2.0 + 0.5
+        points = lens.points(native)
+        charts = {}
+        if method == "ellipse" and not (cfg.direct or cfg.calibrated or lens.enabled):
+            # Uncalibrated five-solid charts can have a non-metric pitch.
+            # Both sides of the outer ink are present as paired contours.
+            # Half-image diameter equals native radius. Keep the FRST energy
+            # check and do not substitute an individual contour for a fit.
+            charts = {
+                tuple(g.center): g.diameter_px for g in groups if g.bands >= 5 and g.support >= 15
+            }
+        return [
+            _Candidate(
+                pt,
+                hit.support,
+                int(hit.energy // 24),
+                None,
+                4.0 * hit.radius,
+                charts.get((hit.x, hit.y), 0.0),
+            )
+            for pt, hit in zip(points, hits)
+        ]
+
+    def _temporal(self, model, rms):
+        """A one-frame excursion cannot authorise locking or drag the pose."""
+        cfg = self.cfg
+        n = cfg.stable_frame_count
+        self._samples.append((model, 1.0 / (0.001 + rms * rms)))
+        if len(self._samples) < n:
+            return model, False
+        data = np.array([row[0] for row in self._samples])
+        anchor = np.median(data, axis=0)
+        e = data - anchor
+        good = np.flatnonzero(
+            (np.einsum("ijk,ijk->ij", e, e) <= cfg.maximum_center_jitter_px**2).all(axis=1)
+        )
+        if len(good) < n or good[-1] != len(data) - 1:
+            return model, False
+        good = good[-n:]
+        weights = np.array([self._samples[i][1] for i in good])
+        xy = data[good]
+        avg = np.einsum("i,ijk->jk", weights, xy) / weights.sum()
+        delta = xy - avg
+        if np.max(np.einsum("ijk,ijk->ij", delta, delta)) > cfg.maximum_center_jitter_px**2:
+            return model, False
+        return avg, True
+
+    def _complete(self, frame, lens, seeds, radius, method, *, legacy_only=False):
+        from .radial import refine_many
+
+        cfg = self.cfg
+        fits = refine_many(frame, seeds, radius, lens=lens)
+        if len(fits) != 3 or len({q.legacy for q in fits}) != 1:
+            raise ValueError("incomplete or mixed targets")
+        if legacy_only:
+            # A chart has three continuous outer strokes with roughly equal
+            # spacing. Never reinterpret a failed dashed print as a chart.
+            for row in fits:
+                if not row.legacy or row.coverage < 0.80 or len(row.diameters) != 3:
+                    raise ValueError("not a continuous-tone chart")
+                a, b, c = row.diameters
+                if not (
+                    0.60 <= a / c <= 0.68
+                    and 0.78 <= b / c <= 0.86
+                    and abs(b - 0.5 * (a + c)) < 0.025 * c
+                ):
+                    raise ValueError("nonuniform chart spacing")
+        individual = np.array([row.level for row in fits])
+        weights = [row.coverage / (row.rms**2 + 0.001) for row in fits]
+        model, pitch, yaw, rigid = rigid_station(individual, weights)
+        info = _metrics(fits)
+        if not (info["refine_rms_px"] <= 0.55 and info["angular_coverage"] >= 0.28):
+            raise _Rejected("径向精修残差或角度覆盖率超限", **info)
+        if not (rigid <= 1.5 and pitch > 1.0):
+            raise _Rejected("三环独立中心偏离刚体 %.3f px" % rigid, rigid_residual_px=rigid, **info)
+        diameter = pitch * cfg.outer_diameter_mm / cfg.center_spacing_mm
+        if not _unclipped(individual, 0.5 * diameter * (1.0 + 1.6 / 95.0), lens, frame.shape).all():
+            raise ValueError("外环超出完整视野")
+        perspective = math.dist(individual[1], individual[0]) / math.dist(
+            individual[1], individual[2]
+        )
+        affine = max(_diameter_error(fits, diameter), rigid / pitch)
+        rms = info["refine_rms_px"]
+        confidence = max(
+            0.0,
+            1.0
+            - (
+                0.32 * affine
+                + 0.14 * abs(math.log(perspective))
+                + 0.015 * rigid
+                + 0.04 * (1.0 - info["angular_coverage"])
+                + 0.07 * rms
+            ),
+        )
+        if (
+            affine > cfg.maximum_affine_residual
+            or confidence < cfg.minimum_confidence
+            or not cfg.perspective_ratio_range[0] <= perspective <= cfg.perspective_ratio_range[1]
+        ):
+            raise _Rejected(
+                "调平面几何或精度不满足要求",
+                affine_residual=affine,
+                perspective_ratio=perspective,
+                rigid_residual_px=rigid,
+                **info,
+            )
+
+        track_radius = 0.5 * diameter
+        if fits[0].legacy:
+            track_radius = 0.5 * float(np.median([max(row.diameters) for row in fits]))
+        self._anchor = model
+        self._track = (model, track_radius)
+        instant = tuple(map(tuple, lens.native(model).tolist()))
+        level, stable = self._temporal(model, rms)
+        native = lens.native(level)
+        step = level[2] - level[0]
+        yaw = math.degrees(math.atan2(step[1], step[0]))
+        pitch = math.hypot(*step) / 2.0
+        angle_error = _normalize_angle(yaw - cfg.reference_yaw_deg)
+        error_x = error_y = position_error = 0.0
+        correction = (0.0, 0.0, 0.0)
+        within = False
+        if cfg.calibrated:
+            # Legacy profile affine maps *native* reference offsets to mm.
+            errors = (native - cfg.reference_centers_px) @ np.asarray(cfg.image_to_station_affine).T
+            error_x, error_y = map(float, errors[1])
+            position_error = float(np.linalg.norm(errors, axis=1).max())
+            within = bool(
+                stable
+                and position_error <= cfg.maximum_position_error_mm
+                and abs(angle_error) <= cfg.maximum_angle_error_deg
+            )
+            if cfg.chassis_image_to_motion is not None:
+                correction = np.asarray(cfg.chassis_image_to_motion) @ (
+                    error_x,
+                    error_y,
+                    angle_error,
+                )
+        if not stable:
+            detail = "等待稳定观测"
+        elif not cfg.calibrated:
+            detail = "三环稳定，输出原图中心"
+        else:
+            detail = "工位视觉残差已达标" if within else "工位偏差超出验收精度"
+        rings = _observations(fits, level, native, lens, method)
+        self.refined_count = 3
         return RingResult(
-            detected=True, stable=stable, calibrated=True,
-            confidence=confidence, rings=rings, station_yaw_deg=yaw,
-            angle_error_deg=angle_error, error_x_mm=error_x,
-            error_y_mm=error_y, position_error_mm=position_error,
-            correction_body_x_mm=0.0 if correction is None else float(correction[0]),
-            correction_body_y_mm=0.0 if correction is None else float(correction[1]),
-            correction_yaw_deg=0.0 if correction is None else float(correction[2]),
-            affine_residual=residual, perspective_ratio=perspective,
-            within_tolerance=within, process_ms=elapsed, scope=scope,
-            detail=detail)
+            detected=True,
+            stable=stable,
+            calibrated=cfg.calibrated,
+            confidence=confidence,
+            rings=rings,
+            station_yaw_deg=yaw,
+            angle_error_deg=angle_error,
+            error_x_mm=error_x,
+            error_y_mm=error_y,
+            position_error_mm=position_error,
+            correction_body_x_mm=float(correction[0]),
+            correction_body_y_mm=float(correction[1]),
+            correction_yaw_deg=float(correction[2]),
+            affine_residual=affine,
+            perspective_ratio=perspective,
+            within_tolerance=within,
+            scope="roi" if method == "track" else "full",
+            refined_ok=True,
+            rigid_residual_px=rigid,
+            pitch_px=pitch,
+            u_mid=float(level[1, 0]),
+            v_mid=float(level[1, 1]),
+            level_centers=tuple(map(tuple, level.tolist())),
+            exposure_centers_px=instant,
+            coarse_method=method,
+            detail="%s · %s · RMS %.3f px" % (detail, method, rms),
+            **info,
+        )
+
+    def _pair(self, frame, lens, seeds, method):
+        """Solve a partially hidden row; never count a predicted centre as measured."""
+        from .radial import refine_many
+
+        cfg = self.cfg
+        axis, prior = self._scale(lens)
+        if len(seeds) < 2 or not len(axis):
+            return None
+        axis = np.array(axis, float) / math.hypot(*axis)
+        if cfg.ring1_side == "right":
+            axis = -axis
+        reference = self._anchor
+        if reference is None and len(cfg.reference_centers_px) == 3:
+            reference = lens.points(cfg.reference_centers_px)
+        if reference is not None:
+            prior = math.dist(reference[0], reference[2]) / 2
+        h, w = frame.shape[:2]
+        optical = lens.points([(w - 1) / 2, (self._size[1] - 1) / 2])
+        solutions = []
+        for a, b in combinations(seeds, 2):
+            p, q = a.center, b.center
+            if (q - p) @ axis < 0:
+                p, q = q, p
+            span = math.dist(p, q)
+            if span < w * cfg.min_station_span_ratio / 2 or (q - p) @ axis < span * 0.93:
+                continue
+            for steps in (1, 2):
+                pitch = span / steps
+                if prior and not 0.84 <= pitch / prior <= 1.16:
+                    continue
+                radius = pitch * cfg.outer_diameter_mm / (2 * cfg.center_spacing_mm)
+                if not all(1.08 * radius < r.diameter_px < 2.70 * radius for r in (a, b)):
+                    continue
+                if not _unclipped([p, q], radius * 1.017, lens, frame.shape).all():
+                    continue
+                try:
+                    fits = refine_many(
+                        frame, [p, q], radius, lens=lens, rays_count=672, separations=steps
+                    )
+                except (ValueError, np.linalg.LinAlgError):
+                    continue
+                p1, q1 = [r.level for r in fits]
+                step = (q1 - p1) / steps
+                pitch = math.hypot(*step)
+                diameter = pitch * cfg.outer_diameter_mm / cfg.center_spacing_mm
+                if (
+                    any(f.legacy or f.rms > 0.38 or f.coverage < 0.46 for f in fits)
+                    or _diameter_error(fits, diameter) > 0.075
+                    or step @ axis < 0.94 * pitch
+                    or (prior and not 0.88 <= pitch / prior <= 1.12)
+                ):
+                    continue
+                hypotheses = []
+                for first in range(3 - steps):
+                    model = p1 + np.arange(-first, 3 - first)[:, None] * step
+                    missing = next(i for i in range(3) if i not in (first, first + steps))
+                    vis = _unclipped(model, diameter * 0.5085, lens, frame.shape)
+                    cost = 0.0
+                    if reference is not None:
+                        cost = float(np.linalg.norm(model - reference, axis=1).mean()) / pitch
+                    hypotheses.append((cost, missing, model, first, steps, fits, vis))
+                if steps == 2:
+                    # Endpoints 300 mm apart identify R2 without a reference.
+                    solutions.append((*hypotheses[0], True))
+                    continue
+                inside = [row for row in hypotheses if row[6][row[1]]]
+                outside = [row for row in hypotheses if not row[6][row[1]]]
+                guide_ok = len(outside) == len(inside) == 1 and _empty_slot(
+                    frame, lens, inside[0][2][inside[0][1]], diameter * 0.5085, seeds
+                )
+                if reference is None:
+                    # Neither proximity to the optical axis nor clipping makes
+                    # adjacent rings a position fix. At most report a visual cue.
+                    if guide_ok:
+                        solutions.append((*outside[0], True))
+                    continue
+                # Keep the runner-up even when it alone exceeds the cutoff.
+                # A clipped assignment without a unique cue cannot be guidance.
+                solutions.extend((*row, True) for row in inside)
+                solutions.extend((*row, guide_ok) for row in outside)
+        if not solutions:
+            return None
+        choices = sorted(solutions, key=lambda q: q[0])
+        cost, missing, model, first, steps, fits, vis, allowed = choices[0]
+        if not allowed or not cost < 0.45:
+            return None
+        for item in choices[1:]:
+            different = item[1] != missing or np.max(np.abs(item[2] - model)) > 1.5
+            if different and item[0] - cost < 0.25:
+                return None
+        obs = np.array([row.level for row in fits])
+        rings = _observations(fits, obs, lens.native(obs), lens, method)
+        info = _metrics(fits)
+        step = model[1] - model[0]
+        yaw = math.degrees(math.atan2(step[1], step[0]))
+        self.refined_count = 2
+        mid = -1 if missing == 1 else 1 - first
+        if not vis[missing]:
+            if mid < 0:
+                return None
+            # Pixel displacement of the measured middle towards the image centre.
+            guide = lens.native(optical) - lens.native(obs[mid])
+            return RingResult(
+                scope="partial_pair",
+                rings=rings,
+                calibrated=cfg.calibrated,
+                coarse_method=method,
+                middle_index=mid,
+                missing_ring=missing + 1,
+                guidance_px=tuple(map(float, guide)),
+                detail="外侧环出界，仅供恢复视野",
+                **info,
+            )
+        level, stable = self._temporal(model, info["refine_rms_px"])
+        self._anchor = level
+        return RingResult(
+            scope="occlusion",
+            exposure_centers_px=tuple(map(tuple, lens.native(model).tolist())),
+            _lens=lens,
+            detected=True,
+            refined_ok=True,
+            stable=stable,
+            confidence=0.91,
+            calibrated=cfg.calibrated,
+            rings=rings,
+            coarse_method=method,
+            missing_ring=missing + 1,
+            middle_index=mid,
+            pitch_px=math.hypot(*step),
+            station_yaw_deg=yaw,
+            u_mid=float(level[1, 0]),
+            v_mid=float(level[1, 1]),
+            level_centers=tuple(map(tuple, level.tolist())),
+            detail=f"实测两环，R{missing + 1} 由间距推算",
+            **info,
+        )
+
+    def _acquire(self, frame, lens, tracking_failure):
+        from . import ring_frst
+
+        cfg = self.cfg
+        start = time.perf_counter()
+        gray = ring_frst.thumbnail(frame, frame.shape[0])
+        axis, _ = self._scale(lens)
+        ordering = replace(cfg, body_reference_uv=tuple(axis)) if len(axis) else cfg
+        failures = [tracking_failure] if tracking_failure else []
+        measured = {}
+        last_method = "frst"
+        for method in ("frst", "ellipse"):
+            seeds = self._seeds(gray, lens, method)
+            if method == "frst":
+                self.search_ms = (time.perf_counter() - start) * 1000.0
+            if len(seeds) < 2:
+                failures.append("%s 候选 %d" % (method, len(seeds)))
+                continue
+            last_method = method
+            selected = _select_triple(seeds, frame.shape[1], ordering)
+            if selected:
+                _, ordered, _ = selected
+                points = np.array([item.center for item in ordered])
+                radius = (
+                    math.dist(points[0], points[2])
+                    * cfg.outer_diameter_mm
+                    / (4.0 * cfg.center_spacing_mm)
+                )
+                try:
+                    return self._complete(frame, lens, points, radius, method)
+                except (ValueError, np.linalg.LinAlgError) as exc:
+                    failures.append(method + " " + str(exc))
+                    if isinstance(exc, _Rejected):
+                        measured = exc.fields
+                    elif method == "ellipse" and all(item.chart_radius_px for item in ordered):
+                        radii = [item.chart_radius_px for item in ordered]
+                        measured_r = float(np.median(radii))
+                        if (
+                            0.78 * radius < measured_r < 0.925 * radius
+                            and max(radii) < min(radii) * 1.04
+                        ):
+                            try:
+                                return self._complete(
+                                    frame, lens, points, measured_r, method, legacy_only=True
+                                )
+                            except (ValueError, np.linalg.LinAlgError) as err:
+                                failures.append("chart " + str(err))
+            try:
+                pair = self._pair(frame, lens, seeds, method)
+            except (ValueError, np.linalg.LinAlgError) as exc:
+                failures.append(method + " pair " + str(exc))
+                pair = None
+            if pair is not None:
+                return pair
+            if not selected:
+                failures.append("%s 的 %d 个候选未形成合格三靶或唯一出界对" % (method, len(seeds)))
+        failure = " / ".join(failures) or "候选不满足三环排列"
+        return RingResult(
+            calibrated=cfg.calibrated,
+            coarse_method=last_method,
+            failure=failure,
+            detail="未见完整三环，" + failure,
+            **measured,
+        )
+
+    def detect(self, frame) -> RingResult:
+        from .optics_undistort import current
+
+        start = time.perf_counter()
+        if (
+            frame is None
+            or getattr(frame, "ndim", 0) != 3
+            or frame.shape[2] != 3
+            or frame.dtype != np.uint8
+            or min(frame.shape[:2]) < 32
+        ):
+            self.reset()
+            raise ValueError("圆环检测要求 uint8 BGR 原始帧")
+        self._size = frame.shape[1::-1]
+        # Cache a scaled lens by the source calibration, not by the temporary
+        # Optics instance returned by for_size for a different resolution.
+        try:
+            base = current() if self.optics is None else self.optics
+        except (ValueError, OSError):
+            self.reset()
+            raise
+        bottom = int(frame.shape[0] * (self.cfg.mask_bottom_ratio or 1.0))
+        if bottom < 32:
+            self.reset()
+            raise ValueError("底部遮罩未留出足够视野")
+        # A camera/reference change invalidates both seeds and accumulated poses.
+        view = (self._size, bottom, base)
+        if view != self._view:
+            self.reset()
+            self._lens = base.for_size(self._size)
+            self._view = view
+        lens = self._lens
+        self.refined_count = 0
+        self.coarse_ms = 0.0
+        self.search_ms = 0.0
+        live = frame[:bottom]
+        hit = None
+        failure = ""
+        if self._track is not None:
+            seeds, radius = self._track
+            try:
+                hit = self._complete(live, lens, seeds, radius, "track")
+            except (ValueError, np.linalg.LinAlgError) as exc:
+                failure = "track " + str(exc)
+                self._track = None
+        if hit is None:
+            hit = self._acquire(live, lens, failure)
+        if not hit.detected:
+            self._anchor = None
+            self._samples.clear()
+            self._track = None
+        return replace(
+            hit,
+            process_ms=(time.perf_counter() - start) * 1000.0,
+            reacquired=bool(failure and hit.detected),
+            failure=hit.failure or failure,
+        )
 
 
 # ════════════════════════════════════════════════════════════════════
 # 离线自检（合成图，不需要实物圆环）
 # ════════════════════════════════════════════════════════════════════
-def synthetic_scene(centers=((380.0, 360.0), (640.0, 360.0), (900.0, 360.0)),
-                    radii=None,
-                    width=1280, height=720, thickness=2, noise=1.5,
-                    seed=7, spacing_mm=150.0, outer_mm=95.0):
-    """画三个「同心多圈靶」排成一列 —— 三圆环工位的最小可验证画面。
-
-    每个靶画 5 圈，直径按 5 档比例分档：这样「同心聚类」能看到
-    ≥5 个支持轮廓、≥4 个长轴分档，正好卡在检测门槛的合格侧。
-
-    ★ 半径必须按「已知公制尺寸」反算，不能随手写死：
-      仿射残差的判据是「外环椭圆尺寸 == 外径 mm × 像素/毫米」。若合成图
-      里环的像素半径和 spacing_mm/outer_mm 不自洽，残差会凭空变大、自检
-      永远过不了（实测写死 44px 时残差 2.21，按公制反算后约 0.001）。
-    """
-    if radii is None:
-        points = np.asarray(centers, dtype=np.float64)
-        gaps = [float(np.linalg.norm(points[i + 1] - points[i]))
-                for i in range(len(points) - 1)]
-        px_per_mm = (float(np.mean(gaps)) / float(spacing_mm)) if gaps else 1.0
-        outer_radius = float(outer_mm) * 0.5 * px_per_mm
-        radii = tuple(outer_radius * f for f in (1.0, 0.82, 0.64, 0.46, 0.32))
-    rng = np.random.default_rng(seed)
-    frame = np.full((height, width, 3), 40, np.uint8)     # 深灰台面
-    frame = cv2.GaussianBlur(frame, (5, 5), 0)
-    for cx, cy in centers:
-        for radius in radii:
-            cv2.circle(frame, (int(cx), int(cy)), int(radius),
-                       (235, 235, 235), thickness, cv2.LINE_AA)
-    if noise > 0:
-        frame = np.clip(frame.astype(np.float32)
-                        + rng.normal(0, noise, frame.shape), 0, 255) \
-            .astype(np.uint8)
-    return frame
-
-
-def annotate(frame, result: RingResult):
-    """自检存图用：把结果画回画面（不进运行路径）。"""
-    out = frame.copy()
-    if not result.detected:
-        cv2.putText(out, 'rings: SEARCHING', (20, 40),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 255), 2, cv2.LINE_AA)
-        return out
-    points = []
-    for index, ring in enumerate(result.rings, start=1):
-        point = (int(round(ring.center_x)), int(round(ring.center_y)))
-        points.append(point)
-        cv2.ellipse(out, ((ring.center_x, ring.center_y),
-                          (ring.axis_x, ring.axis_y), ring.angle_deg),
-                    (0, 220, 0), 2, cv2.LINE_AA)
-        cv2.drawMarker(out, point, (0, 220, 0), cv2.MARKER_CROSS, 26, 2)
-        cv2.putText(out, 'R%d' % index, (point[0] + 12, point[1] - 12),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 220, 0), 2, cv2.LINE_AA)
-    cv2.polylines(out, [np.asarray(points, np.int32)], False,
-                  (255, 0, 255), 2, cv2.LINE_AA)
-    cv2.putText(out, '%s  yaw=%.2f  conf=%.3f  %.1fms' % (
-        'STABLE' if result.stable else 'WAIT', result.station_yaw_deg,
-        result.confidence, result.process_ms),
-        (20, 42), cv2.FONT_HERSHEY_SIMPLEX, 0.8,
-        (80, 255, 80) if result.stable else (255, 255, 255), 2, cv2.LINE_AA)
-    return out
-
-
-def selftest(out_png='/tmp/ring_selftest.png') -> dict:
-    """合成图三连测：正放 / 旋转 15° / 空场景。
-
-    正放：要求 detected + stable + 三个靶心接近真值 + yaw≈0
-    旋转：要求 detected 且 yaw 与旋转角同号、量级接近（±3°）
-    空场景：要求 detected=False（宁可没有，不能瞎报）
-    """
-    report = {'ok': True, 'cases': {}}
-    cfg = RingCfg()                                  # 默认未标定
-    det = RingStationDetector(cfg)
-
-    truth = ((380.0, 360.0), (640.0, 360.0), (900.0, 360.0))
-    frame = synthetic_scene(truth)
-    det.reset()
-    result = None
-    for _ in range(cfg.stable_frame_count):
-        result = det.detect(frame)
-    centers = result.centers_px
-    err = max(math.hypot(a[0] - b[0], a[1] - b[1])
-              for a, b in zip(centers, truth)) if len(centers) == 3 else 999.0
-    ok_a = (result.detected and result.stable and len(result.rings) == 3
-            and err <= 3.0 and abs(result.station_yaw_deg) <= 1.0)
-    report['cases']['upright'] = {
-        'ok': bool(ok_a), 'detected': result.detected,
-        'stable': result.stable, 'rings': len(result.rings),
-        'max_center_err_px': round(err, 2),
-        'yaw_deg': round(result.station_yaw_deg, 3),
-        'confidence': round(result.confidence, 3),
-        'process_ms': round(result.process_ms, 2),
-        'detail': result.detail,
-    }
-    report['ok'] = report['ok'] and ok_a
-    cv2.imwrite(out_png, annotate(frame, result))
-    report['cases']['upright']['png'] = out_png
-
-    # ── 旋转 15°：yaw 应跟着转（正负号也要一致）──────────────────
-    matrix = cv2.getRotationMatrix2D((640.0, 360.0), 15.0, 1.0)
-    rotated = cv2.warpAffine(frame, matrix, (frame.shape[1], frame.shape[0]),
-                             borderValue=(40, 40, 40))
-    det.reset()
-    rot_result = None
-    for _ in range(cfg.stable_frame_count):
-        rot_result = det.detect(rotated)
-    yaw_err = abs(_normalize_angle(rot_result.station_yaw_deg + 15.0))
-    ok_b = bool(rot_result.detected and len(rot_result.rings) == 3
-                and yaw_err <= 3.0)
-    report['cases']['rotated15'] = {
-        'ok': ok_b, 'detected': rot_result.detected,
-        'yaw_deg': round(rot_result.station_yaw_deg, 3),
-        'expect_yaw_deg': -15.0, 'yaw_err_deg': round(yaw_err, 3),
-        'detail': rot_result.detail,
-    }
-    report['ok'] = report['ok'] and ok_b
-
-    # ── 空场景：不能瞎报 ────────────────────────────────────────
-    det.reset()
-    blank = np.full((720, 1280, 3), 40, np.uint8)
-    blank_result = det.detect(blank)
-    ok_c = not blank_result.detected
-    report['cases']['blank'] = {'ok': bool(ok_c),
-                                'detected': blank_result.detected,
-                                'detail': blank_result.detail}
-    report['ok'] = report['ok'] and ok_c
-    return report
-
-
-def _dump_config(path):
-    resolved = os.path.expanduser(path)
-    os.makedirs(os.path.dirname(resolved) or '.', exist_ok=True)
-    tmp = resolved + '.tmp'
-    with open(tmp, 'w', encoding='utf-8') as fh:
-        json.dump(_default_doc(), fh, ensure_ascii=False, indent=2)
-        fh.write('\n')
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp, resolved)
-    return resolved
-
-
-def main(argv=None):
-    ap = argparse.ArgumentParser(description='三圆环检测 离线自检/配置导出')
-    ap.add_argument('--selftest', action='store_true', help='合成图自检')
-    ap.add_argument('--png', default='/tmp/ring_selftest.png')
-    ap.add_argument('--dump-config', default='',
-                    help='导出配置模板到指定路径')
-    ap.add_argument('--calib-path', default='',
-                    help='用指定标定文件跑自检（验证标定后的毫米）')
-    args = ap.parse_args(argv)
-    if args.dump_config:
-        print('written:', _dump_config(args.dump_config))
-        return 0
-    if args.selftest:
-        cfg = load_ring_cfg(args.calib_path or None) \
-            if args.calib_path else RingCfg()
-        report = selftest(out_png=args.png)
-        report['calibrated'] = cfg.calibrated
-        print(json.dumps(report, ensure_ascii=False, indent=2))
-        return 0 if report['ok'] else 1
-    ap.print_help()
-    return 2
-
-
-if __name__ == '__main__':
-    sys.exit(main())

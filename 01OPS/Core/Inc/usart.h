@@ -1,55 +1,31 @@
-/* USER CODE BEGIN Header */
-/**
-  ******************************************************************************
-  * @file    usart.h
-  * @brief   This file contains all the function prototypes for
-  *          the usart.c file
-  ******************************************************************************
-  * @attention
-  *
-  * Copyright (c) 2024 STMicroelectronics.
-  * All rights reserved.
-  *
-  * This software is licensed under terms that can be found in the LICENSE file
-  * in the root directory of this software component.
-  * If no LICENSE file comes with this software, it is provided AS-IS.
-  *
-  ******************************************************************************
-  */
-/* USER CODE END Header */
-/* Define to prevent recursive inclusion -------------------------------------*/
-#ifndef __USART_H__
-#define __USART_H__
-
-#ifdef __cplusplus
-extern "C" {
-#endif
-
-/* Includes ------------------------------------------------------------------*/
+#ifndef OPS_USART_H
+#define OPS_USART_H
 #include "main.h"
 
-/* USER CODE BEGIN Includes */
-
-/* USER CODE END Includes */
-
-extern UART_HandleTypeDef huart1;
-
-extern UART_HandleTypeDef huart2;
-
-/* USER CODE BEGIN Private defines */
-
-/* USER CODE END Private defines */
-
+typedef enum { SENSOR = 0, LINK = 1 } serial_port_t;
 void MX_USART1_UART_Init(void);
 void MX_USART2_UART_Init(void);
+void Serial_reset_rx(serial_port_t port);
+/* dst has the full ring capacity. Negative return invalidates any partial frame. */
+int Serial_take(serial_port_t port, uint8_t *dst);
+void Serial_tx_start(serial_port_t port, const uint8_t *data, uint16_t size);
+void Serial_tx_watchdog(serial_port_t port, uint32_t now);
+void Serial_error_irq(serial_port_t port);
+void Serial_rx_irq(serial_port_t port);
+void Serial_tx_irq(serial_port_t port);
 
-/* USER CODE BEGIN Prototypes */
-
-/* USER CODE END Prototypes */
-
-#ifdef __cplusplus
+/* Preserve an outer, potentially stricter BASEPRI. EXTI and tick stay live. */
+static inline uint32_t Serial_lock(void)
+{
+    uint32_t old = __get_BASEPRI();
+    __set_BASEPRI_MAX(2U << (8U - __NVIC_PRIO_BITS));
+    __DSB();
+    __ISB();
+    return old;
+}
+static inline void Serial_unlock(uint32_t old)
+{
+    __DMB();
+    __set_BASEPRI(old);
 }
 #endif
-
-#endif /* __USART_H__ */
-

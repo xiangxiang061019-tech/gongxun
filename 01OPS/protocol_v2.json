@@ -1,0 +1,362 @@
+{
+  "name": "OPS-LINK",
+  "version": 2,
+  "endianness": "little",
+  "float": "IEEE 754 binary32",
+  "transport": {
+    "interface": "USART2",
+    "baud_bps": 460800,
+    "data_bits": 8,
+    "parity": "none",
+    "stop_bits": 1,
+    "flow_control": "none",
+    "duplex": "full",
+    "pose_hz": 100
+  },
+  "header": {
+    "sync": [
+      165,
+      90
+    ],
+    "struct": "<2sBBHH",
+    "bytes": 8,
+    "offsets": {
+      "sync": 0,
+      "ver": 2,
+      "type": 3,
+      "seq": 4,
+      "len": 6
+    },
+    "seq_modulus": 65536,
+    "len_unit": "payload bytes"
+  },
+  "crc": {
+    "name": "CRC-16/CCITT-FALSE",
+    "poly": 4129,
+    "init": 65535,
+    "refin": false,
+    "refout": false,
+    "xorout": 0,
+    "start_inclusive": 2,
+    "end_exclusive": "8+len",
+    "struct": "<H",
+    "check_123456789": 10673
+  },
+  "frames": {
+    "OPS_POSE": {
+      "type": 1,
+      "source": "01OPS",
+      "destination": "F429",
+      "payload_struct": "<IHHiiihhhH",
+      "payload_bytes": 28,
+      "frame_bytes": 38,
+      "fields": [
+        {
+          "name": "tick_ms",
+          "type": "u32",
+          "offset": 0,
+          "bytes": 4,
+          "unit": "ms"
+        },
+        {
+          "name": "epoch_id",
+          "type": "u16",
+          "offset": 4,
+          "bytes": 2,
+          "unit": null
+        },
+        {
+          "name": "flags",
+          "type": "u16",
+          "offset": 6,
+          "bytes": 2,
+          "unit": "bitmask"
+        },
+        {
+          "name": "x_cmm",
+          "type": "i32",
+          "offset": 8,
+          "bytes": 4,
+          "unit": "0.01 mm"
+        },
+        {
+          "name": "y_cmm",
+          "type": "i32",
+          "offset": 12,
+          "bytes": 4,
+          "unit": "0.01 mm"
+        },
+        {
+          "name": "yaw_mdeg",
+          "type": "i32",
+          "offset": 16,
+          "bytes": 4,
+          "unit": "0.001 deg"
+        },
+        {
+          "name": "gz_cdps",
+          "type": "i16",
+          "offset": 20,
+          "bytes": 2,
+          "unit": "0.01 deg/s"
+        },
+        {
+          "name": "b53_mdps",
+          "type": "i16",
+          "offset": 22,
+          "bytes": 2,
+          "unit": "0.001 deg/s"
+        },
+        {
+          "name": "b52_mdps",
+          "type": "i16",
+          "offset": 24,
+          "bytes": 2,
+          "unit": "0.001 deg/s"
+        },
+        {
+          "name": "imu_age_ms",
+          "type": "u16",
+          "offset": 26,
+          "bytes": 2,
+          "unit": "ms"
+        }
+      ]
+    },
+    "OPS_ACK": {
+      "type": 2,
+      "source": "01OPS",
+      "destination": "F429",
+      "payload_struct": "<HBBHH6f",
+      "payload_bytes": 32,
+      "frame_bytes": 42,
+      "fields": [
+        {
+          "name": "req_seq",
+          "type": "u16",
+          "offset": 0,
+          "bytes": 2,
+          "unit": null
+        },
+        {
+          "name": "cmd",
+          "type": "u8",
+          "offset": 2,
+          "bytes": 1,
+          "unit": null
+        },
+        {
+          "name": "status",
+          "type": "u8",
+          "offset": 3,
+          "bytes": 1,
+          "unit": null
+        },
+        {
+          "name": "epoch_id",
+          "type": "u16",
+          "offset": 4,
+          "bytes": 2,
+          "unit": null
+        },
+        {
+          "name": "flags",
+          "type": "u16",
+          "offset": 6,
+          "bytes": 2,
+          "unit": "bitmask"
+        },
+        {
+          "name": "cal",
+          "type": "f32[6]",
+          "offset": 8,
+          "bytes": 24,
+          "unit": null
+        }
+      ]
+    },
+    "OPS_CMD": {
+      "type": 16,
+      "source": "F429",
+      "destination": "01OPS",
+      "payload_struct": "<BBH24s",
+      "payload_bytes": 28,
+      "frame_bytes": 38,
+      "fields": [
+        {
+          "name": "cmd",
+          "type": "u8",
+          "offset": 0,
+          "bytes": 1,
+          "unit": null
+        },
+        {
+          "name": "subflags",
+          "type": "u8",
+          "offset": 1,
+          "bytes": 1,
+          "unit": null
+        },
+        {
+          "name": "reserved",
+          "type": "u16",
+          "offset": 2,
+          "bytes": 2,
+          "unit": null
+        },
+        {
+          "name": "arg",
+          "type": "u8[24]",
+          "offset": 4,
+          "bytes": 24,
+          "unit": null
+        }
+      ]
+    }
+  },
+  "flags": {
+    "POSE_VALID": 1,
+    "ZUPT_LOCKED": 2,
+    "DEGRADED": 4,
+    "GYRO_VALID": 8,
+    "IMU_VALID": 16,
+    "CAL_LOADED_FLASH": 32,
+    "IMUCAL_BUSY": 64,
+    "ENCODER_QUIET": 128
+  },
+  "commands": {
+    "ZERO_ORIGIN": 1,
+    "SET_POSE": 2,
+    "SET_CAL_SAVE": 3,
+    "IMU_BIAS_CAL": 4,
+    "GET_CAL": 5
+  },
+  "status": {
+    "OK": 0,
+    "BAD_PARAM": 1,
+    "BUSY": 2,
+    "NOT_READY": 3,
+    "FLASH_FAIL": 4,
+    "MOVING": 5
+  },
+  "cal": {
+    "struct": "<6f",
+    "fields": [
+      "scale0",
+      "scale1",
+      "alpha0_rad",
+      "alpha1_rad",
+      "lx_m",
+      "ly_m"
+    ],
+    "units": [
+      "ratio",
+      "ratio",
+      "rad",
+      "rad",
+      "m",
+      "m"
+    ],
+    "defaults": [
+      1,
+      1,
+      0.7853981633974483,
+      2.356194490192345,
+      0,
+      0
+    ]
+  },
+  "command_args": {
+    "reserved": 0,
+    "default_subflags": 0,
+    "ZERO_ORIGIN": {
+      "struct": "<24x"
+    },
+    "SET_POSE": {
+      "struct": "<iii12x",
+      "fields": [
+        "x_cmm",
+        "y_cmm",
+        "yaw_mdeg"
+      ]
+    },
+    "SET_CAL_SAVE": {
+      "struct": "<6f",
+      "fields_ref": "cal.fields",
+      "subflags": {
+        "persist_flash": 1
+      },
+      "persist_requires_stationary": true
+    },
+    "IMU_BIAS_CAL": {
+      "struct": "<24x"
+    },
+    "GET_CAL": {
+      "struct": "<24x"
+    },
+    "padding_byte": 0
+  },
+  "pose_rules": {
+    "epoch_first": 1,
+    "epoch_modulus": 65536,
+    "epoch_skip": [
+      0
+    ],
+    "epoch_commands": [
+      1,
+      2,
+      3
+    ],
+    "gz_cdps_bounds": [
+      -32767,
+      32767
+    ],
+    "imu_age_ms_max": 65535,
+    "yaw_continuous": true
+  },
+  "golden_frames": {
+    "OPS_POSE": {
+      "seq": 100,
+      "payload": [
+        12345,
+        2,
+        187,
+        12345,
+        -6789,
+        90000,
+        -125,
+        15,
+        -20,
+        8
+      ],
+      "hex": "a55a020164001c00393000000200bb00393000007be5ffff905f010083ff0f00ecff0800cb0e"
+    },
+    "OPS_CMD": {
+      "seq": 7,
+      "payload": [
+        1,
+        0,
+        0,
+        "000000000000000000000000000000000000000000000000"
+      ],
+      "hex": "a55a021007001c0001000000000000000000000000000000000000000000000000000000089a"
+    },
+    "OPS_ACK": {
+      "seq": 101,
+      "payload": [
+        7,
+        1,
+        0,
+        3,
+        187,
+        1,
+        1,
+        0.7853981633974483,
+        2.356194490192345,
+        0,
+        0
+      ],
+      "hex": "a55a020265002000070001000300bb000000803f0000803fdb0f493fe4cb164000000000000000004e76"
+    }
+  }
+}

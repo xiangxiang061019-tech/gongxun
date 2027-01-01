@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "qr": {
+    "center_x_mm": 1200.0,
+    "width_mm": 300.0,
+    "thickness_mm": 25.0
+  },
+  "turntable": {
+    "center_x_mm": 2470.0,
+    "center_y_mm": 1200.0,
+    "diameter_mm": 300.0
+  },
+  "docks": {
+    "bottom_y_mm": 370.0,
+    "raw_x_mm": 2100.0,
+    "rough_x_mm": 316.0,
+    "storage_y_mm": 2040.0
+  },
+  "obstacles": []
+}

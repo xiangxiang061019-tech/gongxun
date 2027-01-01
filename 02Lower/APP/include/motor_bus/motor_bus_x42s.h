@@ -10,6 +10,7 @@ void motor_bus_x42s_task(void *argument);
 void motor_bus_x42s_uart_tx_complete(void);
 void motor_bus_x42s_uart_error(void);
 void motor_bus_x42s_uart_rx_error(void);
+void motor_bus_x42s_uart_rx_glitch(void);
 void motor_bus_x42s_uart_tx_aborted(void);
 void motor_bus_x42s_uart_rx_aborted(void);
 void motor_bus_x42s_rx_event(void);
@@ -22,7 +23,7 @@ typedef struct {
     int32_t position, latest_pos;
     uint32_t pos_seq, sample_pos_seq;
     uint16_t rpm_abs_x10, phase_ma;
-    uint8_t flags, command_pending, failed, bad_flags, cancelled;
+    uint8_t flags, command_pending, failed, bad_flags, cancelled, stale;
 } motor_bus_z_feedback_t;
 HAL_StatusTypeDef motor_bus_z_begin(void);
 void motor_bus_z_feedback(motor_bus_z_feedback_t *out);
@@ -30,34 +31,40 @@ uint8_t motor_bus_z_cancel(void);
 HAL_StatusTypeDef motor_bus_z_end(uint8_t abort_motion);
 HAL_StatusTypeDef motor_bus_z_backoff_absolute(int32_t target, uint16_t rpm_x10);
 
-/* Reserved only during R absolute moves. One outstanding command, with
+/* Reserved during supervised axis moves. One outstanding command, with
  * acknowledged completion, cancellation and an independent velocity lease. */
 HAL_StatusTypeDef motor_bus_arm_begin(uint8_t addr);
+void motor_bus_arm_clear(uint8_t addr);
+void motor_bus_z_hold(void);
+void motor_bus_z_renew(void);
+void motor_bus_rotation_floor(int32_t zero, int32_t pitch_cmm, int32_t height_cmm);
+HAL_StatusTypeDef motor_bus_arm_feed(uint8_t addr, int16_t rpm_x10, uint16_t ramp);
+uint8_t motor_bus_arm_phase(uint8_t addr, uint16_t *ma, uint32_t *age);
+void motor_bus_arm_monitor_current(uint8_t addr, uint8_t enable);
 HAL_StatusTypeDef motor_bus_arm_ready(uint8_t addr);
 /* Start with position, then alternate on the millisecond BusTask clock. */
+void motor_bus_arch_schedule(uint8_t enable);
 void motor_bus_arm_poll_start(uint8_t addr, uint8_t period_ms, uint8_t invalidate);
 void motor_bus_arm_recheck_status(uint8_t addr);
-HAL_StatusTypeDef motor_bus_r_feed(int16_t rpm_x10, uint16_t ramp);
-/* Retire only a positively acknowledged terminal F6(0). Keep the lease. */
-HAL_StatusTypeDef motor_bus_r_confirm_zero(void);
-uint8_t motor_bus_arm_cancel(uint8_t addr);
+/* Low bits 1=matched positive, 2=failed. High bits are a generation. */
+uint32_t motor_bus_init_ack(uint8_t addr,uint8_t enable);
+uint32_t motor_bus_peak_us(void);
+void motor_bus_arm_cancel(uint8_t addr, uint8_t stop_unowned);
 HAL_StatusTypeDef motor_bus_arm_end(uint8_t addr, uint8_t abort_motion);
 HAL_StatusTypeDef motor_bus_arm_lock(uint8_t addr, int32_t angle_tenths, uint16_t rpm_x10, uint16_t ramp);
-
-HAL_StatusTypeDef motor_bus_r_begin(void);
-HAL_StatusTypeDef motor_bus_r_ready(void);
-HAL_StatusTypeDef motor_bus_r_lock(int32_t angle_tenths, uint16_t rpm_x10, uint16_t ramp);
-uint8_t motor_bus_r_cancel(void);
-HAL_StatusTypeDef motor_bus_r_end(uint8_t abort_motion);
 
 /* The following command APIs return HAL_OK when queued. The dedicated bus task
  * starts DMA and handles completion/ACK deadlines without waiting in callers.
  * Their callers must not access huart3 TX directly. */
-HAL_StatusTypeDef motor_bus_x42s_set_ctrl_mode(uint8_t address, uint8_t mode, uint8_t save_to_flash);
+HAL_StatusTypeDef motor_bus_x42s_set_mode(uint8_t address, uint8_t ctrl_mode, uint8_t save);
+HAL_StatusTypeDef motor_bus_x42s_set_pid(uint8_t address, uint8_t save,
+                                         uint32_t ptkp, uint32_t pbkp,
+                                         uint32_t vkp, uint32_t vki);
+HAL_StatusTypeDef motor_bus_x42s_set_stiffness(uint8_t address, uint8_t save,
+                                               uint32_t stiffness);
 HAL_StatusTypeDef motor_bus_x42s_enable(uint8_t address, uint8_t enable, uint8_t synchronized);
 HAL_StatusTypeDef motor_bus_x42s_set_velocity(uint8_t address, int16_t rpm, uint16_t acceleration, uint8_t synchronized);
-HAL_StatusTypeDef motor_bus_x42s_set_velocity_x10(uint8_t address, int16_t rpm_x10,
-                                                  uint16_t acceleration, uint8_t synchronized);
+HAL_StatusTypeDef motor_bus_x42s_set_velocity_clim(uint8_t address, int16_t rpm, uint16_t acceleration, uint16_t max_ma, uint8_t synchronized);
 /* Official X_V2 FD trajectory-position command. angle_tenths is signed 0.1°. */
 HAL_StatusTypeDef motor_bus_x42s_set_position(uint8_t address, int32_t angle_tenths,
                                       uint16_t rpm, uint16_t acceleration,
@@ -78,16 +85,7 @@ uint8_t motor_bus_x42s_start_chassis(const uint8_t *frame, uint16_t length,
                                     uint8_t require_ack,
                                     motor_bus_x42s_start_guard_t guard);
 
-/* X firmware S_VEL feedback. Values are signed 0.1 RPM units. The validity
- * mask has one bit per chassis motor address/order. */
-void motor_bus_x42s_get_actual_rpm_x10(int16_t rpm_x10[4], uint16_t *valid_mask);
-/* 单个地址的最新 0x35 实测转速（0.1RPM）与时间戳；返回 0 表示无数据 */
 uint8_t motor_bus_x42s_get_rpm(uint8_t address, int16_t *rpm_x10, uint32_t *stamp_ms);
-
-/* 查询链路诊断：已发查询数、超时数、待发位置掩码、位置有效掩码、离线掩码 */
-void motor_bus_x42s_get_query_debug(uint16_t *sent, uint16_t *timeouts,
-                            uint16_t *pending_pos, uint8_t *pos_valid_mask,
-                            uint8_t *offline_mask);
 
 /* ============ 异步读取（不阻塞调用方） ============
  * 请求只置位，真正的查询和解析都在 X42S 总线任务里完成，结果写入按地址的
@@ -105,32 +103,16 @@ void motor_bus_x42s_invalidate_position(uint8_t address);
 void motor_bus_x42s_invalidate_status(uint8_t address);
 void motor_bus_x42s_invalidate_homing_status(uint8_t address);
 
-/* 位置清零命令（0x0A 0x6D），排队发送、不阻塞；ack 计数在收到回复时自增，
- * 调用方对比前后计数即可确认驱动器已执行。 */
+/* Z zeroing is verified by the homing owner. */
 HAL_StatusTypeDef motor_bus_x42s_clear_position(uint8_t address);
 /* 解除堵转/过热/过流保护（0x0E 0x52）。驱动器屏幕报 Clogging Protect! 时调用。 */
 HAL_StatusTypeDef motor_bus_x42s_clear_protection(uint8_t address);
-uint8_t motor_bus_x42s_get_clear_seq(uint8_t address, uint8_t *seq);
-uint8_t motor_bus_x42s_get_clear_status(uint8_t address, uint8_t *status);
 
 typedef struct {
-    uint32_t tx_completed;
     uint32_t tx_failed;
-    uint32_t queue_full;
-    uint32_t stale_motion;
     uint32_t optional_ack_misses;
-    uint32_t pending;
     uint8_t faulted;
     uint8_t motion_blocked;
 } motor_bus_x42s_stats_t;
 void motor_bus_x42s_get_stats(motor_bus_x42s_stats_t *stats);
-/* Chassis-only motion block mask, independent of arm addresses. */
-uint8_t motor_bus_x42s_chassis_motion_blocked(void);
-
-/* 诊断：成功发出的位置帧/清零命令计数 */
-void motor_bus_x42s_get_tx_counters(uint16_t *fd_sent, uint16_t *clear_sent);
-/* 诊断：查询到回帧的最大延迟（微秒），用于设定 MOTOR_BUS_REPLY_TIMEOUT_MS */
-uint32_t motor_bus_x42s_get_reply_latency_max_us(void);
-/* 发送队列剩余空间（诊断用） */
-uint16_t motor_bus_x42s_get_tx_queue_space(void);
 #endif

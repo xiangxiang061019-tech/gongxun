@@ -1,21 +1,28 @@
 [Unit]
-Description=R1 ROS2 competition web control and debug UI
-After=network-online.target
-Wants=network-online.target
+Description=R1 V3 operator console
+After=network.target r1-core.service
+Wants=r1-core.service
+PartOf=r1-core.service
 StartLimitIntervalSec=0
 
 [Service]
 Type=simple
 User=youyeetoo
 Group=youyeetoo
-WorkingDirectory=/home/youyeetoo/ros2_ws
+WorkingDirectory=/opt/r1-v3/current
 Environment=HOME=/home/youyeetoo
-Environment=XDG_RUNTIME_DIR=/run/user/1000
-ExecStart=/bin/bash -lc 'source /opt/ros/humble/setup.bash && source /home/youyeetoo/ros2_ws/install/setup.bash && exec ros2 launch r1_ui ui.launch.py'
-Restart=always
-RestartSec=3
+Environment=R1_RUNTIME_DIR=/run/r1-v3
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+EnvironmentFile=-/etc/r1-v3.env
+ExecStart=/bin/bash /opt/r1-v3/current/deploy/start.bash ui
+NoNewPrivileges=true
+ProtectSystem=full
+UMask=0077
+KillSignal=SIGINT
+TimeoutStopSec=15
+Restart=always
+RestartSec=2
 
 [Install]
 WantedBy=multi-user.target

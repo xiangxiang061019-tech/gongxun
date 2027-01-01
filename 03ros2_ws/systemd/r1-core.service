@@ -1,0 +1,28 @@
+[Unit]
+Description=R1 V3 competition core
+After=local-fs.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=youyeetoo
+Group=youyeetoo
+WorkingDirectory=/opt/r1-v3/current
+Environment=HOME=/home/youyeetoo
+Environment=R1_RUNTIME_DIR=/run/r1-v3
+RuntimeDirectory=r1-v3
+RuntimeDirectoryMode=0700
+SupplementaryGroups=video dialout
+LimitRTPRIO=30
+EnvironmentFile=-/etc/r1-v3.env
+ExecStart=/bin/bash /opt/r1-v3/current/deploy/start.bash core
+NoNewPrivileges=true
+ProtectSystem=full
+UMask=0077
+KillSignal=SIGINT
+TimeoutStopSec=15
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

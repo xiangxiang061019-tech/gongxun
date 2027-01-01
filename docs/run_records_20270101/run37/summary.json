@@ -1,0 +1,441 @@
+{
+  "schema": "r1.run.1",
+  "id": "1798815246529709497",
+  "run_id": 37,
+  "route": "2-1.0000-a716c33b126908f7-F",
+  "status": "finished",
+  "detail": "156+123+516+231 · 已返回启停区",
+  "lost": 0,
+  "stages": [
+    {
+      "stage": "QR_SCAN",
+      "drive_s": 3.929074,
+      "axes_s": 0.000396,
+      "wait_s": 0.000399,
+      "grip_s": 0.0,
+      "overlap_s": 0.0,
+      "total_s": 4.10103,
+      "other_s": 0.171161,
+      "windows": 0,
+      "onsets": 0,
+      "table_counts": {
+        "window": 0,
+        "onset": 0,
+        "same_hover": 0,
+        "skip": 0,
+        "trim": 0,
+        "picked": 0,
+        "arrival_motion": 0,
+        "lead": 0
+      },
+      "table": []
+    },
+    {
+      "stage": "RAW_PICK_1",
+      "drive_s": 5.888389,
+      "axes_s": 26.341928,
+      "wait_s": 34.348846,
+      "grip_s": 4.098772,
+      "overlap_s": 0.0,
+      "total_s": 71.556892,
+      "other_s": 0.878956,
+      "windows": 0,
+      "onsets": 0,
+      "table_counts": {
+        "window": 0,
+        "onset": 0,
+        "same_hover": 0,
+        "skip": 0,
+        "trim": 0,
+        "picked": 3,
+        "arrival_motion": 0,
+        "lead": 0
+      },
+      "table": [
+        {
+          "action": "align",
+          "dfwd_mm": 93.49,
+          "dleft_mm": 12.83,
+          "cx": 426.9,
+          "cy": 254.5
+        },
+        {
+          "action": "align",
+          "dfwd_mm": -4.68,
+          "dleft_mm": 4.23,
+          "cx": 782.0,
+          "cy": 244.3
+        },
+        {
+          "action": "picked",
+          "color": 1,
+          "window": 0
+        },
+        {
+          "action": "picked",
+          "color": 5,
+          "window": 0
+        },
+        {
+          "action": "picked",
+          "color": 6,
+          "window": 0
+        }
+      ]
+    },
+    {
+      "stage": "ROUGH_1",
+      "drive_s": 11.261093,
+      "axes_s": 39.647976,
+      "wait_s": 0.83678,
+      "grip_s": 8.273245,
+      "overlap_s": 0.0,
+      "total_s": 67.287699,
+      "other_s": 7.268605,
+      "windows": 0,
+      "onsets": 0,
+      "table_counts": {
+        "window": 0,
+        "onset": 0,
+        "same_hover": 0,
+        "skip": 0,
+        "trim": 0,
+        "picked": 0,
+        "arrival_motion": 0,
+        "lead": 0
+      },
+      "table": [],
+      "vision": [
+        {
+          "inliers": 4,
+          "rejected": [],
+          "span_px": 1.2203870602256104,
+          "std_px": 0.5085762442522854,
+          "rms_px": 0.3169040350739311,
+          "max_fit_px": 0.3525690486827085,
+          "window_ms": 132.03199999999998,
+          "frames": 4,
+          "occluded": false,
+          "missing_ring": 0,
+          "ground_prior": false,
+          "max_mm": 0.03582873891059196,
+          "ring_offset_mm": [],
+          "ring_fit_mm": [
+            0.033505581692099655,
+            0.0023270344532125985,
+            0.03582873891059196
+          ],
+          "missing_k": 0,
+          "reference": "registration",
+          "angle_deg": 7.691049880842055e-05
+        },
+        {
+          "phase": "reobserve",
+          "reference": "before_drop",
+          "ring_offset_mm": [
+            4.037156041907172,
+            1.8876225516298875,
+            11.24179628304464
+          ],
+          "missing_k": 0,
+          "inliers": 4,
+          "rejected": [],
+          "span_px": 0.6872901189894522,
+          "std_px": 0.3007508138390723,
+          "rms_px": 0.5127868758277557,
+          "max_fit_px": 0.7242652517792709,
+          "window_ms": 135.998,
+          "frames": 4,
+          "occluded": false,
+          "ground_prior": false,
+          "prior_index": null
+        }
+      ],
+      "ops": [
+        {
+          "dx_mm": 0.18516704077632085,
+          "dy_mm": 0.8190055231730184,
+          "dyaw_deg": 0.8355877541434878
+        }
+      ]
+    },
+    {
+      "stage": "STORAGE_1",
+      "drive_s": 9.198119,
+      "axes_s": 18.615081,
+      "wait_s": 0.507138,
+      "grip_s": 4.09835,
+      "overlap_s": 0.0,
+      "total_s": 37.473861,
+      "other_s": 5.055173,
+      "windows": 0,
+      "onsets": 0,
+      "table_counts": {
+        "window": 0,
+        "onset": 0,
+        "same_hover": 0,
+        "skip": 0,
+        "trim": 0,
+        "picked": 0,
+        "arrival_motion": 0,
+        "lead": 0
+      },
+      "table": [],
+      "vision": [
+        {
+          "inliers": 4,
+          "rejected": [],
+          "span_px": 1.128309178734902,
+          "std_px": 0.4326802536480217,
+          "rms_px": 0.28798923945420724,
+          "max_fit_px": 0.2977269256684421,
+          "window_ms": 96.04899999999999,
+          "frames": 4,
+          "occluded": false,
+          "missing_ring": 0,
+          "ground_prior": false,
+          "max_mm": 0.1417921630998545,
+          "ring_offset_mm": [],
+          "ring_fit_mm": [
+            0.14080081562258304,
+            0.0010131369952827449,
+            0.1417921630998545
+          ],
+          "missing_k": 0,
+          "reference": "registration",
+          "angle_deg": 0.00011985570799710593
+        }
+      ],
+      "ops": [
+        {
+          "dx_mm": 0.3290474227233062,
+          "dy_mm": -1.3508144177621944,
+          "dyaw_deg": 1.034428739913264
+        }
+      ]
+    },
+    {
+      "stage": "RAW_PICK_2",
+      "drive_s": 4.757229,
+      "axes_s": 26.56267,
+      "wait_s": 27.884607,
+      "grip_s": 4.080264,
+      "overlap_s": 0.0,
+      "total_s": 64.195438,
+      "other_s": 0.910667,
+      "windows": 0,
+      "onsets": 0,
+      "table_counts": {
+        "window": 0,
+        "onset": 0,
+        "same_hover": 0,
+        "skip": 0,
+        "trim": 0,
+        "picked": 3,
+        "arrival_motion": 0,
+        "lead": 0
+      },
+      "table": [
+        {
+          "action": "align",
+          "dfwd_mm": 49.34,
+          "dleft_mm": -32.94,
+          "cx": 597.6,
+          "cy": 101.7
+        },
+        {
+          "action": "align",
+          "dfwd_mm": -0.81,
+          "dleft_mm": -0.46,
+          "cx": 769.2,
+          "cy": 226.9
+        },
+        {
+          "action": "picked",
+          "color": 5,
+          "window": 0
+        },
+        {
+          "action": "picked",
+          "color": 1,
+          "window": 0
+        },
+        {
+          "action": "picked",
+          "color": 6,
+          "window": 0
+        }
+      ]
+    },
+    {
+      "stage": "ROUGH_2",
+      "drive_s": 8.912147,
+      "axes_s": 39.669342,
+      "wait_s": 1.990504,
+      "grip_s": 8.21897,
+      "overlap_s": 0.0,
+      "total_s": 64.897627,
+      "other_s": 6.106665,
+      "windows": 0,
+      "onsets": 0,
+      "table_counts": {
+        "window": 0,
+        "onset": 0,
+        "same_hover": 0,
+        "skip": 0,
+        "trim": 0,
+        "picked": 0,
+        "arrival_motion": 0,
+        "lead": 0
+      },
+      "table": [],
+      "vision": [
+        {
+          "inliers": 3,
+          "rejected": [
+            0
+          ],
+          "span_px": 0.2021715088427083,
+          "std_px": 0.09576400858468727,
+          "rms_px": 0.3171963001286312,
+          "max_fit_px": 0.37452891293880874,
+          "window_ms": 132.016,
+          "frames": 4,
+          "occluded": false,
+          "missing_ring": 0,
+          "ground_prior": false,
+          "max_mm": 0.0268885182258683,
+          "ring_offset_mm": [],
+          "ring_fit_mm": [
+            0.026888518225868182,
+            0.00019223560227896015,
+            0.02673286894473444
+          ],
+          "missing_k": 0,
+          "reference": "registration",
+          "angle_deg": 6.465115125413479e-05
+        },
+        {
+          "phase": "reobserve",
+          "reference": "before_drop",
+          "ring_offset_mm": [
+            5.926055790441259,
+            9.573113188215972,
+            12.22465673092602
+          ],
+          "missing_k": 0,
+          "inliers": 4,
+          "rejected": [],
+          "span_px": 0.713168799145514,
+          "std_px": 0.2996831509602788,
+          "rms_px": 0.47707045951161964,
+          "max_fit_px": 0.5903424123640081,
+          "window_ms": 100.01899999999999,
+          "frames": 4,
+          "occluded": false,
+          "ground_prior": false,
+          "prior_index": null
+        }
+      ],
+      "ops": [
+        {
+          "dx_mm": 0.6952374157619374,
+          "dy_mm": -0.3456608226890694,
+          "dyaw_deg": 0.283317853315526
+        }
+      ]
+    },
+    {
+      "stage": "STORAGE_2",
+      "drive_s": 9.198529,
+      "axes_s": 16.478859,
+      "wait_s": 2.61758,
+      "grip_s": 4.141309,
+      "overlap_s": 0.0,
+      "total_s": 36.989444,
+      "other_s": 4.553167,
+      "windows": 0,
+      "onsets": 0,
+      "table_counts": {
+        "window": 0,
+        "onset": 0,
+        "same_hover": 0,
+        "skip": 0,
+        "trim": 0,
+        "picked": 0,
+        "arrival_motion": 0,
+        "lead": 0
+      },
+      "table": [],
+      "vision": [
+        {
+          "inliers": 3,
+          "rejected": [
+            0
+          ],
+          "span_px": 1.0697489490984158,
+          "std_px": 0.49823655941535566,
+          "rms_px": 0.4795405614980972,
+          "max_fit_px": 0.7000861187324402,
+          "window_ms": 132.017,
+          "frames": 4,
+          "occluded": false,
+          "ground_prior": false,
+          "prior_index": null,
+          "max_mm": 6.799454352452199,
+          "ring_offset_mm": [],
+          "ring_fit_mm": [
+            6.799454352452199,
+            5.376697346713397,
+            2.475856751434191
+          ],
+          "missing_k": 0,
+          "reference": "registration",
+          "angle_deg": 1.718063083529806
+        }
+      ],
+      "ops": [
+        {
+          "dx_mm": 0.8304485097717134,
+          "dy_mm": -1.2091280263032331,
+          "dyaw_deg": 0.4608118050906998
+        }
+      ]
+    },
+    {
+      "stage": "RETURN_TO_START",
+      "drive_s": 6.075922,
+      "axes_s": 0.0,
+      "wait_s": 0.0,
+      "grip_s": 0.0,
+      "overlap_s": 0.0,
+      "total_s": 6.09018,
+      "other_s": 0.014258,
+      "windows": 0,
+      "onsets": 0,
+      "table_counts": {
+        "window": 0,
+        "onset": 0,
+        "same_hover": 0,
+        "skip": 0,
+        "trim": 0,
+        "picked": 0,
+        "arrival_motion": 0,
+        "lead": 0
+      },
+      "table": []
+    }
+  ],
+  "totals": {
+    "drive_s": 59.220502,
+    "axes_s": 167.316252,
+    "wait_s": 68.185854,
+    "grip_s": 32.91091,
+    "overlap_s": 0.0,
+    "other_s": 24.958652,
+    "total_s": 352.592171
+  },
+  "slowest": "RAW_PICK_1",
+  "started_utc": "2027-01-01T14:54:06.529710+00:00",
+  "jpeg": false
+}

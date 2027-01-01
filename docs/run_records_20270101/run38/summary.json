@@ -1,0 +1,207 @@
+{
+  "schema": "r1.run.1",
+  "id": "1798815628114927947",
+  "run_id": 38,
+  "route": "2-1.0000-a716c33b126908f7-F",
+  "status": "aborted",
+  "detail": "车轮堵转或掉线 0xFF",
+  "lost": 0,
+  "stages": [
+    {
+      "stage": "QR_SCAN",
+      "drive_s": 3.943962,
+      "axes_s": 0.000314,
+      "wait_s": 0.000304,
+      "grip_s": 0.0,
+      "overlap_s": 0.0,
+      "total_s": 4.945179,
+      "other_s": 1.000598,
+      "windows": 0,
+      "onsets": 0,
+      "table_counts": {
+        "window": 0,
+        "onset": 0,
+        "same_hover": 0,
+        "skip": 0,
+        "trim": 0,
+        "picked": 0,
+        "arrival_motion": 0,
+        "lead": 0
+      },
+      "table": []
+    },
+    {
+      "stage": "RAW_PICK_1",
+      "drive_s": 5.638878,
+      "axes_s": 28.505209,
+      "wait_s": 24.257195,
+      "grip_s": 4.359686,
+      "overlap_s": 0.0,
+      "total_s": 63.817361,
+      "other_s": 1.056392,
+      "windows": 0,
+      "onsets": 1,
+      "table_counts": {
+        "window": 0,
+        "onset": 1,
+        "same_hover": 0,
+        "skip": 0,
+        "trim": 0,
+        "picked": 3,
+        "arrival_motion": 0,
+        "lead": 0
+      },
+      "table": [
+        {
+          "action": "align",
+          "dfwd_mm": 79.6,
+          "dleft_mm": -1.51,
+          "cx": 480.9,
+          "cy": 206.4
+        },
+        {
+          "action": "align",
+          "dfwd_mm": -6.64,
+          "dleft_mm": 1.07,
+          "cx": 789.8,
+          "cy": 233.6
+        },
+        {
+          "action": "picked",
+          "color": 1,
+          "window": 0
+        },
+        {
+          "action": "onset",
+          "color": 5,
+          "closing": false,
+          "reason": "after_xr目标移动"
+        },
+        {
+          "action": "picked",
+          "color": 5,
+          "window": 0
+        },
+        {
+          "action": "picked",
+          "color": 6,
+          "window": 0
+        }
+      ]
+    },
+    {
+      "stage": "ROUGH_1",
+      "drive_s": 10.911689,
+      "axes_s": 36.089901,
+      "wait_s": 0.824793,
+      "grip_s": 8.699602,
+      "overlap_s": 0.0,
+      "total_s": 65.767851,
+      "other_s": 9.241866,
+      "windows": 0,
+      "onsets": 0,
+      "table_counts": {
+        "window": 0,
+        "onset": 0,
+        "same_hover": 0,
+        "skip": 0,
+        "trim": 0,
+        "picked": 0,
+        "arrival_motion": 0,
+        "lead": 0
+      },
+      "table": [],
+      "vision": [
+        {
+          "inliers": 3,
+          "rejected": [
+            0
+          ],
+          "span_px": 0.416816644933849,
+          "std_px": 0.1954548726563667,
+          "rms_px": 0.3172195052709289,
+          "max_fit_px": 0.35592309954190815,
+          "window_ms": 100.032,
+          "frames": 4,
+          "occluded": false,
+          "missing_ring": 0,
+          "ground_prior": false,
+          "max_mm": 0.12657233853123276,
+          "ring_offset_mm": [],
+          "ring_fit_mm": [
+            0.12520618159547744,
+            0.0014256262881738085,
+            0.1265723385312328
+          ],
+          "missing_k": 0,
+          "reference": "registration",
+          "angle_deg": 0.0002332626933872136
+        },
+        {
+          "phase": "reobserve",
+          "reference": "before_drop",
+          "ring_offset_mm": [
+            7.9713078473600545,
+            9.429600716630306,
+            13.694863029624774
+          ],
+          "missing_k": 0,
+          "inliers": 4,
+          "rejected": [],
+          "span_px": 0.4774380360713178,
+          "std_px": 0.1968872896565652,
+          "rms_px": 0.5672643472601692,
+          "max_fit_px": 0.7537846242705573,
+          "window_ms": 99.988,
+          "frames": 4,
+          "occluded": false,
+          "ground_prior": false,
+          "prior_index": null
+        }
+      ],
+      "ops": [
+        {
+          "dx_mm": 1.1331323526461574,
+          "dy_mm": 0.7187037984454037,
+          "dyaw_deg": 1.1510565533631776
+        }
+      ]
+    },
+    {
+      "stage": "STORAGE_1",
+      "drive_s": 2.797032,
+      "axes_s": 0.0,
+      "wait_s": 0.0,
+      "grip_s": 0.0,
+      "overlap_s": 0.0,
+      "total_s": 2.810796,
+      "other_s": 0.013764,
+      "windows": 0,
+      "onsets": 0,
+      "table_counts": {
+        "window": 0,
+        "onset": 0,
+        "same_hover": 0,
+        "skip": 0,
+        "trim": 0,
+        "picked": 0,
+        "arrival_motion": 0,
+        "lead": 0
+      },
+      "table": []
+    }
+  ],
+  "totals": {
+    "drive_s": 23.291561,
+    "axes_s": 64.595424,
+    "wait_s": 25.082292,
+    "grip_s": 13.059288,
+    "overlap_s": 0.0,
+    "other_s": 11.31262,
+    "total_s": 137.341187
+  },
+  "slowest": "ROUGH_1",
+  "started_utc": "2027-01-01T15:00:28.114928+00:00",
+  "jpeg": true,
+  "exposure_ns": 638497842000
+}

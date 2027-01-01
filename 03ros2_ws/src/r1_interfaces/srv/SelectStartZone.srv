@@ -1,5 +1,6 @@
 uint8 zone
+float32 speed_scale
 ---
-bool success
-uint8 zone
+bool ok
+string route_revision
 string message

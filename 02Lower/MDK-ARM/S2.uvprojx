@@ -82,7 +82,7 @@
           </BeforeMake>
           <AfterMake>
             <RunUserProg1>0</RunUserProg1>
-            <RunUserProg2>1</RunUserProg2>
+            <RunUserProg2>0</RunUserProg2>
             <UserProg1Name></UserProg1Name>
             <UserProg2Name></UserProg2Name>
             <UserProg1Dos16Mode>0</UserProg1Dos16Mode>
@@ -338,7 +338,7 @@
             <v6WtE>0</v6WtE>
             <v6Rtti>0</v6Rtti>
             <VariousControls>
-              <MiscControls></MiscControls>
+              <MiscControls>-fno-finite-math-only</MiscControls>
               <Define>USE_HAL_DRIVER,STM32F429xx</Define>
               <Undefine></Undefine>
               <IncludePath>../Core/Inc;../Drivers/STM32F4xx_HAL_Driver/Inc;../Drivers/STM32F4xx_HAL_Driver/Inc/Legacy;../Drivers/CMSIS/Device/ST/STM32F4xx/Include;../Drivers/CMSIS/Include;../Middlewares/Third_Party/FreeRTOS/Source/include;../Middlewares/Third_Party/FreeRTOS/Source/CMSIS_RTOS_V2;../Middlewares/Third_Party/FreeRTOS/Source/portable/RVDS/ARM_CM4F;../APP/include</IncludePath>
@@ -363,7 +363,7 @@
             </VariousControls>
           </Aads>
           <LDads>
-            <umfTarg>1</umfTarg>
+            <umfTarg>0</umfTarg>
             <Ropi>0</Ropi>
             <Rwpi>0</Rwpi>
             <noStLib>0</noStLib>
@@ -372,7 +372,7 @@
             <TextAddressRange></TextAddressRange>
             <DataAddressRange></DataAddressRange>
             <pXoBase></pXoBase>
-            <ScatterFile></ScatterFile>
+            <ScatterFile>.\S2\S2.sct</ScatterFile>
             <IncludeLibs></IncludeLibs>
             <IncludeLibsPath></IncludeLibsPath>
             <Misc></Misc>
@@ -638,9 +638,29 @@
           <GroupName>APP/Headers</GroupName>
           <Files>
             <File>
+              <FileName>arm_internal.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>../APP/arm/arm_internal.h</FilePath>
+            </File>
+            <File>
+              <FileName>arm_shaper.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>../APP/arm/arm_shaper.h</FilePath>
+            </File>
+            <File>
+              <FileName>arm_stream.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>../APP/arm/arm_stream.h</FilePath>
+            </File>
+            <File>
               <FileName>arm_control.h</FileName>
               <FileType>5</FileType>
               <FilePath>../APP/include/arm/arm_control.h</FilePath>
+            </File>
+            <File>
+              <FileName>arm_scurve.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>../APP/include/arm/arm_scurve.h</FilePath>
             </File>
             <File>
               <FileName>chassis_control.h</FileName>
@@ -648,14 +668,14 @@
               <FilePath>../APP/include/chassis/chassis_control.h</FilePath>
             </File>
             <File>
-              <FileName>chassis_kinematics.h</FileName>
+              <FileName>drive.h</FileName>
               <FileType>5</FileType>
-              <FilePath>../APP/include/chassis/chassis_kinematics.h</FilePath>
+              <FilePath>../APP/include/chassis/drive.h</FilePath>
             </File>
             <File>
-              <FileName>chassis_odometry.h</FileName>
+              <FileName>ladrc.h</FileName>
               <FileType>5</FileType>
-              <FilePath>../APP/include/chassis/chassis_odometry.h</FilePath>
+              <FilePath>../APP/include/chassis/ladrc.h</FilePath>
             </File>
             <File>
               <FileName>config_app.h</FileName>
@@ -683,14 +703,19 @@
               <FilePath>../APP/include/motor_bus/motor_bus_x42s.h</FilePath>
             </File>
             <File>
-              <FileName>nav_track.h</FileName>
+              <FileName>motion.h</FileName>
               <FileType>5</FileType>
-              <FilePath>../APP/include/nav/nav_track.h</FilePath>
+              <FilePath>../APP/include/nav/motion.h</FilePath>
             </File>
             <File>
-              <FileName>nav_yaw_control.h</FileName>
+              <FileName>tracker.h</FileName>
               <FileType>5</FileType>
-              <FilePath>../APP/include/nav/nav_yaw_control.h</FilePath>
+              <FilePath>../APP/include/nav/tracker.h</FilePath>
+            </File>
+            <File>
+              <FileName>traj_spline.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>../APP/include/nav/traj_spline.h</FilePath>
             </File>
             <File>
               <FileName>ops_link.h</FileName>
@@ -723,6 +748,16 @@
               <FilePath>../APP/include/servo/servo_bus.h</FilePath>
             </File>
             <File>
+              <FileName>fault_capture.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>../APP/include/system/fault_capture.h</FilePath>
+            </File>
+            <File>
+              <FileName>panic_stop.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>../APP/include/system/panic_stop.h</FilePath>
+            </File>
+            <File>
               <FileName>system_init.h</FileName>
               <FileType>5</FileType>
               <FilePath>../APP/include/system/system_init.h</FilePath>
@@ -736,6 +771,21 @@
               <FileName>system_timing.h</FileName>
               <FileType>5</FileType>
               <FilePath>../APP/include/system/system_timing.h</FilePath>
+            </File>
+            <File>
+              <FileName>uart_abort.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>../APP/include/system/uart_abort.h</FilePath>
+            </File>
+            <File>
+              <FileName>uart_dma.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>../APP/include/system/uart_dma.h</FilePath>
+            </File>
+            <File>
+              <FileName>uart_recover.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>../APP/include/system/uart_recover.h</FilePath>
             </File>
           </Files>
         </Group>
@@ -752,20 +802,40 @@
               <FileType>1</FileType>
               <FilePath>../APP/system/system_tasks.c</FilePath>
             </File>
+            <File>
+              <FileName>uart_dma.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>../APP/system/uart_dma.c</FilePath>
+            </File>
           </Files>
         </Group>
         <Group>
           <GroupName>APP/arm</GroupName>
           <Files>
             <File>
+              <FileName>arm_arch.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>../APP/arm/arm_arch.c</FilePath>
+            </File>
+            <File>
               <FileName>arm_control.c</FileName>
               <FileType>1</FileType>
-              <FilePath>..\APP\arm\arm_control.c</FilePath>
+              <FilePath>../APP/arm/arm_control.c</FilePath>
+            </File>
+            <File>
+              <FileName>arm_homing.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>../APP/arm/arm_homing.c</FilePath>
+            </File>
+            <File>
+              <FileName>arm_profile.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>../APP/arm/arm_profile.c</FilePath>
             </File>
             <File>
               <FileName>arm_scurve.c</FileName>
               <FileType>1</FileType>
-              <FilePath>..\APP\arm\arm_scurve.c</FilePath>
+              <FilePath>../APP/arm/arm_scurve.c</FilePath>
             </File>
           </Files>
         </Group>
@@ -773,14 +843,24 @@
           <GroupName>APP/chassis</GroupName>
           <Files>
             <File>
-              <FileName>chassis_odometry.c</FileName>
-              <FileType>1</FileType>
-              <FilePath>../APP/chassis/chassis_odometry.c</FilePath>
-            </File>
-            <File>
               <FileName>chassis_control.c</FileName>
               <FileType>1</FileType>
-              <FilePath>..\APP\chassis\chassis_control.c</FilePath>
+              <FilePath>../APP/chassis/chassis_control.c</FilePath>
+            </File>
+            <File>
+              <FileName>chassis_ladrc.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>../APP/chassis/chassis_ladrc.c</FilePath>
+            </File>
+            <File>
+              <FileName>drive.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>../APP/chassis/drive.c</FilePath>
+            </File>
+            <File>
+              <FileName>wheel_rls.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>../APP/chassis/wheel_rls.c</FilePath>
             </File>
           </Files>
         </Group>
@@ -788,14 +868,14 @@
           <GroupName>APP/motor_bus</GroupName>
           <Files>
             <File>
-              <FileName>motor_bus_x42s.c</FileName>
-              <FileType>1</FileType>
-              <FilePath>..\APP\motor_bus\motor_bus_x42s.c</FilePath>
-            </File>
-            <File>
               <FileName>motor_bus_chassis.c</FileName>
               <FileType>1</FileType>
               <FilePath>../APP/motor_bus/motor_bus_chassis.c</FilePath>
+            </File>
+            <File>
+              <FileName>motor_bus_x42s.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>../APP/motor_bus/motor_bus_x42s.c</FilePath>
             </File>
           </Files>
         </Group>
@@ -803,24 +883,24 @@
           <GroupName>APP/nav</GroupName>
           <Files>
             <File>
-              <FileName>ops_segment.c</FileName>
+              <FileName>cbf_qp.c</FileName>
               <FileType>1</FileType>
-              <FilePath>../APP/nav/ops_segment.c</FilePath>
+              <FilePath>../APP/nav/cbf_qp.c</FilePath>
             </File>
             <File>
-              <FileName>segment_route.c</FileName>
+              <FileName>ltv_lqr.c</FileName>
               <FileType>1</FileType>
-              <FilePath>../APP/nav/segment_route.c</FilePath>
+              <FilePath>../APP/nav/ltv_lqr.c</FilePath>
             </File>
             <File>
-              <FileName>nav_track.c</FileName>
+              <FileName>pose_ekf.c</FileName>
               <FileType>1</FileType>
-              <FilePath>../APP/nav/nav_track.c</FilePath>
+              <FilePath>../APP/nav/pose_ekf.c</FilePath>
             </File>
             <File>
-              <FileName>nav_yaw_control.c</FileName>
+              <FileName>traj_spline.c</FileName>
               <FileType>1</FileType>
-              <FilePath>../APP/nav/nav_yaw_control.c</FilePath>
+              <FilePath>../APP/nav/traj_spline.c</FilePath>
             </File>
           </Files>
         </Group>
@@ -830,7 +910,7 @@
             <File>
               <FileName>ops_link.c</FileName>
               <FileType>1</FileType>
-              <FilePath>..\APP\ops\ops_link.c</FilePath>
+              <FilePath>../APP/ops/ops_link.c</FilePath>
             </File>
           </Files>
         </Group>
@@ -838,19 +918,19 @@
           <GroupName>APP/rk</GroupName>
           <Files>
             <File>
+              <FileName>rk_protocol.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>../APP/rk/rk_protocol.c</FilePath>
+            </File>
+            <File>
               <FileName>rk_rx.c</FileName>
               <FileType>1</FileType>
-              <FilePath>..\APP\rk\rk_rx.c</FilePath>
+              <FilePath>../APP/rk/rk_rx.c</FilePath>
             </File>
             <File>
               <FileName>rk_tx.c</FileName>
               <FileType>1</FileType>
               <FilePath>../APP/rk/rk_tx.c</FilePath>
-            </File>
-            <File>
-              <FileName>rk_protocol.c</FileName>
-              <FileType>1</FileType>
-              <FilePath>..\APP\rk\rk_protocol.c</FilePath>
             </File>
           </Files>
         </Group>
@@ -860,7 +940,7 @@
             <File>
               <FileName>safety_monitor.c</FileName>
               <FileType>1</FileType>
-              <FilePath>..\APP\safety\safety_monitor.c</FilePath>
+              <FilePath>../APP/safety/safety_monitor.c</FilePath>
             </File>
           </Files>
         </Group>
@@ -870,7 +950,7 @@
             <File>
               <FileName>servo_bus.c</FileName>
               <FileType>1</FileType>
-              <FilePath>..\APP\servo\servo_bus.c</FilePath>
+              <FilePath>../APP/servo/servo_bus.c</FilePath>
             </File>
           </Files>
         </Group>
@@ -946,62 +1026,6 @@
             </GroupArmAds>
           </GroupOption>
           <Files>
-            <File>
-              <FileName>croutine.c</FileName>
-              <FileType>1</FileType>
-              <FilePath>../Middlewares/Third_Party/FreeRTOS/Source/croutine.c</FilePath>
-              <FileOption>
-                <CommonProperty>
-                  <UseCPPCompiler>2</UseCPPCompiler>
-                  <RVCTCodeConst>0</RVCTCodeConst>
-                  <RVCTZI>0</RVCTZI>
-                  <RVCTOtherData>0</RVCTOtherData>
-                  <ModuleSelection>0</ModuleSelection>
-                  <IncludeInBuild>1</IncludeInBuild>
-                  <AlwaysBuild>2</AlwaysBuild>
-                  <GenerateAssemblyFile>2</GenerateAssemblyFile>
-                  <AssembleAssemblyFile>2</AssembleAssemblyFile>
-                  <PublicsOnly>2</PublicsOnly>
-                  <StopOnExitCode>11</StopOnExitCode>
-                  <CustomArgument></CustomArgument>
-                  <IncludeLibraryModules></IncludeLibraryModules>
-                  <ComprImg>1</ComprImg>
-                </CommonProperty>
-                <FileArmAds>
-                  <Cads>
-                    <interw>2</interw>
-                    <Optim>0</Optim>
-                    <oTime>2</oTime>
-                    <SplitLS>2</SplitLS>
-                    <OneElfS>2</OneElfS>
-                    <Strict>2</Strict>
-                    <EnumInt>2</EnumInt>
-                    <PlainCh>2</PlainCh>
-                    <Ropi>2</Ropi>
-                    <Rwpi>2</Rwpi>
-                    <wLevel>0</wLevel>
-                    <uThumb>2</uThumb>
-                    <uSurpInc>2</uSurpInc>
-                    <uC99>2</uC99>
-                    <uGnu>2</uGnu>
-                    <useXO>2</useXO>
-                    <v6Lang>0</v6Lang>
-                    <v6LangP>0</v6LangP>
-                    <vShortEn>2</vShortEn>
-                    <vShortWch>2</vShortWch>
-                    <v6Lto>2</v6Lto>
-                    <v6WtE>2</v6WtE>
-                    <v6Rtti>2</v6Rtti>
-                    <VariousControls>
-                      <MiscControls></MiscControls>
-                      <Define></Define>
-                      <Undefine></Undefine>
-                      <IncludePath></IncludePath>
-                    </VariousControls>
-                  </Cads>
-                </FileArmAds>
-              </FileOption>
-            </File>
             <File>
               <FileName>event_groups.c</FileName>
               <FileType>1</FileType>
@@ -1230,62 +1254,6 @@
               <FileName>tasks.c</FileName>
               <FileType>1</FileType>
               <FilePath>../Middlewares/Third_Party/FreeRTOS/Source/tasks.c</FilePath>
-              <FileOption>
-                <CommonProperty>
-                  <UseCPPCompiler>2</UseCPPCompiler>
-                  <RVCTCodeConst>0</RVCTCodeConst>
-                  <RVCTZI>0</RVCTZI>
-                  <RVCTOtherData>0</RVCTOtherData>
-                  <ModuleSelection>0</ModuleSelection>
-                  <IncludeInBuild>1</IncludeInBuild>
-                  <AlwaysBuild>2</AlwaysBuild>
-                  <GenerateAssemblyFile>2</GenerateAssemblyFile>
-                  <AssembleAssemblyFile>2</AssembleAssemblyFile>
-                  <PublicsOnly>2</PublicsOnly>
-                  <StopOnExitCode>11</StopOnExitCode>
-                  <CustomArgument></CustomArgument>
-                  <IncludeLibraryModules></IncludeLibraryModules>
-                  <ComprImg>1</ComprImg>
-                </CommonProperty>
-                <FileArmAds>
-                  <Cads>
-                    <interw>2</interw>
-                    <Optim>0</Optim>
-                    <oTime>2</oTime>
-                    <SplitLS>2</SplitLS>
-                    <OneElfS>2</OneElfS>
-                    <Strict>2</Strict>
-                    <EnumInt>2</EnumInt>
-                    <PlainCh>2</PlainCh>
-                    <Ropi>2</Ropi>
-                    <Rwpi>2</Rwpi>
-                    <wLevel>0</wLevel>
-                    <uThumb>2</uThumb>
-                    <uSurpInc>2</uSurpInc>
-                    <uC99>2</uC99>
-                    <uGnu>2</uGnu>
-                    <useXO>2</useXO>
-                    <v6Lang>0</v6Lang>
-                    <v6LangP>0</v6LangP>
-                    <vShortEn>2</vShortEn>
-                    <vShortWch>2</vShortWch>
-                    <v6Lto>2</v6Lto>
-                    <v6WtE>2</v6WtE>
-                    <v6Rtti>2</v6Rtti>
-                    <VariousControls>
-                      <MiscControls></MiscControls>
-                      <Define></Define>
-                      <Undefine></Undefine>
-                      <IncludePath></IncludePath>
-                    </VariousControls>
-                  </Cads>
-                </FileArmAds>
-              </FileOption>
-            </File>
-            <File>
-              <FileName>timers.c</FileName>
-              <FileType>1</FileType>
-              <FilePath>../Middlewares/Third_Party/FreeRTOS/Source/timers.c</FilePath>
               <FileOption>
                 <CommonProperty>
                   <UseCPPCompiler>2</UseCPPCompiler>

@@ -77,10 +77,6 @@ void Error_Handler(void);
 #define USART_IMU_TX_GPIO_Port GPIOB
 #define USART_IMU_RX_Pin GPIO_PIN_7
 #define USART_IMU_RX_GPIO_Port GPIOB
-#define IMU_SCL_Pin GPIO_PIN_8
-#define IMU_SCL_GPIO_Port GPIOB
-#define IMU_SDA_Pin GPIO_PIN_9
-#define IMU_SDA_GPIO_Port GPIOB
 
 /* USER CODE BEGIN Private defines */
 

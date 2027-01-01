@@ -1,0 +1,10 @@
+uint8 cmd
+uint8 arg0
+uint16 magic
+int32 val0
+int32 val1
+---
+bool ok
+uint8 code
+int32 detail
+string message

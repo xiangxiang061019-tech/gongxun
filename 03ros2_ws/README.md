@@ -1,294 +1,64 @@
-# R1 ROS 2 工作空间
+# RK3588-V3.2.2
 
-R1 板端（Rockchip RK3588 / Ubuntu 22.04 / ROS 2 Humble）的视觉服务集合。
-把原先的 `dual_stream.py`（单进程 MJPEG 推流 + 内嵌识别）、`qr_board_v4.py`
-（GTK 看板 + 自持相机扫描）、`watch_cams.py`（相机守护）拆成 6 个 ROS 2 包。
+目标平台为 Ubuntu 22.04 ARM64、ROS 2 Humble 与 Python 3.10，配套 F429-V6.2.2 和未修改的 01OPS-V3.1。三端保持 R1 schema 514 与 OPS-LINK v2。
 
----
+**本版为离线修复交付，整车尚未放行。** 先看[本版验收报告](REPORT.md)与[三端来源](integration/README.md)。本次证据集中在 [acceptance](acceptance/summary.json)，其中 [patch322](acceptance/patch322/result.json) 记录六项原始问题的正反用例。旧 validation 目录、旧补丁说明是历史资料，不计入本版测试。
 
-## 一、为什么要拆
+## 文件核对与复验
 
-改造前的三个顽疾，根子都是「**谁拥有相机**」不明确：
-
-| 问题 | 改造前表现 | 改造后 |
-|------|-----------|--------|
-| USB 重枚举导致 `/dev/videoN` 漂移 | 服务抱着 `(deleted)` 节点，帧号停滞但进程不退出，**客户端静默冻结**（画面卡住不报错） | `camera_node` 每 5s 重新解析 by-path，节点变了就重开，自愈 |
-| 看板与推流争抢扫码相机 | 「让位窗口」实测只有 **0.48s**，靠 `systemctl` 端口判定会晚 10 秒，推流的 QR 管线直接判死 | `camera_node` 是相机**唯一所有者**，其余节点只订阅 topic |
-| 同型号相机无序列号，重启后可能互换 | 靠 `resolve_cams.sh` 在启动时解析一次，运行期无保护 | 同上，运行期持续自愈 |
-
-**核心设计：相机只被 `camera_node` 打开。** 任何其他节点都不许 `cv2.VideoCapture`
-或 `v4l2src` 直接碰 `/dev/video*`。
-
----
-
-## 二、包结构
-
-```
-ros2_ws/
-├── bin/
-│   ├── ros2_run.sh        # 启动器：source ROS + 本工作空间后 exec ros2 run
-│   └── start_board.sh     # 看板专用：等 X/HDMI → 摆正双屏 → 起 board_node
-├── systemd/               # 5 个单元的仓库副本（安装到 /etc/systemd/system/）
-├── config/monitors.xml    # 双屏布局（DSI 0,0 / HDMI 1024,0）
-└── src/
-    ├── r1_interfaces/     # ament_cmake，只放消息定义
-    ├── r1_camera/         # 相机所有者：发布两路 JPEG + 状态
-    ├── r1_qr/             # 二维码识别：订阅 JPEG → 发布任务码
-    ├── r1_stream/         # HTTP MJPEG 网关：topic → 8090 端点（兼容旧接口）
-    ├── r1_board/          # HDMI 看板：订阅任务码 → GTK 渲染
-    └── r1_watchdog/       # 诊断：CameraStatus 异常 → /diagnostics
-```
-
-| 包 | 节点 | 依赖 | 作用 |
-|----|------|------|------|
-| `r1_interfaces` | — | std_msgs | `CameraStatus` / `TaskCode` / `TaskProgress` 三个消息 |
-| `r1_camera` | `camera_node` | GStreamer, r1_interfaces | **独占**两路相机，每帧发布 `CompressedImage` |
-| `r1_qr` | `qr_node` | OpenCV, zxing-cpp, r1_interfaces | 解码 + 投票 + 锁存 |
-| `r1_stream` | `stream_node` | r1_interfaces | 8090 HTTP（`/stream` `/stats` `/qr/result` …） |
-| `r1_board` | `board_node` | GTK3, r1_interfaces | 5 寸 HDMI 任务码看板 |
-| `r1_watchdog` | `watchdog_node` | diagnostic_msgs | 只诊断，**默认不自动重启** |
-
----
-
-## 三、话题
-
-### 二维码传统解码链
-
-`r1_qr` 不使用 YOLO，也不依赖训练模型。当前链路为：
-
-```text
-灰度 JPEG
-→ zxing-cpp 快速候选（灰度 / 锐化 / 放大）
-→ OpenCV QRCodeDetector.detectMulti 定位四角
-→ 透视拉正并补白色静区
-→ zxing-cpp 在拉正图上解码
-→ 4×3 数字格式校验
-→ 连续 3 帧一致后确认
-```
-
-相机分辨率按角色独立配置：
-
-```text
-main 默认 1280×720@30
-qr   默认 1920×1080@30
-```
-
-扫码相机已经使用原生 MJPEG 1080P，避免在发布前重新编码。二维码 `upscale`
-默认改为 `1.0`，因为 1080P 本身已提供足够像素；只有二维码在画面中很小时
-才临时提高到 `1.5` 或 `2.0`。
-
-Ubuntu 22.04 的 `python3-opencv 4.5.4` 没有链接 QUIRC，`detectAndDecode`
-不能解出文字；但 `detectMulti` 仍能定位二维码。因此 OpenCV 在这里负责定位、
-透视和局部 CLAHE，文字仍由 zxing-cpp 解码。
-
-`qr_node` 参数：
-
-| 参数 | 默认值 | 含义 |
-|---|---:|---|
-| `use_zxing` | `true` | 使用 zxing-cpp 解文字 |
-| `use_opencv` | `true` | 使用 OpenCV 定位四角 |
-| `perspective_fallback` | `true` | zxing 直接失败时，透视拉正后再解码 |
-| `adaptive_variants` | `true` | 在连续失败时尝试全帧 CLAHE/自适应阈值/Otsu |
-| `adaptive_every` | `4` | 每连续失败 4 次运行一次全帧增强 |
-| `roi` | 空 | 归一化 `x0,y0,x1,y1`；空表示全画面 |
-| `process_hz` | `8.0` | 未确认任务码时的最高扫描频率 |
-
-全帧增强采用限频策略，正常帧只跑快速候选；只有连续失败到阈值时才运行。
-现场若 CPU 充裕且二维码始终很难识别，可把 `adaptive_every` 调成 `1`。
-
-逆光时如果相机位置固定，可以把 `roi` 设成二维码所在区域，例如
-`0.25,0.20,0.75,0.80`，以减少窗户高光干扰和不必要的计算。
-
-### 扫码相机曝光
-
-扫码相机默认使用 `exposure=160、gain=1、gamma=100`，由
-`~/bin/apply_cam_params.sh` 写入。现场曝光配置保存在：
-
-```text
-~/.config/r1_vision/camera_exposure.env
-```
-
-该文件存在时优先于脚本默认值。进入新场地后，把二维码放在计划工作距离，
-运行曝光扫描并应用最佳值：
+在解包根目录执行，保持 Python 断言。默认入口检查文件清单、三端协议、同伴源码、回归源码摘要并重算本版判据。它报告严格门槛超限项，退出状态反映归档完整性。第二条命令按本版主批次的严格结果返回状态，超限返回 2。最后一条只重跑协议与专项回归，依赖见 tests/README.md，请将输出写到发布目录之外。
 
 ```bash
-python3 ~/tools/qr_exposure_tune.py --samples 3 --apply-best
+python3 -B verify.py
+python3 -B verify.py --audit-v322
+python3 -B deploy/qualify.py --strict --only protocol patch322 --peers ../01OPS-V3.1.zip ../F429-V6.2.2.zip --output ../rk322-cases
 ```
 
-只测试、不保存时省略 `--apply-best`，工具会在结束时恢复原参数。
+版本号和测试命令以本报告为准。早期的 --audit-v32-archive 接口仅用于追溯 V3.2 历史数据，不能用它为补丁版判定放行。上位机不自动烧写 MCU。使用本版固件及配对控制逻辑前，请先核对镜像摘要和现场示教数据。
 
-`resolve_cams.sh` 不再用固定 `/dev/videoN` 猜测缺失相机。主相机未接入时
-只报告缺失，不会把扫码相机的另一个 video 节点误当主相机。
+## 配置与迁移
 
-| 话题 | 类型 | QoS | 发布者 | 订阅者 |
-|------|------|-----|--------|--------|
-| `/r1/camera/main/image/compressed` | `sensor_msgs/CompressedImage` | BEST_EFFORT depth 2 | camera | stream, (board 不用) |
-| `/r1/camera/qr/image/compressed` | 同上 | 同上 | camera | qr, stream |
-| `/r1/camera/{main,qr}/status` | `r1_interfaces/CameraStatus` | RELIABLE depth 10 | camera | stream, watchdog |
-| `/r1/task_code` | `r1_interfaces/TaskCode` | RELIABLE depth 10 | qr | board, stream |
-| `/r1/task_progress` | `r1_interfaces/TaskProgress` | RELIABLE depth 10 | 控制端 | board |
-| `/diagnostics` | `diagnostic_msgs/DiagnosticArray` | RELIABLE | watchdog | — |
+| 配置 | 位置与约束 |
+| --- | --- |
+| 运行账户 | `youyeetoo`，需有 dialout、video 及桌面会话访问权限 |
+| 控制链路 | `/dev/ttyS7`，460800 bps，仅 core 持有 |
+| 相机 | [默认 USB 固定路径](03ros2_ws/src/r1_vision/r1_vision/camera.py)，可通过 `R1_MAIN_CAMERA` 和 `R1_QR_CAMERA` 覆盖 |
+| 小屏 | X11、`DISPLAY=:0`、`XAUTHORITY=/home/youyeetoo/.Xauthority`，5 英寸、1024×600、1 倍缩放 |
+| 运行环境 | 可选 `/etc/r1-v3.env`，使用 systemd EnvironmentFile 格式 |
+| 控制台 | TCP 80，本机 ROS 通信及 `/run/r1-v3/core.sock`，仅适合受控隔离网络 |
+| 标定根目录 | 默认 `/home/youyeetoo/.config`，可用 `R1_CONFIG_HOME` 指定 |
+| 机械臂 | `r1_ui/arm_calibration.json`、`r1_arm/workcell_poses.json` |
+| 任务和场地 | `r1_mission/race.json`、`ops_calibration.json`、`field_layout.json`、`station_align.json` |
+| 光学 | `r1_vision/camera_intrinsics.json`、`color_calib.json`、`ring_station.json` |
+| 复盘 | 运行账户的 `~/.local/share/r1_runs/run_<id>/summary.json`，故障时尽力保留 `last.jpg`，最近 30 局 |
 
-**QoS 为什么是 BEST_EFFORT**：图像流宁可丢帧也不能积压，`depth=2` 保证只保留
-最新两帧。RELIABLE + depth 10 会在订阅者卡顿时把队列填满，导致延迟越来越大。
+保留原用户标定备份。`race.json` 未明确保存的安装角和倍率从旧 OPS 标定继承。Z、X 出厂文件上界为 155、85 mm，用户缺省上限为 150、77.4 mm。示教位置不会替用户放大已保存的行程。测试夹具的旋转高度、托盘角度和相机参数不自动写入目标机。
 
----
+## 控制台要点
 
-## 四、数据流
+1. 在场地页选择右下 01 或左下 02，核对实际障碍、速度和飞越开关。拖动生成未保存草稿，确认保存、复核路线版本并完成体检后再发车。`flyby_qr` 默认开启。实际行车位不满足扫码姿态、没有合格飞越走廊或关闭开关时，走停靠扫码腿。
+2. 复核回零、行车位、各站观测位、四个工作 Z、抓手和三个托盘槽。运动仅在受控区域、急停可用且无人进入机构扫掠范围时操作。观察位不满足行车包络时，车体停稳再摆臂。
+3. “回程间隙”支持输入 `r_backlash_deg` 和 `x_backlash_mm`，范围均为 0 至 3，默认 0。双向实测要求完整真实三环、固定底盘、有效标定和足够双向行程。检查补偿前后数据及 0x82 回读。`unidirectional_approach` 默认为关，开启后只对精放使用正向趋近。退让点超出限位会拒绝执行。
+4. 单环试放后查看“实放回拍”的实体环、落点和 X/R 建议，确认对应工位、环号和物料再应用到 `ring_trim`。遮挡补算只用于运行期定位，禁止用于外参或手眼标定。
+5. 通过 Web、小屏或按键发车时，等待新清零代次、倍率和门槛回读。飞越时以越过板中心时的锁码结果为准。若未锁定，先制动并确认静止，必要时补位后复扫。始终无有效码就中止，禁止假设任务码。
+6. “最近比赛复盘”读取 `/api/runs`。分段时间已扣除并行区间，配准残差与实际回拍偏差分栏。遮挡或缺少先验的环只显示可测数据。异常时先用实物急停、确认停稳，再核对局号、故障子码、OPS 代次和限位。
 
-```
-                    ┌──────────────┐
-  /dev/video13 ────►│              │──► /r1/camera/main/image/compressed ──► stream_node ──► :8090 /stream
-  (主相机, Hub)      │ camera_node  │
-  /dev/video11 ────►│  (唯一所有者) │──► /r1/camera/qr/image/compressed ──► qr_node ──► /r1/task_code ──┬──► board_node ──► HDMI 5"
-  (扫码, 直连)       │              │                                                    │              └──► stream_node ──► :8090 /qr/result
-                    └──────────────┘──► /r1/camera/*/status ──► watchdog_node ──► /diagnostics
-                                                              └──► stream_node ──► :8090 /stats
-```
+## 本地比较多局
 
----
+双击 [validation/runs.html](validation/runs.html)，从本机选取 `~/.local/share/r1_runs/` 或单独选取多份 `summary.json`。一次最多 30 局，每份记录上限 2 MiB。选择整个记录目录还可查看同一 `run_<id>` 下的异常帧。页面在浏览器内处理，不需要机器人在线。内置示例来自离线仿真。
 
-## 五、构建
+选择一局后，点击任意工位可查看等待、轴运动和并行重叠。对照选项只列出路线版本和扫码结果相同的其他完整局。中止、阶段快照、数据有丢失的记录可以查看，不计入整局分布。视觉表把环模型配准与复观偏心分开，遮挡补算值不参与最大偏心。复盘工具没有实物来源鉴别功能，请分批查看训练、仿真和赛场记录。
+
+## 服务切换与回退
+
+下列命令会操作实际系统服务。须由现场人员在停稳、备份标定、核对同伴版本和完成台架验收后执行。本次离线工作未在实车执行这些命令。
 
 ```bash
-source /opt/ros/humble/setup.bash
-cd ~/ros2_ws
-colcon build --symlink-install          # 全量
-colcon build --packages-select r1_qr    # 单包（约 1.5s）
-source install/setup.bash
+sudo bash deploy.bash
+systemctl status r1-core.service r1-ui.service r1-kiosk.service
+journalctl -u r1-core.service -u r1-ui.service -u r1-kiosk.service -b
 ```
 
-改了 `.msg` 后必须重编 `r1_interfaces`，且**依赖它的包也要重编**（消息类型变了）：
+无屏调试可用 `sudo bash deploy.bash --headless`。部署检查遗留的 r1 服务、覆盖配置、串口和端口占用，健康检查失败时恢复。小屏等待 X11 及热插拔，同时连接 DSI-1 和 HDMI-1 时按 DSI 实际宽度排布。
 
-```bash
-colcon build --packages-select r1_interfaces r1_camera r1_qr r1_stream r1_board r1_watchdog
-```
-
----
-
-## 六、运行
-
-```bash
-# 单个节点前台跑（调试用）
-~/ros2_ws/bin/ros2_run.sh r1_camera camera_node
-~/ros2_ws/bin/ros2_run.sh r1_qr qr_node
-~/ros2_ws/bin/ros2_run.sh r1_board board_node --target hdmi
-
-# 看板的一次性查询（不开窗口）
-~/ros2_ws/bin/ros2_run.sh r1_board board_node --report
-~/ros2_ws/bin/ros2_run.sh r1_board board_node --geometry-only
-```
-
-> **`ros2_run.sh` 里不能加 `set -u`**：ROS 的 `setup.bash` 会引用未定义的
-> `AMENT_TRACE_SETUP_FILES`，开 `-u` 会直接 `unbound variable` 退出（status=1）。
-
----
-
-## 七、systemd 服务
-
-5 个单元，全部 `enabled`（开机自启）：
-
-| 单元 | 启动内容 | Restart |
-|------|---------|---------|
-| `r1-camera.service` | `camera_node` | on-failure / 5s |
-| `r1-qr.service` | `qr_node`（`Wants=r1-camera`） | on-failure / 5s |
-| `r1-stream.service` | `stream_node`（`Wants=r1-camera`） | on-failure / 5s |
-| `r1-watchdog.service` | `watchdog_node` | always / 10s |
-| `r1-board.service` | `start_board.sh` → `board_node`（`Requires=graphical.target`） | on-failure / 8s |
-
-依赖用 **`Wants=` 不用 `Requires=`**：相机重启不该把识别节点一起拉下去 ——
-`qr_node` 有锁存（`/dev/shm/r1_task_latch.json`），重启会重新等 3 次确认。
-
-```bash
-sudo systemctl status r1-camera r1-qr r1-stream r1-watchdog r1-board
-sudo journalctl -u r1-qr -f
-```
-
-看板日志**不在 journald**，在 `/home/youyeetoo/logs/qr_board.log`
-（GTK 程序输出重定向过去了）；启动器自己的日志在 `logs/board_start.log`。
-
----
-
-## 八、必须知道的坑
-
-1. **`msg.data = bytes` 会慢 1230 倍**。rclpy 对 `bytes` 走逐元素 C 序列化，
-   100KB 一帧要 **16.02ms**（≈6.25MB/s）；换成 `array.array('B', raw)` 只要
-   **0.013ms**。`camera_node._on_sample()` 里必须用 array，否则两路相机
-   采集率会从 29.5fps 崩到 2.9fps（回调被阻塞）。
-2. **GStreamer 必须先 `Gst.init()`**。不初始化直接 `parse_launch` 会打
-   `gst_is_initialized ()` 断言然后**段错误**（不可捕获）。`_ensure_gst()` 幂等。
-3. **发布要放在 GStreamer 回调里**，不能开 60Hz 定时器轮询「有新帧就发」——
-   两次 tick 之间到 2 帧会跳过 1 帧，实测只有 26.4Hz。
-4. **`rclpy.init()` 默认接管 SIGTERM**，它的处理器只调 `rclpy.shutdown()`，
-   而 `board_node` 阻塞在 C 的 `Gtk.main()` 里 → 信号被吞，`kill -TERM` 杀不掉。
-   必须 `signal_handler_options=SignalHandlerOptions.NO` + 自装信号处理器
-   （`GLib.idle_add(Gtk.main_quit)`）。
-5. **退出顺序**：`worker.stop()` → `executor.shutdown()` → `join` →
-   `destroy_node()` → `rclpy.shutdown()`。顺序错会
-   `terminate called without an active exception` + `Aborted`。
-6. **看板不能重写渲染逻辑**。`board_node` 通过 `qb.QrScanWorker = lambda _args: worker`
-   替换数据源，然后调旧版 `qb.main()` —— 排版/逐位着色/12mm 合规来自已过
-   18 状态穷举验收的 `src/qr_board_v4.py`，重写等于把硬判分项重新引入风险。
-7. **`qb.main()` 签名是 `def main():` 不接受参数**，要临时替换 `sys.argv` 再调。
-8. **双屏布局要循环施加**。`~/.config/monitors.xml` 的 `monitorspec` 字段
-   （vendor/product/serial/rate）必须与 Mutter 的权威值逐字一致，否则整份配置
-   被丢弃、回退成「两屏镜像到 +0+0」，看板就画错屏。`start_board.sh` 里
-   **连续 3 次检查都稳定**才继续，不能发一次 `xrandr` 就认为好了。
-9. **`start_board.sh` 的路径基准**：脚本在 `<ws>/bin/`，`_WS` = 上一级，
-   `_R1` = 上两级。日志必须落 `$_R1/logs/`，误写 `$_WS/logs/` 会静默失败。
-10. **杀进程不要用 `pkill -f`**。它会匹配到调用者自己的 `bash -c`，表现为
-    SSH 直接断开（`connection lost mid-flight`）。用遍历 `/proc/<pid>/cmdline`、
-    只杀 `basename(argv[0]).startswith('python')` 的脚本，且要跳过自身 pid。
-
----
-
-## 九、与改造前的接口兼容
-
-`stream_node` 把 topic 重新包装成**与旧 `dual_stream.py` 逐字相同**的 HTTP 端点：
-
-```
-/  /index.html  /qr  /both
-/stream  /qr/stream  /snapshot  /qr/snapshot
-/raw_snapshot  /qr/raw_snapshot
-/stats  /qr/result  /qr/scan
-```
-
-所以 PC 上位机（`vision_page.py` 用 urllib 拉 MJPEG）和浏览器 `<img src>` **零改动**。
-
-> 顺带修掉一个旧坑：改造前页面模板里 `{fps} · 0 帧` 是**服务端硬编码占位**
-> （`{fps}` 取构造参数，恒为字面 "30fps"），只有前端 JS 成功 fetch `/stats`
-> 才改写，而 JS 的 `catch(e) {}` 静默吞异常 → 看起来「帧率一直是 0」。
-> 本版把真实 `frames` 直接渲染进 HTML。
-
----
-
-## 十、验收清单
-
-改完任何节点后至少跑这些：
-
-```bash
-# 1. 帧率零丢帧（应两路各 ~29.6Hz）
-ros2 topic hz /r1/camera/main/image/compressed
-ros2 topic hz /r1/camera/qr/image/compressed
-
-# 2. 状态
-ros2 topic echo /r1/camera/main/status --once
-
-# 3. 看板 18 状态穷举（12mm 合规 + 逐位着色 + 只有两态）
-python3 ~/tools/check_all_states_v4.py
-
-# 4. 看板 12mm 独立复核（不信程序自报，量截图像素）
-python3 /tmp/grab_hdmi.py /tmp/b.png && python3 /tmp/check_board_mm.py /tmp/b.png
-
-# 5. 整机重启后重验：5 服务 active/enabled、屏幕 1024x600+1024+0、
-#    相机参数被写回、/dev/shm 锁存被清空
-```
-
----
-
-## 十一、历史
-
-- 2026-10-17：从 `dual_stream.py` + `qr_board_v4.py` + `watch_cams.py` 拆成 6 包，
-  5 个 systemd 单元接管开机自启，旧 `dualstream` / `dualstream-watch` 已
-  `disable --now`（保留 unit 文件与源码作为回退点，在 `archive/` 与 `src/`）。
-- 旧实现仍可用：`sudo systemctl start dualstream`（disabled，只能人工起）。
+停稳后从保留的发布目录用 `sudo bash rollback.bash` 恢复上一事务。版本目录在 `/opt/r1-v3/releases`，当前指针为 `/opt/r1-v3/current`，事务记录在 `/etc/r1-v3/transactions`。回退不覆盖赛后另行修改的标定。部署和回退均不修改 MCU 固件。

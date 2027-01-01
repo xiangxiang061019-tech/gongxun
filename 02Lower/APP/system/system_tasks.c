@@ -15,7 +15,7 @@
 #include "task.h"
 #include <string.h>
 
-#define OPS_TASK_PERIOD_MS 5U
+#define OPS_TASK_PERIOD_MS 2U
 
 static void ops_task(void *argument)
 {
@@ -24,11 +24,6 @@ static void ops_task(void *argument)
     for (;;) {
         safety_beat(SAFETY_BEAT_OPS);
         ops_link_poll();
-        for (unsigned i = 0; i < 6U; ++i) {
-            char line[RK_OPS_TEXT_MAX + 1U];
-            if (!ops_link_take_line(line, sizeof(line))) break;
-            rk_link_send_ops_text(line, (uint8_t)strlen(line));
-        }
         system_wait_period(&next, OPS_TASK_PERIOD_MS);
     }
 }
@@ -40,15 +35,15 @@ typedef struct {
 } system_task_t;
 
 static const system_task_t tasks[] = {
-    {safety_task,         {.name = "SafetyTask",   .stack_size = 1024U, .priority = osPriorityRealtime},     0U},
-    {chassis_task,        {.name = "ChassisTask",  .stack_size = 4096U, .priority = osPriorityHigh},         2U},
+    {safety_task,         {.name = "SafetyTask",   .stack_size = 1536U, .priority = osPriorityRealtime},     0U},
+    {chassis_task,        {.name = "ChassisTask",  .stack_size = 5376U, .priority = osPriorityHigh},         2U},
     {ops_task,            {.name = "OpsTask",      .stack_size = 2048U, .priority = osPriorityAboveNormal2}, 7U},
-    {rk_rx_task,          {.name = "RkRxTask",     .stack_size = 1024U, .priority = osPriorityAboveNormal1}, 4U},
-    {motor_bus_x42s_task, {.name = "MotorBusTask", .stack_size = 1536U, .priority = osPriorityAboveNormal},  1U},
-    {arm_task,            {.name = "ArmTask",      .stack_size = 1024U, .priority = osPriorityNormal},       3U},
-    {rk_tx_task,          {.name = "RkTxTask",     .stack_size = 1536U, .priority = osPriorityBelowNormal},  6U},
+    {rk_rx_task,          {.name = "RkRxTask",     .stack_size = 2048U, .priority = osPriorityAboveNormal1}, 4U},
+    {motor_bus_x42s_task, {.name = "MotorBusTask", .stack_size = 1536U, .priority = osPriorityAboveNormal4},  1U},
+    {arm_task,            {.name = "ArmTask",      .stack_size = 2048U, .priority = osPriorityNormal},       3U},
+    {rk_tx_task,          {.name = "RkTxTask",     .stack_size = 2048U, .priority = osPriorityBelowNormal},  6U},
 #if SERVO_ENABLE
-    {servo_task,          {.name = "ServoTask",    .stack_size =  768U, .priority = osPriorityBelowNormal},  5U},
+    {servo_task,          {.name = "ServoTask",    .stack_size = 1536U, .priority = osPriorityBelowNormal},  5U},
 #endif
 };
 static osThreadId_t task_handles[sizeof(tasks) / sizeof(tasks[0])];

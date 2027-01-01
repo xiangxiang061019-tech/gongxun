@@ -1,0 +1,38 @@
+{
+  "arm_auto_home": {
+    "axis_timeout_s": 25.0,
+    "enabled": true,
+    "lift_after_home": false,
+    "lift_timeout_s": 12.0,
+    "lift_z_mm": 150.0,
+    "r_timeout_s": 6.0,
+    "settle_s": 1.0
+  },
+  "arm_limits": {
+    "0": {
+      "accel_mm_s2": 1300.0,
+      "max_limit": 150,
+      "speed_mm_s": 300.0,
+      "min_limit": 0
+    },
+    "1": {
+      "accel_mm_s2": 800.0,
+      "max_limit": 77.4,
+      "speed_mm_s": 320.0,
+      "min_limit": 0
+    },
+    "2": {
+      "accel_mm_s2": 680.0,
+      "max_limit": 330,
+      "speed_mm_s": 230.0,
+      "rotate_min_z_mm": 100,
+      "min_limit": -180
+    }
+  },
+  "gripper": {
+    "center_raw": 2048,
+    "closed_raw": 1231,
+    "open_raw": 2806,
+    "speed": 4095
+  }
+}

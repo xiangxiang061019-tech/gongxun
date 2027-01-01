@@ -1,32 +1,35 @@
-from glob import glob
+import platform
+from setuptools import Extension, setup
 
-from setuptools import setup
-
-package_name = 'r1_vision'
+flags = ["-O3", "-std=c11", "-fno-math-errno", "-ffp-contract=off"]
+if platform.machine().lower() in ("arm64", "aarch64"):
+    flags.append("-march=armv8-a+simd")
+kernels = Extension(
+    "r1_vision._vision",
+    sources=[
+        "r1_vision/cap_fit.c",
+        "r1_vision/frst_bins.c",
+        "r1_vision/top_motion_kernel.c",
+        "r1_vision/lab_lut_kernel.c",
+        "r1_vision/jpeg_window.c",
+    ],
+    extra_compile_args=flags,
+    libraries=["m", "jpeg"],
+)
 
 setup(
-    name=package_name,
-    version='0.1.0',
-    # ★ features 是子包，必须一起声明，否则 colcon 拷贝安装时不会带上它，
-    #   板上 import r1_vision.features 会直接 ModuleNotFoundError。
-    packages=[package_name, package_name + '.features'],
+    name="r1_vision",
+    version="3.2.2",
+    packages=["r1_vision"],
     data_files=[
-        ('share/ament_index/resource_index/packages',
-         ['resource/' + package_name]),
-        ('share/' + package_name, ['package.xml']),
-        # 颜色标定样例（现场标定后可替换）
-        ('share/' + package_name + '/config', glob('config/*.json')),
+        ("share/ament_index/resource_index/packages", ["resource/r1_vision"]),
+        ("share/r1_vision", ["package.xml"]),
     ],
-    install_requires=['setuptools'],
-    zip_safe=True,
-    maintainer='youyeetoo',
-    maintainer_email='youyeetoo@r1.local',
-    description='R1 六色物料视觉识别（纯识别，无机械臂/串口）',
-    license='Apache-2.0',
-    tests_require=['pytest'],
-    entry_points={
-        'console_scripts': [
-            'vision_node = r1_vision.vision_node:main',
-        ],
-    },
+    ext_modules=[kernels],
+    zip_safe=False,
+    install_requires=["setuptools", "zxing-cpp"],
+    maintainer="youyeetoo",
+    maintainer_email="youyeetoo@r1.local",
+    description="Camera acquisition and calibrated perception.",
+    license="Apache-2.0",
 )

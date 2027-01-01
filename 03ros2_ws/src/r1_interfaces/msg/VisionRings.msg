@@ -1,0 +1,9 @@
+int64 exposure_ns
+bool detected
+uint8 inferred
+float32[<=3] x_px
+float32[<=3] y_px
+float32 pitch_px
+float32 angle_deg
+float32 confidence
+string detail

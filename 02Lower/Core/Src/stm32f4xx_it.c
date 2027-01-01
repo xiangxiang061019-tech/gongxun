@@ -20,18 +20,26 @@
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
 
-/* 故障现场保存：把 CFSR/HFSR/MMFAR/BFAR/PC 写进 RTC 备份寄存器（掉电不丢），
- * 然后软复位，避免死循环只能靠断电。读取方式：调试器或后续诊断固件。 */
-static void fault_capture(uint32_t kind)
+#include "system/fault_capture.h"
+#include "system/panic_stop.h"
+
+/* BKP5 is the capture caller, BKP6 is the mask of locally completed TXs.
+ * Neither one proves drive acknowledgement. */
+void fault_capture(uint32_t kind)
 {
+    __disable_irq();
+    uint32_t emitted=panic_stop_motors();
     __HAL_RCC_PWR_CLK_ENABLE();
-    HAL_PWR_EnableBkUpAccess();
+    PWR->CR |= PWR_CR_DBP;
+    (void)PWR->CR;
     RTC->BKP0R = 0xDEAD0000U | (kind & 0xFFFFU);
     RTC->BKP1R = SCB->CFSR;
     RTC->BKP2R = SCB->HFSR;
     RTC->BKP3R = SCB->MMFAR;
     RTC->BKP4R = SCB->BFAR;
     RTC->BKP5R = (uint32_t)(uintptr_t)__builtin_return_address(0);
+    RTC->BKP6R = emitted;
+    __DSB();
     NVIC_SystemReset();
 }
 #include "stm32f4xx_it.h"
@@ -100,6 +108,7 @@ extern TIM_HandleTypeDef htim14;
 void NMI_Handler(void)
 {
   /* USER CODE BEGIN NonMaskableInt_IRQn 0 */
+  fault_capture(5U);
 
   /* USER CODE END NonMaskableInt_IRQn 0 */
   /* USER CODE BEGIN NonMaskableInt_IRQn 1 */
@@ -114,6 +123,7 @@ void NMI_Handler(void)
   */
 void HardFault_Handler(void)
 {
+  fault_capture(1U);
   /* USER CODE BEGIN HardFault_IRQn 0 */
 
   /* USER CODE END HardFault_IRQn 0 */
@@ -129,6 +139,7 @@ void HardFault_Handler(void)
   */
 void MemManage_Handler(void)
 {
+  fault_capture(2U);
   /* USER CODE BEGIN MemoryManagement_IRQn 0 */
 
   /* USER CODE END MemoryManagement_IRQn 0 */
@@ -144,6 +155,7 @@ void MemManage_Handler(void)
   */
 void BusFault_Handler(void)
 {
+  fault_capture(3U);
   /* USER CODE BEGIN BusFault_IRQn 0 */
 
   /* USER CODE END BusFault_IRQn 0 */
@@ -159,6 +171,7 @@ void BusFault_Handler(void)
   */
 void UsageFault_Handler(void)
 {
+  fault_capture(4U);
   /* USER CODE BEGIN UsageFault_IRQn 0 */
 
   /* USER CODE END UsageFault_IRQn 0 */
@@ -383,46 +396,8 @@ void USART3_IRQHandler(void)
 
 /* USER CODE END 1 */
 
-/**
-  * @brief This function handles EXTI line[15:10] interrupts.
-  */
-void EXTI15_10_IRQHandler(void)
-{
-  /* USER CODE BEGIN EXTI15_10_IRQn 0 */
 
-  /* USER CODE END EXTI15_10_IRQn 0 */
-  HAL_GPIO_EXTI_IRQHandler(GPIO_PIN_11);
-  HAL_GPIO_EXTI_IRQHandler(GPIO_PIN_12);
-  /* USER CODE BEGIN EXTI15_10_IRQn 1 */
 
-  /* USER CODE END EXTI15_10_IRQn 1 */
-}
 
-/**
-  * @brief This function handles EXTI line4 interrupts.
-  */
-void EXTI4_IRQHandler(void)
-{
-  /* USER CODE BEGIN EXTI4_IRQn 0 */
 
-  /* USER CODE END EXTI4_IRQn 0 */
-  HAL_GPIO_EXTI_IRQHandler(GPIO_PIN_4);
-  /* USER CODE BEGIN EXTI4_IRQn 1 */
 
-  /* USER CODE END EXTI4_IRQn 1 */
-}
-
-/**
-  * @brief This function handles EXTI line[9:5] interrupts.
-  *        Z 轴反向限位（PC5）走这条线。
-  */
-void EXTI9_5_IRQHandler(void)
-{
-  /* USER CODE BEGIN EXTI9_5_IRQn 0 */
-
-  /* USER CODE END EXTI9_5_IRQn 0 */
-  HAL_GPIO_EXTI_IRQHandler(GPIO_PIN_5);
-  /* USER CODE BEGIN EXTI9_5_IRQn 1 */
-
-  /* USER CODE END EXTI9_5_IRQn 1 */
-}

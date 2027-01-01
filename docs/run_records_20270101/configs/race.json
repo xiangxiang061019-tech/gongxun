@@ -1,0 +1,9 @@
+{
+  "flyby_qr": true,
+  "zone": 2,
+  "speed_scale": 1.0,
+  "scale_x": 1.0,
+  "scale_y": 1.0,
+  "mount_deg": 3.1145,
+  "qr_override": "156+123+516+231"
+}

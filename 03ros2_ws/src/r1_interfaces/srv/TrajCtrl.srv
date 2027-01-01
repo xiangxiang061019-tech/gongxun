@@ -1,0 +1,14 @@
+uint8 action
+uint8 mode
+uint16 timeout_ms
+uint32 token
+int16 dx_dmm
+int16 dy_dmm
+int16 dyaw_cdeg
+uint16 vmax_mms
+uint16 wmax_cdps
+---
+bool ok
+uint8 code
+int32 detail
+string message

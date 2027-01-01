@@ -12,10 +12,13 @@ enum {
     X42S_READ_STATUS          = 0x3A,
     X42S_READ_HOMING_STATUS   = 0x3B,
     X42S_SET_MODE             = 0x46,
+    X42S_SET_PID              = 0x4A,
+    X42S_SET_STIFFNESS        = 0x4B,
     X42S_SET_HOMING_PARAMS    = 0x4C,
     X42S_START_HOMING         = 0x9A,
     X42S_ABORT_HOMING         = 0x9C,
     X42S_ENABLE               = 0xF3,
+    X42S_VELOCITY_CLIM        = 0xC6,
     X42S_VELOCITY             = 0xF6,
     X42S_TRAJECTORY_POSITION  = 0xFD,
     X42S_STOP                 = 0xFE,
@@ -25,8 +28,11 @@ enum {
     X42S_FROM_ACTUAL_POSITION = 2,
     X42S_STOP_SIZE            = 5,
     X42S_VELOCITY_SIZE        = 9,
+    X42S_VELOCITY_CLIM_SIZE   = 11,
     X42S_POSITION_SIZE        = 16,
     X42S_HOMING_PARAMS_SIZE   = 20,
+    X42S_PID_SIZE             = 21,
+    X42S_STIFFNESS_SIZE       = 9,
     X42S_START_HOMING_SIZE    = 5,
     X42S_ABORT_HOMING_SIZE    = 4,
     X42S_SYNC_SIZE            = 4,
@@ -58,6 +64,22 @@ static inline void motor_bus_velocity_frame(uint8_t frame[X42S_VELOCITY_SIZE],
     motor_bus_put_u16(&frame[5], speed_x10);
     frame[7] = sync;
     frame[8] = X42S_FRAME_END;
+}
+
+/* Official ZDT_X42S V1.0.5 5.3.6 (X firmware): speed mode with phase current limit (0xC6). */
+static inline void motor_bus_velocity_clim_frame(uint8_t frame[X42S_VELOCITY_CLIM_SIZE],
+                                                 uint8_t address, uint8_t direction,
+                                                 uint16_t speed_x10, uint16_t ramp,
+                                                 uint16_t max_ma, uint8_t sync)
+{
+    frame[0] = address;
+    frame[1] = X42S_VELOCITY_CLIM;
+    frame[2] = direction;
+    motor_bus_put_u16(&frame[3], ramp);
+    motor_bus_put_u16(&frame[5], speed_x10);
+    frame[7] = sync;
+    motor_bus_put_u16(&frame[8], max_ma);
+    frame[10] = X42S_FRAME_END;
 }
 
 static inline void motor_bus_position_frame(uint8_t frame[X42S_POSITION_SIZE],
@@ -130,6 +152,36 @@ static inline void motor_bus_abort_homing_frame(uint8_t frame[X42S_ABORT_HOMING_
     frame[3] = X42S_FRAME_END;
 }
 
+/* Official ZDT_X42S V1.0.5 5.6.15 (X firmware): modify PID (0x4A C3). */
+static inline void motor_bus_pid_frame(uint8_t frame[X42S_PID_SIZE],
+                                       uint8_t address, uint8_t save,
+                                       uint32_t ptkp, uint32_t pbkp,
+                                       uint32_t vkp, uint32_t vki)
+{
+    frame[0] = address;
+    frame[1] = X42S_SET_PID;
+    frame[2] = 0xC3U;
+    frame[3] = save ? 1U : 0U;
+    motor_bus_put_u32(&frame[4], ptkp);
+    motor_bus_put_u32(&frame[8], pbkp);
+    motor_bus_put_u32(&frame[12], vkp);
+    motor_bus_put_u32(&frame[16], vki);
+    frame[20] = X42S_FRAME_END;
+}
+
+/* Official ZDT_X42S V1.0.5 5.6.27 (X42S/Y42): modify stiffness (0x4B 57). */
+static inline void motor_bus_stiffness_frame(uint8_t frame[X42S_STIFFNESS_SIZE],
+                                             uint8_t address, uint8_t save,
+                                             uint32_t stiffness)
+{
+    frame[0] = address;
+    frame[1] = X42S_SET_STIFFNESS;
+    frame[2] = 0x57U;
+    frame[3] = save ? 1U : 0U;
+    motor_bus_put_u32(&frame[4], stiffness);
+    frame[8] = X42S_FRAME_END;
+}
+
 /* 0x36 is a sign byte followed by a big-endian magnitude in tenths of a degree. */
 static inline uint8_t motor_bus_decode_position(const uint8_t frame[X42S_POSITION_REPLY_SIZE],
                                                int32_t *angle_tenths)
@@ -157,8 +209,9 @@ static inline uint8_t motor_bus_reply_length(uint8_t command)
     case 0x42U: return 37U;
     case 0x1FU: return 7U;
     case X42S_READ_STATUS: case X42S_READ_HOMING_STATUS:
-    case X42S_TRAJECTORY_POSITION: case X42S_VELOCITY:
-    case X42S_SET_MODE: case X42S_SET_HOMING_PARAMS: case X42S_ENABLE: case X42S_STOP: case X42S_SYNC:
+    case X42S_TRAJECTORY_POSITION: case X42S_VELOCITY: case X42S_VELOCITY_CLIM:
+    case X42S_SET_MODE: case X42S_SET_PID: case X42S_SET_STIFFNESS:
+    case X42S_SET_HOMING_PARAMS: case X42S_ENABLE: case X42S_STOP: case X42S_SYNC:
     case 0x0AU: case 0x0EU: case X42S_START_HOMING: case X42S_ABORT_HOMING: case 0x84U: case 0xAEU:
     case 0x4FU: case 0xD5U: case 0x00U:
         return 4U;

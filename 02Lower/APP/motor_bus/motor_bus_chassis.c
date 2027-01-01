@@ -15,8 +15,10 @@ typedef enum { GROUP_IDLE, GROUP_INIT, GROUP_STOP, GROUP_VELOCITY } group_t;
 
 /* ChassisTask owns the requested speeds. MotorBusTask owns the group snapshot. */
 static volatile int16_t requested[CHASSIS_MOTOR_COUNT];
-static volatile uint8_t stop_pending, init_pending;
-static volatile uint8_t ready, stopped, faulted;
+static volatile uint8_t stop_pending, init_pending, reset_pending;
+static volatile uint8_t ready, stopped, faulted, settling;
+static uint8_t quiet_wheels;
+static uint32_t quiet_begin_ms;
 static volatile group_t group;
 static int16_t target[CHASSIS_MOTOR_COUNT], applied[CHASSIS_MOTOR_COUNT];
 static uint8_t wheel, init_step, failed_stops, failed_groups;
@@ -24,55 +26,8 @@ static volatile uint8_t init_clear_protection;
 static uint8_t init_first_step;
 static uint32_t last_group_ms, stop_retry_at, init_retry_at;
 
-/* The controller publishes every 20 ms. A 30 ms group otherwise alternates
- * one and two controller intervals. Re-time only the longitudinal component
- * at capture, about the centre of the sample interval. Correct by at most
- * a quarter tick. Do not re-time steering, lateral motion or a stopped wheel. */
-typedef struct {
-    int32_t sum, delta;
-    uint32_t stamp, period;
-    uint8_t valid;
-} travel_phase_t;
-
-static const int8_t drive_sign[4] = {
-    CHASSIS_DIR_SIGN_0, CHASSIS_DIR_SIGN_1, CHASSIS_DIR_SIGN_2, CHASSIS_DIR_SIGN_3
-};
-
-static void travel_update(travel_phase_t *s, const int16_t rpm[4], uint32_t now, uint8_t travel)
-{
-    int32_t sum=0;
-    for (unsigned i=0; i<4; i++) {
-        int32_t value=(int32_t)rpm[i]*drive_sign[i];
-        if (value*rpm[0]<=0) travel=0;
-        sum+=value;
-    }
-    s->period=now-s->stamp;
-    s->delta=(travel && s->valid && s->period>=18U && s->period<=22U &&
-              (sum>0)==(s->sum>0)) ? sum-s->sum : 0;
-    s->sum=sum;
-    s->stamp=now;
-    s->valid=travel;
-}
-
-static void travel_capture(const travel_phase_t *s, int16_t rpm[4], uint32_t now)
-{
-    uint32_t age=now-s->stamp;
-    if (!s->valid || !s->delta || age>=CHASSIS_TASK_PERIOD_MS) return;
-    int32_t offset=(int32_t)age-(int32_t)CHASSIS_TASK_PERIOD_MS/2;
-    if (offset>5) offset=5;
-    if (offset< -5) offset=-5;
-    int32_t divisor=4*(int32_t)s->period;
-    int32_t num=s->delta*offset;
-    int32_t dx=(num+(num<0 ? -divisor/2 : divisor/2))/divisor;
-    if (!dx || dx>27 || dx< -27) return;
-    for (unsigned i=0; i<4; i++) {
-        int32_t next=rpm[i]+drive_sign[i]*dx;
-        if (next*rpm[i]<=0 || next>2750 || next< -2750) return;
-    }
-    for (unsigned i=0; i<4; i++) rpm[i]=(int16_t)(rpm[i]+drive_sign[i]*dx);
-}
-
-static travel_phase_t travel_phase;
+/* Lock one published request to one group. One group per 10 ms control tick. */
+static volatile uint32_t published, consumed, publish_ms;
 
 static uint8_t all_zero(const int16_t speeds[CHASSIS_MOTOR_COUNT])
 {
@@ -85,16 +40,17 @@ void motor_bus_chassis_init(void)
 {
     memset((void *)requested, 0, sizeof(requested));
     memset(applied, 0, sizeof(applied));
-    travel_phase.valid=0;
-    ready = stopped = faulted = stop_pending = 0U;
+    consumed=published;
+    ready = stopped = faulted = stop_pending = settling = quiet_wheels = 0U;
+    reset_pending=0;
     init_pending = 1U;
-    init_clear_protection = 0U;
+    init_clear_protection = 1U;
     group = GROUP_IDLE;
     wheel = init_step = failed_stops = failed_groups = 0U;
     last_group_ms = stop_retry_at = init_retry_at = HAL_GetTick();
 }
 
-static void publish_velocity(const int16_t rpm_x10[CHASSIS_MOTOR_COUNT], uint8_t travel)
+void motor_bus_chassis_set_velocity(const int16_t rpm_x10[CHASSIS_MOTOR_COUNT])
 {
     if (rpm_x10 == NULL || all_zero(rpm_x10)) {
         motor_bus_chassis_stop();
@@ -102,20 +58,11 @@ static void publish_velocity(const int16_t rpm_x10[CHASSIS_MOTOR_COUNT], uint8_t
     }
     uint32_t irq = __get_PRIMASK();
     __disable_irq();
-    travel_update(&travel_phase,rpm_x10,HAL_GetTick(),travel);
+    publish_ms=HAL_GetTick();
+    ++published;
     memcpy((void *)requested, rpm_x10, sizeof(requested));
     __set_PRIMASK(irq);
     motor_bus_x42s_wake_task();
-}
-
-void motor_bus_chassis_set_velocity(const int16_t rpm_x10[CHASSIS_MOTOR_COUNT])
-{
-    publish_velocity(rpm_x10,0U);
-}
-
-void motor_bus_chassis_set_travel(const int16_t rpm_x10[CHASSIS_MOTOR_COUNT])
-{
-    publish_velocity(rpm_x10,1U);
 }
 
 void motor_bus_chassis_sent(int16_t rpm_x10[CHASSIS_MOTOR_COUNT])
@@ -131,9 +78,11 @@ void motor_bus_chassis_stop(void)
     uint32_t irq = __get_PRIMASK();
     __disable_irq();
     memset((void *)requested, 0, sizeof(requested));
-    travel_phase.valid=0;
+    consumed=published;
+    /* Software estop can arrive while boot initialization is still pending.
+     * Stop unconditionally in that case, so SERVICE_RESET has real FE ACKs. */
     uint8_t wake = !stop_pending &&
-        (group == GROUP_VELOCITY || (ready && !stopped));
+        (group == GROUP_VELOCITY || ((ready || safety_is_estop()) && !stopped));
     if (wake) stop_pending = 1U;
     __set_PRIMASK(irq);
     if (wake) motor_bus_x42s_wake_task();
@@ -145,16 +94,35 @@ void motor_bus_chassis_request_reinit(void)
     uint32_t irq = __get_PRIMASK();
     __disable_irq();
     ready = 0U;
+    reset_pending = 1U;
     init_clear_protection = 1U;
     init_pending = 1U;
     __set_PRIMASK(irq);
     motor_bus_x42s_wake_task();
 }
 
-void motor_bus_cancel_move(void) { motor_bus_chassis_stop(); }
 uint8_t motor_bus_chassis_ready(void) { return ready; }
 uint8_t motor_bus_chassis_stopped(void) { return stopped; }
 uint8_t motor_bus_chassis_fault(void) { return faulted; }
+uint8_t motor_bus_chassis_initializing(void) { return group == GROUP_INIT; }
+uint8_t motor_bus_chassis_group_active(void) { return group != GROUP_IDLE; }
+
+uint8_t motor_bus_chassis_settling(void) { return settling; }
+
+/* Only MotorBusTask writes this evidence. Start a new observation set after
+ * all four direct FE ACKs, not from pre-braking samples. A recovery command
+ * may clear software estop before queries restart, never this interlock. */
+void motor_bus_chassis_observe_rpm(uint8_t i, uint16_t magnitude, uint32_t now)
+{
+    if (!settling || !stopped || i>=CHASSIS_MOTOR_COUNT) return;
+    if (!quiet_wheels || now-quiet_begin_ms>60U) {
+        quiet_wheels=0;
+        quiet_begin_ms=now;
+    }
+    if (magnitude<=10U) quiet_wheels|=(uint8_t)(1U<<i); /* <=1 RPM */
+    else quiet_wheels&=(uint8_t)~(1U<<i);
+    if (quiet_wheels==((1U<<CHASSIS_MOTOR_COUNT)-1U)) settling=0U;
+}
 
 uint8_t motor_bus_chassis_moving(void)
 {
@@ -170,15 +138,20 @@ uint8_t motor_bus_chassis_moving(void)
 
 void motor_bus_chassis_transport_fault(void)
 {
+    uint8_t was_moving = motor_bus_chassis_moving();
     motor_bus_chassis_stop();
     ready = 0U;
     faulted = 1U;
+    if (!safety_is_estop() && !was_moving) {
+        init_pending = 1U;
+        init_retry_at = HAL_GetTick() + 200U;
+    }
     if (group != GROUP_STOP) group = GROUP_IDLE;
 }
 
 static uint8_t permit_velocity(void)
 {
-    return ready && !stop_pending && !init_pending;
+    return ready && !stop_pending && !init_pending && !safety_is_estop();
 }
 
 static uint8_t start_init_frame(void)
@@ -240,6 +213,20 @@ static uint8_t start_group_frame(void)
 
 uint8_t motor_bus_chassis_service(uint32_t now)
 {
+    /* The owner applies the reset only after the previous DMA completion.
+     * Init sends a verified FE to every wheel before enabling it. */
+    if (reset_pending && !safety_is_estop()) {
+        uint32_t key=__get_PRIMASK();
+        __disable_irq();
+        reset_pending=failed_stops=failed_groups=stop_pending=ready=stopped=0;
+        group=GROUP_IDLE;
+        settling=1;
+        quiet_wheels=0;
+        consumed=published;
+        init_pending=init_clear_protection=1;
+        init_retry_at=stop_retry_at=now;
+        __set_PRIMASK(key);
+    }
     if (safety_is_estop()) {
         motor_bus_chassis_stop();
         if (group != GROUP_STOP) group = GROUP_IDLE;
@@ -258,25 +245,26 @@ uint8_t motor_bus_chassis_service(uint32_t now)
         wheel = 0U;
     }
     if (group == GROUP_IDLE && ready && !safety_is_estop() &&
-        (uint32_t)(now - last_group_ms) >= CHASSIS_WHEEL_UPDATE_MS) {
+        published!=consumed && (stopped || (uint32_t)(now-last_group_ms)>=CHASSIS_WHEEL_UPDATE_MS)) {
         uint32_t irq = __get_PRIMASK();
         __disable_irq();
         memcpy(target, (const void *)requested, sizeof(target));
-        travel_capture(&travel_phase,target,now);
-        if (!stop_pending && !init_pending && !all_zero(target) &&
-            memcmp(applied, target, sizeof(target)) != 0) {
+        consumed=published;
+        if (!stop_pending && !init_pending && !all_zero(target)) {
             group = GROUP_VELOCITY;
+            if (!stopped && (uint32_t)(now-last_group_ms)<2U*CHASSIS_WHEEL_UPDATE_MS)
+                last_group_ms+=CHASSIS_WHEEL_UPDATE_MS;
+            else last_group_ms=publish_ms;
             stopped = 0U;
-            last_group_ms = now;
             wheel = 0U;
         }
         __set_PRIMASK(irq);
     }
     if (group == GROUP_IDLE) return 0U;
 
-    /* While a group is in progress, only its frames use USART3. */
-    (void)start_group_frame();
-    return 1U;
+    /* A quiet address has not acquired the UART. Leave the wheel and
+     * group cursor intact while unrelated feedback uses the gap. */
+    return start_group_frame();
 }
 
 void motor_bus_chassis_frame_done(HAL_StatusTypeDef result, uint32_t now)
@@ -288,6 +276,8 @@ void motor_bus_chassis_frame_done(HAL_StatusTypeDef result, uint32_t now)
             uint32_t irq = __get_PRIMASK();
             __disable_irq();
             if (failed_stops == 0U) {
+                settling = 1U;
+                quiet_wheels = 0U;
                 stopped = 1U;
                 stop_pending = 0U;
                 memset(applied, 0, sizeof(applied));
@@ -313,6 +303,7 @@ void motor_bus_chassis_frame_done(HAL_StatusTypeDef result, uint32_t now)
                 __disable_irq();
                 init_pending = stop_pending = init_clear_protection = 0U;
                 faulted = failed_groups = 0U;
+                for (unsigned i=0;i<4U;++i) motor_bus_x42s_invalidate_status(addresses[i]);
                 ready = stopped = 1U;
                 memset(applied, 0, sizeof(applied));
                 group = GROUP_IDLE;

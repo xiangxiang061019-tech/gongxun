@@ -103,9 +103,7 @@ void vApplicationStackOverflowHook(TaskHandle_t xTask, char *pcTaskName)
   (void)xTask;
   (void)pcTaskName;
   app_stack_overflow_count++;
-  /* 记录后停在这里等 IWDG（约 2s）复位：不要继续在已损坏的栈上运行 */
-  __disable_irq();
-  for (;;) { }
+  fault_capture(0x103U);
 }
 
 void vApplicationMallocFailedHook(void)
@@ -114,8 +112,7 @@ void vApplicationMallocFailedHook(void)
   /* Let checked pre-scheduler allocation failures return to system_init. */
   if (xTaskGetSchedulerState() == taskSCHEDULER_NOT_STARTED)
     return;
-  __disable_irq();
-  for (;;) { }
+  fault_capture(0x104U);
 }
 /* USER CODE END Application */
 

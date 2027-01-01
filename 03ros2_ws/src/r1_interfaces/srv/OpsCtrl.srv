@@ -1,0 +1,11 @@
+uint8 cmd
+bool save
+float32 scale_x
+float32 scale_y
+int32[3] pose
+float32[6] calibration
+---
+bool ok
+uint8 code
+int32 detail
+string message

@@ -1,1765 +1,1418 @@
-"use strict";
-
+'use strict';
 const $ = (id) => document.getElementById(id);
-
-const AXES = [
-  { id: 0, name: "Z", label: "升降轴", unit: "mm", step: 1, defSpeed: 100, defAccel: 320 },
-  { id: 1, name: "X", label: "伸缩轴", unit: "mm", step: 1, defSpeed: 75, defAccel: 160 },
-  { id: 2, name: "R", label: "旋转轴", unit: "°", step: 1, defSpeed: 75, defAccel: 100 },
+const all = (sel) => Array.from(document.querySelectorAll(sel));
+const put = (id, v) => {
+  $(id).textContent = v ?? '—';
+};
+const val = (id) => $(id).value;
+const fix = (n, d = 1) => (Number.isFinite(n) ? n.toFixed(d) : '—');
+const copy = (o) => JSON.parse(JSON.stringify(o));
+const axes = ['z', 'x', 'r'];
+let suggestion = null;
+let runList = [];
+let wasRunning = false;
+const stages = {
+  QR_SCAN: '扫码区',
+  RAW_PICK_1: '转盘取料 Ⅰ',
+  ROUGH_1: '粗加工 Ⅰ',
+  STORAGE_1: '暂存 Ⅰ',
+  RAW_PICK_2: '转盘取料 Ⅱ',
+  ROUGH_2: '粗加工 Ⅱ',
+  STORAGE_2: '二层码垛',
+  RETURN_TO_START: '返回启停区',
+};
+const tasks = ['01OPS-V3.1', 'F429-V6.2', '电机与双舵机', '限位与旋转门槛', '相机与零拷贝', '光学与手眼'];
+const tabs = { race: '比赛', field: '场地', arm: '机械臂', vision: '相机', hand: '手眼', diag: '诊断' };
+const colors = ['不限', '红', '黄', '蓝', '绿', '黑', '白'];
+const icons = {
+  race: 'M5 21V3m0 1q4-3 9 0t7 0v10q-4 2-8 0t-8 0',
+  field: 'M3 3h18v18H3z M8 3v18M16 3v18M3 12h5m8 0h5',
+  arm: 'M3 21h13M7 21l-3-9 10-8 5 5-8 6 2 6 M7 12l4 3m7-5 3 3-2 4m-4-5-1 4 3 3',
+  vision: 'M2 7h5l2-3h6l2 3h5v13H2z M16 13a4 4 0 1 1-8 0 4 4 0 1 1 8 0',
+  hand: 'M4 9V4h5m6 0h5v5M4 15v5h5m6 0h5v-5 M16 12a4 4 0 1 1-8 0 4 4 0 1 1 8 0',
+  diag: 'M2 13h5l3-9 5 16 3-7h4',
+  stop: 'M8 3h8l5 5v8l-5 5H8l-5-5V8z M9 9h6v6H9z',
+  reload: 'M21 4v6h-6m6 0a9 9 0 1 0-1 8',
+  se: 'M5 5l14 14V8m0 11H8',
+  sw: 'M19 5 5 19V8m0 11h11',
+  play: 'M7 4v16l13-8z',
+  arrow: 'M4 12h16m-6-6 6 6-6 6',
+  scan: 'M3 9V3h6m6 0h6v6M3 15v6h6m6 0h6v-6M3 12h18',
+};
+const icon = (k) =>
+  `<svg viewBox="0 0 24 24" fill="${k === 'play' ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="${icons[k]}"/></svg>`;
+const field = (id, label, value = '', step = 'any') =>
+  `<label>${label}<input type="number" step="${step}" id="${id}" value="${value}"></label>`;
+const fields = (id, rows) => $(id).insertAdjacentHTML('beforeend', rows.map((row) => field(...row)).join(''));
+const btn = (op, label, key = '') => `<button data-op="${op}" data-key="${key}">${label}</button>`;
+const choices = (id, labels, base) => $(id).replaceChildren(...labels.map((v, i) => new Option(v, i + base)));
+const limits = ['min_limit', 'max_limit', 'speed_mm_s', 'accel_mm_s2'];
+const zkeys = {
+  turntable_grab_z: '转盘抓取',
+  ground_layer1_z: '地面一层',
+  ground_layer2_z: '二层码垛',
+  tray_work_z: '托盘装卸',
+};
+const geom = {
+  qr: [['center_x_mm', '二维码板 X']],
+  turntable: [
+    ['center_x_mm', '转盘 X'],
+    ['center_y_mm', '转盘 Y'],
+    ['diameter_mm', '转盘直径'],
+  ],
+  docks: [
+    ['bottom_y_mm', '扫码 Y'],
+    ['raw_x_mm', '原料 X'],
+    ['rough_x_mm', '加工 X'],
+    ['storage_y_mm', '暂存 Y'],
+  ],
+};
+const obCols = [
+  ['x_mm', '中心 X'],
+  ['y_mm', '中心 Y'],
+  ['diameter_mm', '直径'],
+  ['width_mm', '宽度'],
+  ['height_mm', '高度'],
 ];
-
-const COLORS = {
-  1: { name: "红", hex: "#e5484d" },
-  2: { name: "黄", hex: "#eab308" },
-  3: { name: "蓝", hex: "#2563eb" },
-  4: { name: "绿", hex: "#10b981" },
-  5: { name: "黑", hex: "#334155" },
-  6: { name: "浅蓝", hex: "#0ea5e9" },
-};
-
-const ARM_STATES = {
-  READY: "就绪",
-  MOVING: "运动中",
-  INIT: "初始化",
-  HOMING: "回零中",
-  JOG: "点动",
-  TRAVEL: "测程",
-  VEL: "跟随",
-  FAULT: "故障",
-  UNKNOWN: "未知",
-};
-
-const FAULTS = {
-  NONE: "正常",
-  TIMEOUT: "通信超时",
-  MOTOR: "电机/总线异常",
-  STALL: "堵转",
-  OVERHEAT: "过热",
-  LIMIT: "限位",
-  OVERTRAVEL: "超程",
-  DRIVER: "驱动器",
-  ABORTED: "已中止",
-};
-
-const REJECTS = {
-  NONE: "",
-  NOT_HOMED: "未回零",
-  BAD_STATE: "状态不允许",
-  QUEUE_FULL: "队列满",
-  Z_BELOW_ROTATE_SAFE_HEIGHT: "Z 低于标定旋转高度，禁止旋转",
-};
-
-const AUTO_HOME_STATES = {
-  idle: "待命",
-  waiting_ready: "等待就绪",
-  homing_r: "R 轴归零中",
-  homing_xz: "X/Z 同步回零中",
-  homing_x: "X轴回零中",
-  homing_z: "Z轴回零中",
-  restoring_limits: "恢复限位中",
-  lifting_z: "抬升Z轴中",
-  done: "回零完成",
-  aborted: "已中止",
-  failed: "失败",
-};
-
-const SERVO_GRAB_STATES = {
-  idle: "待命",
-  preparing: "准备使能",
-  go_observe: "前往观测位",
-  aligning_turntable: "转盘外圆粗对位",
-  solving_below_center: "圆心下方解算(X/R)",
-  moving_to_grab: "移至目标(X/R)",
-  descending_grab: "下降抓取",
-  tracking: "联合追踪中",
-  descending_track: "边追边下压",
-  closing_gripper: "合爪夹紧",
-  lifting: "安全抬升",
-  placing_in_tray: "转盘入槽",
-  returning_observe: "返回观测位",
-  preview_tray: "安全Z试移",
-  done: "抓取完成",
-  blocked: "受阻",
-};
-
-const STREAM_URLS = {
-  "main-ov": "/api/vision/stream?camera=main&overlay=1",
-  "main-raw": "/api/vision/stream?camera=main&overlay=0",
-  "qr-ov": "/api/vision/stream?camera=qr&overlay=1",
-};
-
-const state = {
-  data: null,
-  tab: "vision",
-  streamSrcKey: "main-ov",
-  lastArm: {},
-  armSpeedsFilled: false,
-  gripSpeedFilled: false,
-  workcellLoaded: false,
-  toastTimer: null,
-  modalResolve: null,
-};
-
-const fmt = (v, d = 1) => (v === null || v === undefined || Number.isNaN(Number(v)) ? "—" : Number(v).toFixed(d));
-const num = (v) => (v === "" || v === null || v === undefined || !Number.isFinite(Number(v)) ? null : Number(v));
-
-function esc(s) {
-  return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
-}
-
-function setText(id, text) {
-  const el = $(id);
-  if (el && el.textContent !== text) el.textContent = text;
-}
-
-function setPill(el, text, cls = "") {
-  if (!el) return;
-  el.textContent = text;
-  el.className = "pill" + (cls ? " " + cls : "");
-}
-
-function toast(msg, ok = true) {
-  const el = $("toast");
-  if (!el) return;
-  el.textContent = msg;
-  el.className = "toast" + (ok ? "" : " bad");
-  el.hidden = false;
-  clearTimeout(state.toastTimer);
-  state.toastTimer = setTimeout(() => { el.hidden = true; }, 3200);
-}
-
-function confirmDialog(title, bodyHtml, okLabel = "确认") {
-  $("modal-title").textContent = title;
-  $("modal-body").innerHTML = bodyHtml;
-  $("modal-ok").textContent = okLabel;
-  $("modal-mask").hidden = false;
-  return new Promise((resolve) => { state.modalResolve = resolve; });
-}
-
-async function api(path, opts = {}) {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), opts.timeout || 5000);
-  const init = { method: opts.method || "GET", signal: ctrl.signal, headers: {} };
-  if (opts.body !== undefined) {
-    init.headers["Content-Type"] = "application/json";
-    init.body = JSON.stringify(opts.body);
-  }
-  try {
-    const resp = await fetch(path, init);
-    const data = await resp.json().catch(() => ({}));
-    if (!resp.ok || data.ok === false) {
-      throw new Error(data.error || data.message || `HTTP ${resp.status}`);
+function build() {
+  $('tabs').innerHTML = Object.entries(tabs)
+    .map(([id, title]) => `<a href="#${id}">${icon(id)}${title}</a>`)
+    .join('');
+  all('[data-icon]').forEach((n) => (n.outerHTML = icon(n.dataset.icon)));
+  for (const [key, items] of Object.entries(geom))
+    fields(
+      key === 'docks' ? 'docks' : 'objects',
+      items.map(([k, t]) => [key + k, t]),
+    );
+  fields('obFields', obCols);
+  $('axes').innerHTML = axes
+    .map(
+      (k) =>
+        `<div class="axis"><b id="live-${k}">${k.toUpperCase()} —</b>${field('move-' + k, '目标' + (k === 'r' ? ' °' : ' mm'))}${btn('move', '移动', k)}${btn('clear_fault', '清故障', k)}</div>`,
+    )
+    .join('');
+  $('heights').innerHTML = Object.entries(zkeys)
+    .map(
+      ([k, title]) =>
+        `<div class="teach">${field(k, title)}${btn('work_z', '保存', k)}${btn('work_z', '示教', k + '!')}</div>`,
+    )
+    .join('');
+  $('limits').innerHTML = axes
+    .map(
+      (k) =>
+        `<div class="limits">${limits.map((v, i) => field(k + '-' + v, k.toUpperCase() + ' ' + ['下限', '上限', '速度', '加速度'][i])).join('')}</div>`,
+    )
+    .join('');
+  fields('pose', [
+    ['poseZ', 'Z · mm'],
+    ['poseX', 'X · mm'],
+    ['poseR', 'R · °'],
+    ['stackZ', '码垛 Z · mm'],
+  ]);
+  for (const id of ['grip', 'tray']) {
+    const grip = id === 'grip';
+    let rows = `<div class="teach">${field(id + 'Target', '目标刻度', '', 1)}${btn('servo_tick', '移动', id)}${field(id + 'Speed', '速度', '', 1)}${btn('servo_speeds', '保存速度', id)}</div>`;
+    for (let i = 0; i < 3; i++) {
+      const key = grip ? ['closed', 'center', 'open'][i] : String(i);
+      const word = grip ? ['闭合', '中位', '全开'][i] : `槽位 ${i + 1}`;
+      rows += `<div class="teach">${field(id + key, word, '', 1)}${btn(id + '_cal', '保存', key)}${btn(id + '_cal', '取回读', key + '!')}${btn(id, '到位', key)}</div>`;
     }
-    return data;
+    $(id + 'Panel').innerHTML = rows;
+  }
+  fields('rectangle', [
+    ['rx', '左上 X', 760],
+    ['ry', '左上 Y', 420],
+    ['rw', '宽度', 400],
+    ['rh', '高度', 240],
+  ]);
+  fields('lens', [
+    ['cols', '内角点列', 9, 1],
+    ['rows', '内角点行', 6, 1],
+    ['step', '方格 · mm', 20],
+  ]);
+  fields('scales', [
+    ['scale_x', 'X 倍率'],
+    ['scale_y', 'Y 倍率'],
+    ['mount_deg', '安装角 · °'],
+  ]);
+  fields('tableInputs', [
+    ['pitch_mm', '节圆直径 · mm', 200],
+    ['tableX', 'X 微调 · mm'],
+    ['tableR', 'R 微调 · °'],
+  ]);
+  fields('trims', [
+    ['trimX', 'X 微调 · mm'],
+    ['trimR', 'R 微调 · °'],
+  ]);
+  fields('release', [
+    ['releaseX', '释放 X · mm'],
+    ['releaseR', '释放 R · °'],
+  ]);
+  for (const id of ['labColor', 'pickColor']) choices(id, colors.slice(1), 1);
+  for (const id of ['dropColor', 'trialColor']) choices(id, colors, 0);
+  for (const id of ['pickSlot', 'trialSlot']) choices(id, ['1 号槽', '2 号槽', '3 号槽'], 0);
+  for (const id of ['ring', 'bindRing']) choices(id, ['1 号环', '2 号环', '3 号环'], 1);
+}
+
+let view = 'race',
+  cfg = {},
+  info = {},
+  data = {},
+  route = {},
+  draft,
+  selected = -1,
+  leg = -1,
+  stream = '',
+  busy = false,
+  changed = false;
+let lastQR = '',
+  lastRun = -1,
+  lastQrRevision = -1,
+  toastTimer = 0,
+  stateTime = 0,
+  seq = 0,
+  switching = false;
+let editVersion = '',
+  loadingRoute = false,
+  lastDraw = '',
+  nextDiag = 0;
+function message(text, bad = false) {
+  clearTimeout(toastTimer);
+  put('toast', text);
+  $('toast').hidden = false;
+  $('toast').classList.toggle('bad', bad);
+  toastTimer = setTimeout(() => ($('toast').hidden = true), bad ? 5800 : 3000);
+}
+function log(label, result, bad = false) {
+  const item = document.createElement('details');
+  const summary = document.createElement('summary');
+  summary.textContent = `${new Date().toLocaleTimeString('zh-CN', { hour12: false })}　${label}`;
+  if (bad) summary.className = 'error';
+  const pre = document.createElement('pre');
+  pre.textContent = JSON.stringify(result, null, 2);
+  item.append(summary, pre);
+  $('log').prepend(item);
+  if ($('log').children.length > 40) $('log').lastElementChild.remove();
+}
+function num(id) {
+  const n = Number(val(id));
+  if (!Number.isFinite(n) || val(id).trim() === '')
+    throw new Error(`请填写「${$(id).parentElement.textContent.trim()}」`);
+  return n;
+}
+function set(id, v) {
+  $(id).value = v ?? '';
+}
+function list(id, rows) {
+  const dl = document.createElement('dl');
+  for (const [k, v] of rows) {
+    const box = document.createElement('div'),
+      term = document.createElement('dt'),
+      value = document.createElement('dd');
+    box.className = 'row';
+    term.textContent = k;
+    value.textContent = v ?? '—';
+    box.append(term, value);
+    dl.append(box);
+  }
+  $(id).replaceChildren(dl);
+}
+async function api(path, params) {
+  const opts = { cache: 'no-store', headers: { 'X-R1-Client': 'web' } };
+  if (params !== undefined) {
+    opts.method = 'POST';
+    opts.headers['Content-Type'] = 'application/json';
+    opts.body = JSON.stringify(params);
+  }
+  const response = await fetch('/api/' + path, opts);
+  const result = await response.json();
+  if (!response.ok || !result.ok) throw new Error(result.message || '请求被拒绝');
+  return result;
+}
+function showCam(which) {
+  stream = which;
+  const img = $('preview');
+  img.removeAttribute('src');
+  img.hidden = !which;
+  if (which) img.src = '/api/stream/' + which;
+  $('frame').className = which;
+  all('[data-cam]').forEach((b) => b.setAttribute('aria-pressed', b.dataset.cam === which));
+  if (which === 'main') drawRect();
+}
+function changeView() {
+  const hash = location.hash.slice(1);
+  view = Object.hasOwn(tabs, hash) ? hash : 'race';
+  if (view !== 'vision') showCam('');
+  all('.page').forEach((s) => (s.hidden = s.id !== view));
+  all('nav a').forEach((a) => a.classList.toggle('active', a.hash === '#' + view));
+  put(
+    'title',
+    view === 'race'
+      ? '赛场总览'
+      : tabs[view] +
+          ({ field: '编辑', arm: '与舵机', vision: '与标定', hand: '与三环', diag: '与校准' }[view] || ''),
+  );
+  window.scrollTo(0, 0);
+  lastDraw = '';
+  nextDiag = 0;
+  render();
+}
+function drawRect() {
+  const ctx = $('roi').getContext('2d');
+  ctx.clearRect(0, 0, 960, 540);
+  ctx.strokeStyle = '#5af1df';
+  ctx.lineWidth = 4;
+  ctx.strokeRect(...['rx', 'ry', 'rw', 'rh'].map((id) => Number(val(id)) / 2));
+}
+function pointer(canvas, fn) {
+  let first;
+  function point(e) {
+    const r = canvas.getBoundingClientRect();
+    return [(e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height].map((n) =>
+      Math.max(0, Math.min(1, n)),
+    );
+  }
+  canvas.onpointerdown = (e) => {
+    canvas.setPointerCapture(e.pointerId);
+    first = point(e);
+    fn(first, first, true);
+  };
+  canvas.onpointermove = (e) => {
+    if (first) fn(first, point(e), false);
+  };
+  canvas.onlostpointercapture = () => {
+    first = undefined;
+  };
+}
+function poseFields() {
+  const current = cfg.views?.[val('view')] || {};
+  for (const k of axes) set('pose' + k.toUpperCase(), current[k]);
+  set('stackZ', current.stack_z);
+  $('stackZ').parentElement.hidden = val('view') !== 'place_view';
+}
+function trimFields() {
+  const values = cfg.ring_trim?.[val('bindRing')] || {};
+  set('trimX', values.dx_mm ?? 0);
+  set('trimR', values.dr_deg ?? 0);
+}
+function configFields() {
+  for (const k of axes) for (const name of limits) set(k + '-' + name, cfg.limits?.[k]?.[name]);
+  set('safe', cfg.limits?.z?.safe);
+  set('rBack', cfg.r_backlash_deg ?? 0);
+  set('xBack', cfg.x_backlash_mm ?? 0);
+  set('positive', cfg.unidirectional_approach ? '1' : '0');
+  for (const name of Object.keys(zkeys)) set(name, cfg.work_z?.[name]);
+  for (const name of ['closed', 'center', 'open']) set('grip' + name, cfg.gripper?.[name + '_raw']);
+  for (let j = 0; j < 3; j++) set('tray' + j, cfg.tray?.slot_positions?.[j]);
+  for (const k of ['scale_x', 'scale_y', 'mount_deg']) set(k, cfg[k]);
+  set('traySpeed', cfg.tray_speed);
+  set('gripSpeed', cfg.grip_speed);
+  set('trialSlot', cfg.tray_slot ?? 0);
+  set('pickSlot', cfg.tray_slot ?? 0);
+  const load = cfg.tray?.load_pose;
+  put(
+    'trayLoad',
+    load?.saved ? `装卸位　X ${load.x}　R ${load.r}°　Z ${cfg.work_z.tray_work_z} mm` : '尚未示教装卸位',
+  );
+  set('pitch_mm', cfg.table?.pitch_mm ?? 200);
+  set('tableX', cfg.turntable_trim?.x ?? 0);
+  set('tableR', cfg.turntable_trim?.r ?? 0);
+  poseFields();
+  trimFields();
+  put('boards', `${info.session?.boards || 0} 帧`);
+  put('fixes', `${info.session?.fixes || 0} / 4 · ${cfg.extrinsic ? '已绑定' : '待解算'}`);
+  put('eye', cfg.hand_eye ? '已保存' : cfg.scan ? '扫描完成' : '未标定');
+  put('rim', cfg.table?.rim_px ? '已标定' : '未标定');
+  put('problems', Object.values(cfg.problems || {}).join(' · '));
+  put('metrics', JSON.stringify(info.metrics || {}, null, 2));
+  drawChecks();
+}
+function drawChecks() {
+  const rows = info.preflight?.checks || tasks.map((label) => ({ label, detail: '待检查' }));
+  $('checks').replaceChildren(
+    ...rows.map((item) => {
+      const box = document.createElement('div'),
+        h = document.createElement('strong'),
+        p = document.createElement('span');
+      box.className = 'check ' + (item.ok === undefined ? '' : item.ok ? 'pass' : 'fail');
+      h.textContent = item.label;
+      p.textContent = item.detail;
+      box.append(h, p);
+      return box;
+    }),
+  );
+  const shown = info.preflight?.stamp_ns;
+  put('report-age', shown ? '上次体检记录 · 每次发车重新核验' : '发车前自动复核六项条件');
+}
+
+// One active read-only preview and one replaceable pending draft per editor.
+// A late response can never replace the saved course or revive a discarded edit.
+let draftSeq = 0, draftTimer = 0, draftActive = false, draftPending = false, draftRoute;
+function clearDraftPreview(hint) {
+  ++draftSeq;
+  clearTimeout(draftTimer);
+  draftTimer = 0;
+  draftPending = false;
+  draftRoute = undefined;
+  put('draftHint', hint);
+}
+function scheduleDraft() {
+  if (!draftPending || draftActive || draftTimer) return;
+  draftTimer = setTimeout(tryDraft, 48);
+}
+function markDraft() {
+  changed = true;
+  $('start').disabled = $('flySwitch').disabled = true;
+  ++draftSeq;
+  draftRoute = undefined;
+  draftPending = true;
+  put('draftHint', '草稿未保存，正在试算…');
+  scheduleDraft();
+  drawMap(true);
+}
+async function tryDraft() {
+  draftTimer = 0;
+  if (!draftPending || !changed) return;
+  draftPending = false;
+  const serial = draftSeq;
+  const live = data.mission;
+  draftActive = true;
+  try {
+    if (!data.connected || !live || live.running) throw Error('请在比赛节点空闲后编辑');
+    if (editVersion !== route.route_revision || editVersion !== live.route_revision)
+      throw Error('路线已经更新，请先撤销编辑');
+    const result = await api('route/preview', {
+      layout: copy(geometry()), route_revision: editVersion, flyby_qr: !!route.flyby_qr,
+    });
+    if (serial !== draftSeq || !changed) return;
+    if (!data.connected || data.mission?.running || data.mission?.run_id !== live.run_id ||
+        data.mission?.route_revision !== editVersion) throw Error('比赛状态已变化，请重新试算');
+    const doc = result.preview;
+    const time = doc.legs.reduce((s, l) => s + l.seconds, 0);
+    const gap = Math.min(...doc.legs.map(l => l.gap_mm), doc.flyby?.gap_mm ?? Infinity);
+    const fly = doc.flyby ? ' · 飞越 ' + fix(time - doc.legs[0].seconds - doc.legs[1].seconds +
+        doc.flyby.seconds, 2) + ' s' : ' · 仅停靠';
+    draftRoute = doc;
+    put('draftHint', '草稿未保存 · 试算 ' + Math.round(result.plan_ms) + ' ms · 停靠 ' +
+        fix(time, 2) + ' s' + fly + ' · 最小净空 ' + fix(gap, 2) + ' mm');
+    drawMap(true);
+  } catch (e) {
+    if (serial === draftSeq && changed) put('draftHint', '草稿未保存 · ' + e.message);
   } finally {
-    clearTimeout(timer);
+    draftActive = false;
+    scheduleDraft();
   }
 }
-
-/* ---------------- Tabs & Global ---------------- */
-function bindGlobal() {
-  document.querySelectorAll(".tab-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      state.tab = btn.dataset.tab;
-      document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b === btn));
-      document.querySelectorAll(".page").forEach((p) => p.classList.toggle("active", p.id === `page-${state.tab}`));
-    });
-  });
-
-  $("modal-cancel").addEventListener("click", () => {
-    $("modal-mask").hidden = true;
-    if (state.modalResolve) { state.modalResolve(false); state.modalResolve = null; }
-  });
-  $("modal-ok").addEventListener("click", () => {
-    $("modal-mask").hidden = true;
-    if (state.modalResolve) { state.modalResolve(true); state.modalResolve = null; }
-  });
-
-  $("btn-stop").addEventListener("click", async () => {
-    try { await api("/api/control/stop", { method: "POST", body: {} }); toast("已发送软停止"); }
-    catch (e) { toast(e.message, false); }
-  });
-  $("btn-estop").addEventListener("click", async () => {
-    try { await api("/api/control/estop", { method: "POST", body: {} }); toast("已触发急停", false); }
-    catch (e) { toast(e.message, false); }
-  });
+function loadDraft() {
+  if (!route.layout) return;
+  draft = copy(route.layout);
+  editVersion = route.route_revision;
+  for (const [key, items] of Object.entries(geom)) for (const [k] of items) set(key + k, draft[key][k]);
+  changed = false;
+  clearDraftPreview('保存后才能使用新路线发车。');
+  loadObstacle(draft.obstacles.length ? 0 : -1);
 }
-
-/* ---------------- Vision & Stream ---------------- */
-function setStreamSource(key, force = false) {
-  state.streamSrcKey = key in STREAM_URLS ? key : "main-ov";
-  document.querySelectorAll("#stream-source-seg .seg-btn").forEach((b) => {
-    b.classList.toggle("active", b.dataset.src === state.streamSrcKey);
-  });
-  const base = STREAM_URLS[state.streamSrcKey];
-  const img = $("vision-stream");
-  if (force || !img.getAttribute("src") || !img.src.includes(base)) {
-    $("video-placeholder").hidden = true;
-    img.src = `${base}&_t=${Date.now()}`;
-  }
-  const desc = {
-    "main-ov": "已开启算法结果叠加（?overlay=1）",
-    "main-raw": "主摄像头原始画面（?overlay=0）",
-    "qr-ov": "扫码摄像头叠加画面（?camera=qr&overlay=1）",
+function loadObstacle(index) {
+  selected = index;
+  const row = draft?.obstacles[index] || {
+    shape: 'circle',
+    enabled: true,
+    x_mm: 1200,
+    y_mm: 1200,
+    diameter_mm: 90,
+    width_mm: 90,
+    height_mm: 90,
   };
-  setText("stream-meta", desc[state.streamSrcKey]);
+  set('obName', row.label ?? '');
+  set('shape', row.shape);
+  $('enabled').checked = row.enabled;
+  for (const [key] of obCols) set(key, row[key]);
+  $('obstacles').replaceChildren(
+    ...(draft?.obstacles || []).map((ob, i) => {
+      const item = document.createElement('button');
+      item.textContent = ob.label + (ob.enabled ? '' : ' · 停用');
+      item.className = selected === i ? 'chosen' : '';
+      item.onclick = () => loadObstacle(i);
+      return item;
+    }),
+  );
+  $('remove').disabled = index < 0;
+  shapeFields();
+  drawMap(true);
 }
-
-function bindVision() {
-  const img = $("vision-stream");
-  img.addEventListener("error", () => { $("video-placeholder").hidden = false; });
-  img.addEventListener("load", () => { $("video-placeholder").hidden = true; });
-
-  document.querySelectorAll("#stream-source-seg .seg-btn").forEach((btn) => {
-    btn.addEventListener("click", () => setStreamSource(btn.dataset.src, true));
-  });
-  $("btn-stream-reconnect").addEventListener("click", () => setStreamSource(state.streamSrcKey, true));
-
-  $("btn-stream-start").addEventListener("click", async () => {
-    try {
-      await api("/api/stream/start", { method: "POST", body: {}, timeout: 8000 });
-      setStreamSource(state.streamSrcKey, true);
-      toast("视频推流已启动");
-    } catch (e) { toast(e.message, false); }
-  });
-  $("btn-stream-stop").addEventListener("click", async () => {
-    try {
-      await api("/api/stream/stop", { method: "POST", body: {} });
-      toast("视频推流已停止");
-    } catch (e) { toast(e.message, false); }
-  });
-
-  document.querySelectorAll("#vision-mode-btns .mode-btn").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const mode = btn.dataset.mode;
-      try {
-        const res = await api("/api/vision/mode", { method: "POST", body: { mode, reset_history: true } });
-        toast(`视觉模式已切换: ${res.mode}`);
-        setStreamSource(state.streamSrcKey, true);
-        refreshOnce();
-      } catch (e) { toast(e.message, false); }
-    });
-  });
-
-  document.querySelectorAll("button[data-board-run]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const feat = btn.dataset.boardRun;
-      try {
-        const res = await api(`/api/board/action/${feat}/run`, { timeout: 10000 });
-        $("diag-preview-box").hidden = false;
-        setText("diag-preview-title", `单帧算法结果 (${feat})`);
-        $("diag-preview-img").src = `/api/board/preview/${feat}?_t=${Date.now()}`;
-        $("diag-preview-meta").textContent = JSON.stringify(res, null, 2);
-      } catch (e) { toast(e.message, false); }
-    });
-  });
-  $("btn-diag-close").addEventListener("click", () => { $("diag-preview-box").hidden = true; });
-
-  $("btn-calib-auto").addEventListener("click", async () => {
-    try {
-      const res = await api("/api/board/action/calibration/auto?apply=1", { timeout: 10000 });
-      $("diag-preview-box").hidden = false;
-      setText("diag-preview-title", "六色自动标定结果");
-      $("diag-preview-img").src = `/api/board/preview/detection?_t=${Date.now()}`;
-      $("diag-preview-meta").textContent = JSON.stringify(res, null, 2);
-      toast("六色自动标定已执行");
-    } catch (e) { toast(e.message, false); }
-  });
-
-  bindStationLab();
-  bindWorkcellPick();
+function shapeFields() {
+  const circle = val('shape') === 'circle';
+  $('diameter_mm').parentElement.hidden = !circle;
+  for (const item of ['height_mm', 'width_mm']) $(item).parentElement.hidden = circle;
 }
-
-function bindWorkcellPick() {
-  const panel = $("workcell-pick"), color = $("wc-color"), slot = $("sg-slot");
-  const controls = panel.querySelectorAll("input, select, button:not(#wc-stop)");
-  const checks = panel.querySelectorAll("[data-check]");
-  const trimX = $("wc-trim-x"), trimR = $("wc-trim-r");
-  const motionFirst = $("wc-motion-first"), pref = "r1.workcell.require_motion_first";
-  // This browser preference is never written to the robot's pose file.
-  try { motionFirst.checked = localStorage.getItem(pref) === "true"; }
-  catch { motionFirst.checked = false; }
-  motionFirst.addEventListener("change", () => {
-    try { localStorage.setItem(pref, String(motionFirst.checked)); }
-    catch { result("浏览器无法保存选项，本次页面仍可使用", true); }
-  });
-  const heights = panel.querySelectorAll(".wc-z");
-  for (const row of heights) {
-    const input = row.querySelector("input");
-    input.addEventListener("input", () => { row.dataset.dirty = "yes"; });
-    for (const step of row.querySelectorAll("[data-adjust]")) {
-      step.addEventListener("click", () => {
-        if (!Number.isFinite(input.valueAsNumber)) return result("请先手输或示教该高度", true);
-        input.value = (input.valueAsNumber + Number(step.dataset.adjust)).toFixed(2);
-        input.dispatchEvent(new Event("input", {bubbles:true}));
-      });
+function editObstacle() {
+  if (!draft) throw new Error('尚未读取场地');
+  const id = draft.obstacles[selected]?.id || 'o' + Date.now();
+  const item = {
+    id,
+    label: val('obName').trim() || `障碍 ${(selected < 0 ? draft.obstacles.length : selected) + 1}`,
+    shape: val('shape'),
+    enabled: $('enabled').checked,
+  };
+  for (const [key] of obCols) item[key] = num(key);
+  if (selected < 0) selected = draft.obstacles.length;
+  draft.obstacles[selected] = item;
+  markDraft();
+  loadObstacle(selected);
+}
+function geometry() {
+  for (const [key, items] of Object.entries(geom)) for (const [k] of items) draft[key][k] = num(key + k);
+  return draft;
+}
+function drawMap(edit = false) {
+  const ctx = $(edit ? 'editor' : 'track').getContext('2d');
+  const m = data.mission || {};
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, 980, 980);
+  ctx.setTransform(0.38, 0, 0, -0.38, 34, 946);
+  function box(x, y, w, h, fill, stroke, width = 3) {
+    if (fill) {
+      ctx.fillStyle = fill;
+      ctx.fillRect(x, y, w, h);
+    }
+    if (stroke) {
+      ctx.strokeStyle = stroke;
+      ctx.lineWidth = width;
+      ctx.strokeRect(x, y, w, h);
     }
   }
-  let trimEdited = false;
-  for (const field of [trimX, trimR]) field.addEventListener("input", () => { trimEdited = true; });
-  const bar = panel.querySelector(".wc-tools"), halt = $("wc-stop");
-  // Reuse the same stop button if the operator scrolls away or changes tabs.
-  function locateStop() {
-    const rect = bar.getBoundingClientRect();
-    const top = Math.max(0, $("main").getBoundingClientRect().top);
-    if (!rect.height || rect.top < top || rect.bottom > innerHeight) {
-      if (halt.parentElement !== document.body) document.body.append(halt);
-    } else if (halt.parentElement !== bar) bar.insertBefore(halt, $("wc-result"));
-  }
-  function watchStop(on) {
-    const change = on ? "addEventListener" : "removeEventListener";
-    document[change]("scroll", locateStop, true);
-    window[change]("resize", locateStop);
-    document.querySelectorAll(".tab-btn").forEach(b => b[change]("click", locateStop));
-    if (on) locateStop();
-    else if (halt.parentElement !== bar) bar.insertBefore(halt, $("wc-result"));
-  }
-  let data, busy = false, pending = false, stopped = false, revision = 0;
-  let activeKind = "hand_eye";
-  const format = (v, unit) => Number.isFinite(v) ? fmt(v, 2) + unit : "未标定";
-  function result(text, error = false) {
-    $("wc-result").classList.toggle("bad", error);
-    setText("wc-result", text);
-  }
-  function describe(hit, showZ) {
-    if (hit?.error) return hit.error;
-    if (!hit) return "等待标定";
-    const base = "X " + format(hit.x," mm") + "　R " + format(hit.r,"°");
-    const signed = value => (value >= 0 ? "+" : "") + format(value, " mm");
-    const steps = hit.station_steps;
-    const distinct = steps && Math.abs(steps.ROUGH - steps.STORAGE) > 0.005;
-    const reach = hit.reach === "assist" ?
-      "自动直行 " + (distinct ? "加工 " + signed(steps.ROUGH) + " / 暂存 " + signed(steps.STORAGE) :
-        signed(hit.step_mm)) + " 补行程 · " : hit.reach === "direct" ? "原地可达 · " : "";
-    return reach + (showZ ? hit.source + " · " + base + "　Z " + format(hit.z," mm") : base);
-  }
-  function paintRing() {
-    const selected = $("wc-ring").value, layer = $("wc-layer").value;
-    const records = data?.solutions?.[layer], hit = records?.[selected];
-    const warnings = data?.warnings || {};
-    const stale = (data?.camera_ops?.mode !== "legacy" && warnings.camera_ops_extrinsic) ||
-      warnings.hand_eye || warnings.rings || (layer === "2" && warnings.stacking);
-    setText("wc-ring-summary", ["1", "2", "3"].map(k =>
-      (k === selected ? "已选 " : "") + k + " 号环　" + describe(records?.[k], k === selected)).join("\n"));
-    setText("wc-ring-hint", stale ? stale + "，试放和试抓均已拦截。" : hit?.reach === "assist" ?
-      "此环需在比赛工位完成 OPS 对准后自动直行。单环试验不驱动底盘，试放和试抓均已拦截。" :
-      hit?.source === "地图预估" ? "当前为地图预估。请到观测位拍摄完整三环，再进行单环试验。" : "");
-  }
-  function paint(doc) {
-    data = doc;
-    let count = 0;
-    checks.forEach(el => {
-      const ready = !!doc.lamps?.[el.dataset.check];
-      el.dataset.ready = String(ready);
-      el.title = doc.errors?.[el.dataset.check] || "";
-      if (ready) count++;
-    });
-    setText("wc-count", "就绪 " + count + " / 5");
-    setText("wc-ready", doc.message);
-    $("wc-ready").classList.toggle("ok", doc.ready);
-    heights.forEach(row => {
-      const input = row.querySelector("input"), z = doc.work_z?.[row.dataset.height];
-      row.querySelector("output").textContent = format(z, " mm");
-      if (row.dataset.dirty !== "yes" && document.activeElement !== input)
-        input.value = Number.isFinite(z) ? z.toFixed(2) : "";
-      if (doc.z_limits) {
-        input.min = doc.z_limits.min_limit;
-        input.max = doc.z_limits.max_limit;
-      }
-    });
-    setText("wc-safe", "自动安全抬升 Z　" + format(doc.auto_safe_z, " mm"));
-    setText("eye-step", doc.progress || "");
-    const scan = doc.hand_eye_scan;
-    $("eye-scan").dataset.ready = String(!!scan);
-    setText("eye-scan", scan ?
-      "已扫描 · H_cam " + format(scan.H_cam_mm," mm") + " · " + format(scan.ppm," px/mm") +
-      "\n转向 " + (scan.s_r === 1 ? "+1" : "−1") + " · 旋转残差 " + format(scan.rot_rms_mm," mm") +
-      (scan.cam_on_x == null ? "" : (scan.cam_on_x ? " · 相机随 X" : " · 相机不随 X")) :
-      doc.errors?.hand_eye_scan || "尚未扫描");
-    const model = doc.hand_eye;
-    setText("eye-model", model?.ppm ? "L0 " + format(model.L0_mm," mm") + " · " +
-      format(model.ppm," px/mm") + " · RMS " + format(model.rms_mm," mm") : "等待标定");
-    setText("eye-rings", model?.ppm ? ["1","2","3"].map(k =>
-      k + " 号环　" + describe(doc.solutions?.["1"]?.[k], false)).join("\n") : "");
-    const p = doc.preview || {};
-    setText("wc-motion-status", doc.below_wait || "");
-    if (!trimEdited) {
-      trimX.value = doc.below_grab?.offset_x_mm ?? 0;
-      trimR.value = doc.below_grab?.offset_r_deg ?? 0;
+  function circle(x, y, r, fill, stroke, width = 4) {
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, 2 * Math.PI);
+    if (fill) {
+      ctx.fillStyle = fill;
+      ctx.fill();
     }
-    const is3D = p.mode === "3d_hand_eye";
-    $("wc-projection").dataset.ready = String(is3D);
-    const source = p.circle_source === "live" ? "实时外圆" : p.circle_source === "station" ? "标定外圆" : "等待外圆";
-    setText("wc-projection", is3D ?
-      "3D 手眼自动解算 · 顶面比例 " + format(p.ppm_top, " px/mm") + " · D_top " + fmt(p.d_top_mm, 1) + " mm" +
-      "\n理论夹爪 UV (" + p.jaw_uv.map(v => fmt(v, 1)).join(", ") + ") · " + source :
-      p.mode === "legacy_uv" ? (doc.below_grab?.uv_saved ? "旧版 UV 解算 · " + source : "请先完成 02 手眼标定") :
-      "3D 解算不可用");
-    setText("wc-preview", (p.ok ? describe({x:p.x_mm,r:p.r_deg},false) + " · " : "") + (p.status || "等待物料"));
-    paintRing();
-  }
-  async function poll(force = false) {
-    if (!force && (pending || state.tab !== "vision" || document.hidden)) return;
-    pending = true;
-    const rev = ++revision;
-    try {
-      const doc = await api("/api/workcell/readiness?color=" + color.value, {timeout:2200});
-      if (rev === revision && doc.checks) paint(doc);
-    } catch (e) {
-      if (rev !== revision) return;
-      data = null;
-      checks.forEach(b => delete b.dataset.ready);
-      $("wc-ready").classList.remove("ok");
-      setText("wc-count", "就绪 — / 5");
-      setText("wc-ready", "核验失败 · " + e.message);
-      setText("eye-rings", "");
-      paintRing();
-      $("wc-projection").dataset.ready = "false";
-      setText("wc-projection", "无法核对转盘标定");
-      setText("wc-preview", "实时画面不可用");
-    } finally {
-      if (rev === revision) pending = false;
+    if (stroke) {
+      ctx.lineWidth = width;
+      ctx.strokeStyle = stroke;
+      ctx.stroke();
     }
   }
-  async function execute(button) {
-    if (busy) return;
-    const action = button.dataset.act, kind = button.closest("[data-work]").dataset.work;
-    const ring = Number($("wc-ring").value), stacked = $("wc-layer").value === "2";
-    const isRing = kind === "ring_slot";
-    const n = Number(isRing ? $("wc-slot").value : slot.value);
-    const bind = action === "bind_ring";
-    const height = button.closest(".wc-z");
-    const motion = !["teach_z","save_z","teach_uv","bind_ring","save_config"].includes(action);
-    const body = {action, color:Number(kind === "hand_eye" ? $("eye-color").value : color.value),
-                  ring_id:bind ? Number($("eye-ring").value) : ring, stacked, tray_idx:n, key:button.dataset.key};
-    const below = kind === "below_grab" && (action === "dry_run" || action === "pick_to_tray");
-    if (below) body.require_motion_first = motionFirst.checked;
-    const target = isRing ? ring + " 号环" + (stacked ? "二层" : "一层") + "，车载槽 " + n :
-      action === "scan_rings" ? "确认空爪、三环无遮挡。夹爪将张开，机械臂会升降、转动和伸缩。" :
-      action === "single_drop" ? "确认夹好一颗物料，地面可放料。放下后会回观测位拍照，物料留在地面。" :
-      bind ? "确认空爪中心已对准 " + body.ring_id + " 号环。将读取当前 X/R 并保存模型。" :
-      color.selectedOptions[0].text + "，车载槽 " + n +
-      (below ? (body.require_motion_first ? "，等待转盘转停" : "，静态试抓模式") : "");
-    try {
-      if (!data) throw new Error("请先核对工位状态");
-      if (action === "save_z") {
-        const input = height.querySelector("input");
-        if (!input.checkValidity() || !Number.isFinite(input.valueAsNumber)) {
-          input.focus();
-          throw new Error("请按 Z 轴限位输入有效高度，最多两位小数");
-        }
-        body.key = height.dataset.height;
-        body.z = input.valueAsNumber;
+  function text(x, y, label, color = '#374e5c', size = 52) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(1, -1);
+    ctx.fillStyle = color;
+    ctx.font = `600 ${size}px "Microsoft YaHei","Noto Sans CJK SC",sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(label, 0, 0);
+    ctx.restore();
+  }
+  box(0, 0, 2400, 2400, '#f6f9f9', '#a9bfbd', 5);
+  for (let p = 150; p < 2400; p += 150) {
+    const color = p % 300 ? '#eaf0ef' : '#d6e2e0';
+    box(p, 0, 2, 2400, color);
+    box(0, p, 2400, 2, color);
+  }
+  for (let p = 0; p <= 2400; p += 600) {
+    text(p, -47, String(p), '#6a7d82', 39);
+    if (p > 0) text(-46, p, String(p), '#6a7d82', 39);
+  }
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(0, 0, 2400, 2400);
+  ctx.clip();
+  const paths = edit && changed ? draftRoute || {} : route;
+  const solids = paths.solids || route.solids || [];
+  for (const [i, [label, [x, y, r, t], radius]] of solids.entries()) {
+    if (edit && i >= 6) continue;
+    if (i < 4) {
+      box(x, y, r - x, t - y, '#d1dbdd', '#b0c0c3');
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(x, y, r - x, t - y);
+      ctx.clip();
+      ctx.transform(1, 0, 0.72, 1, x, y);
+      for (let j = -345; j < 500; j += 56) box(j, 0, 9, 450, '#c2cfd2');
+      ctx.restore();
+    } else if (i < 6) {
+      box(x, y, r - x, t - y, '#d8e6fc');
+      for (const step of [-150, 0, 150]) {
+        const px = (x + r) / 2 + (i === 5 ? step : 0),
+          py = (y + t) / 2 + (i === 4 ? step : 0);
+        circle(px, py, 52, '#fff', '#7494c7', 8);
+        circle(px, py, 27, null, '#9db8e1', 4);
       }
-      if (action === "save_config") {
-        if (!trimX.checkValidity() || !trimR.checkValidity()) throw new Error("请输入 X ±15 mm、R ±5° 内的微调值");
-        body.values = {offset_x_mm:trimX.valueAsNumber, offset_r_deg:trimR.valueAsNumber};
-      } else if (kind === "below_grab" && trimEdited) {
-        throw new Error("微调值尚未保存，请先确认并保存");
-      }
-      if ((bind || action === "single_drop") && !data.hand_eye_scan)
-        throw new Error(data.errors?.hand_eye_scan || "请先空爪扫描三环");
-      if (action === "single_drop" && !Number.isFinite(data.work_z?.ground_layer1_z))
-        throw new Error("请先记录地面一层 Z");
-      if (isRing && data.hand_eye?.ppm) {
-        const hit = data.solutions?.[stacked ? "2" : "1"]?.[ring];
-        if (!hit || hit.error) throw new Error(hit?.error || "缺少环位预解");
-        if ($("wc-ring-hint").textContent) throw new Error($("wc-ring-hint").textContent);
-      }
-      if (motion && kind !== "hand_eye") trayClean(n);
-      if (bind && !await confirmDialog(button.textContent, target, "确认保存")) return;
-      if (motion && !await confirmDialog(button.textContent, target +
-          "<br>确认底盘停稳，机械臂和托盘范围内无人，目标位与槽位正确。", "确认执行")) return;
-      if (!data || busy || n !== Number(isRing ? $("wc-slot").value : slot.value) ||
-          (below && (motionFirst.checked !== body.require_motion_first || Number(color.value) !== body.color)))
-        throw new Error("状态已变化，请重新确认");
-      busy = true;
-      stopped = false;
-      activeKind = kind;
-      controls.forEach(el => el.disabled = true);
-      result(body.require_motion_first ? "等待转盘转动进入新鲜停稳窗口" : button.textContent + "中…");
-      if (motion) watchStop(true);
-      const endpoint = action === "save_z" ? "work_z" : kind;
-      // Honour long saved waits without shortening the existing motion budget.
-      const wait = below ? Number(data.below_grab?.wait_timeout_s) : 0;
-      const timeout = Number.isFinite(wait) && wait > 0 && wait <= 600 ?
-        Math.max(240000, Math.ceil(wait * 1000) + 60000) : 240000;
-      const reply = await api("/api/workcell/" + endpoint, {method:"POST", body, timeout});
-      if (action === "save_config") trimEdited = false;
-      if (!stopped && data && reply.hand_eye && reply.rings)
-        paint({...data, hand_eye:reply.hand_eye, solutions:{...data.solutions, "1":reply.rings}});
-      if (!stopped) result(button.textContent + "已完成" + (below && reply.frames ?
-        " · 等待 " + fmt(reply.wait_s, 2) + " s · 停稳 " + fmt(reply.dwell_s, 2) + " s / " + reply.frames + " 帧" : ""));
-      if (height) {
-        height.dataset.dirty = "no";
-        height.querySelector("input").value = reply.z.toFixed(2);
-        await loadWorkcellPoses();
-      }
-    } catch (e) {
-      if (e.name === "AbortError" && motion) await stop();
-      if (!busy || !stopped) result(e.message, true);
-    } finally {
-      if (busy) {
-        busy = false;
-        if (motion) watchStop(false);
-        controls.forEach(el => el.disabled = false);
-        await poll(true);
-      }
+    } else if (radius)
+      circle((x + r) / 2, (y + t) / 2, radius, i === 7 ? '#F7CC93' : '#f0b9ae', '#c88859', 6);
+    else box(x, y, r - x, t - y, i === 6 ? '#142b35' : '#f0b9ae', '#c88859');
+  }
+  for (const [z, x] of [
+    [1, 2100],
+    [2, 0],
+  ]) {
+    const active = z === m.zone;
+    box(x, 0, 300, 300, active ? '#b1ebcf' : '#e2ebea', active ? '#1c9775' : '#aabbb9', 5);
+    const occupied = active && (route.legs?.length || m.pose_valid);
+    text(
+      occupied ? (z === 1 ? x - 110 : x + 410) : x + 150,
+      145,
+      '0' + z,
+      active ? '#035338' : '#839690',
+      85,
+    );
+  }
+  const index = edit && changed ? -1 : leg >= 0 ? leg : (paths.legs || []).findIndex((l) => l.stage === m.stage && m.running);
+  function line(item, highlight, shade) {
+    const pts = item.path;
+    if (!pts?.length) return;
+    ctx.beginPath();
+    ctx.moveTo(pts[0][0], pts[0][1]);
+    for (const p of pts.slice(1)) ctx.lineTo(...p);
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.lineWidth = highlight ? 24 : 15;
+    ctx.strokeStyle = shade ? '#adbfbb' : highlight ? '#096e52' : '#339778';
+    ctx.stroke();
+    if (!shade) {
+      const i = Math.floor(pts.length * 0.55),
+        a = pts[Math.max(0, i - 1)],
+        b = pts[i];
+      ctx.save();
+      ctx.translate(...b);
+      ctx.rotate(Math.atan2(b[1] - a[1], b[0] - a[0]));
+      ctx.fillStyle = highlight ? '#053e33' : '#157758';
+      ctx.beginPath();
+      ctx.moveTo(39, 0);
+      ctx.lineTo(-28, 34);
+      ctx.lineTo(-28, -34);
+      ctx.fill();
+      ctx.restore();
     }
   }
-  async function stop() {
-    stopped = true;
-    result("正在停止…", true);
-    try {
-      await api("/api/workcell/" + activeKind, {method:"POST", body:{action:"stop"}, timeout:15000});
-      result("已发出停止请求，请核对轴状态", true);
-    } catch (e) { result("停止未确认，请使用急停 · " + e.message, true); }
+  if (edit && changed) ctx.setLineDash([26, 18]);
+  (paths.legs || []).forEach((l, i) => {
+    if (i !== index) line(l, false, index >= 0);
+  });
+  if (paths.legs?.[index]) line(paths.legs[index], true, false);
+  ctx.setLineDash([]);
+  for (const [i, [x, y]] of (paths.points || []).entries()) {
+    if (i >= 1 && i <= 4) {
+      circle(x, y, 42, '#fff', '#167451', 11);
+      circle(x, y, 16, '#177855');
+    }
   }
-
-  $("wc-ring").addEventListener("change", paintRing);
-  $("wc-layer").addEventListener("change", paintRing);
-  panel.addEventListener("click", e => {
-    const b = e.target.closest("button");
-    if (!b) return;
-    if (busy) return;
-
-    if (b.dataset.act) execute(b);
-  });
-  halt.addEventListener("click", stop);
-  color.addEventListener("change", () => { setText("wc-preview", "重新解算…"); poll(true); });
-  poll(true);
-  setInterval(poll, 400);
-}
-
-function renderVision(s) {
-  const v = s.vision || {};
-  const mode = v.mode || "material";
-  setText("chip-mode", `模式 ${mode}`);
-  setText("hud-mode", `mode: ${mode}`);
-  document.querySelectorAll("#vision-mode-btns .mode-btn").forEach((b) => {
-    b.classList.toggle("active", b.dataset.mode === mode);
-  });
-
-  const qrTask = s.qr?.task || "";
-  setText("chip-qr", `任务码 ${qrTask || "未读到"}${s.qr?.confirmed ? " ✓" : ""}`);
-
-  const mats = Array.isArray(v.materials) ? v.materials : [];
-  setText("hud-mat", `物料: ${mats.length}`);
-  setText("mat-count", `${mats.length} 件`);
-  setPill($("vision-age-pill"), v.age_s != null ? `${v.age_s}s` : "无数据", v.age_s != null && v.age_s <= 1.0 ? "ok" : "warn");
-
-  if (!mats.length) {
-    $("mat-list").innerHTML = `<div class="sub">当前模式无物料检出</div>`;
-  } else {
-    $("mat-list").innerHTML = mats.map((m) => {
-      const c = COLORS[m.color_id] || { name: m.color_name || "?", hex: "#64748b" };
-      return `<div class="mat-item">
-        <span><i class="swatch" style="background:${c.hex}"></i><b>${esc(c.name)}</b> (#${m.color_id})</span>
-        <span class="mono">(${fmt(m.center_x, 0)}, ${fmt(m.center_y, 0)}) · r=${fmt(m.radius, 0)}</span>
-        <span class="pill ${m.stable ? "ok" : "warn"}">${m.stable ? "已稳" : "晃动"}</span>
-      </div>`;
-    }).join("");
+  if (paths.flyby) {
+    const fly = paths.flyby;
+    ctx.save();
+    ctx.strokeStyle = '#175d9e';
+    ctx.lineWidth = index === 0 || index === 1 ? 17 : 10;
+    ctx.setLineDash([25, 16]);
+    ctx.beginPath();
+    for (const [i, pt] of fly.path.entries()) {
+      if (i) ctx.lineTo(...pt);
+      else ctx.moveTo(...pt);
+    }
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.strokeStyle = '#155db1';
+    ctx.lineWidth = 20;
+    ctx.beginPath();
+    ctx.moveTo(...fly.window[0]);
+    ctx.lineTo(...fly.window[1]);
+    ctx.stroke();
+    const [x, y] = paths.qr_fallback.point;
+    circle(x, y, paths.qr_fallback.radius_mm, '#fff3d4b8', '#b46408', 8);
+    text(x, y + 112, '备用停靠', '#824909', 45);
+    ctx.restore();
   }
-
-  const tt = v.turntable;
-  setText("det-turntable", tt
-    ? `${tt.detected ? (tt.stable ? "已稳" : "已锁") : "未检出"} · 圆心(${tt.center_x_px}, ${tt.center_y_px}) · r=${tt.radius_px}px · arc=${tt.visible_arc_deg}°`
-    : "未在转盘模式或暂无结果");
-
-  const pu = v.pickup;
-  setText("det-pickup", pu
-    ? `[${pu.state}] ready=${pu.ready} · 槽色=${JSON.stringify(pu.slot_colors)} · ${pu.detail}`
-    : "未在抓取区模式或暂无结果");
-
-  const rg = v.rings;
-  setText("det-rings", rg
-    ? `${rg.detected ? (rg.within_tolerance ? "已对准" : "已检出") : "未检出"} · dx=${rg.error_x_mm}mm · dy=${rg.error_y_mm}mm · yaw=${rg.angle_error_deg}°`
-    : "未在圆环/码垛模式或暂无结果");
-
-}
-
-/* ---------------- Arm, Gripper, Tray, HeightModel ---------------- */
-async function armCommand(op, axis, extra = {}) {
-  return api("/api/control/arm", { method: "POST", body: { op, axis, ...extra }, timeout: 8000 });
-}
-
-function buildAxes() {
-  $("axis-grid").innerHTML = AXES.map((ax) => `
-    <article class="card axis-card" data-axis="${ax.id}">
-      <div class="axis-head">
-        <div class="axis-name">${ax.name}<small>${ax.label}</small></div>
-        <div class="btn-row">
-          <span class="pill axis-state">--</span>
-          <span class="pill axis-homed">--</span>
-        </div>
-      </div>
-      <div class="axis-pos mono"><span class="axis-pos-num">--</span><small>${ax.unit}</small></div>
-      <div class="axis-sub">
-        <span>目标 <b class="axis-target">--</b></span>
-        <span>上限 <b class="axis-max">--</b></span>
-        <span>每圈 <b class="axis-mpr">--</b></span>
-        <span>状态 <b class="axis-fault">--</b></span>
-      </div>
-      <div class="axis-actions">
-        <button class="btn ghost sm" data-act="home" type="button">回零</button>
-        <button class="btn ghost sm" data-act="zero" type="button">设零</button>
-        <button class="btn danger sm" data-act="stop" type="button">停止</button>
-      </div>
-      <div class="jog-row">
-        ${[-10, -2, 2, 10].map((d) => `<button class="btn ghost sm" data-act="jog" data-delta="${d}" type="button">${d > 0 ? "+" : ""}${d}</button>`).join("")}
-      </div>
-      <div class="axis-move">
-        <input class="axis-target-input" type="number" step="${ax.step}" placeholder="目标 ${ax.unit}">
-        <input class="axis-speed-input" type="number" min="1" step="5" value="${ax.defSpeed}" title="移动速度 (${ax.unit}/s)" placeholder="速度 ${ax.unit}/s">
-        <input class="axis-accel-input" type="number" min="1" step="10" value="${ax.defAccel}" title="加速度/阻尼 (越小越柔和丝滑)" placeholder="阻尼 ${ax.unit}/s²">
-        <button class="btn primary sm" data-act="move" type="button">移动</button>
-        <button class="btn ghost sm" data-act="set-speed" type="button">写入速度/阻尼</button>
-      </div>
-      ${ax.id === 2 ? `<div class="axis-move">
-        <input class="axis-rotmin-input" type="number" step="1" placeholder="旋转下限 °">
-        <input class="axis-rotmax-input" type="number" step="1" placeholder="旋转上限 °">
-        <button class="btn soft-blue sm" data-act="set-rotlim" type="button">写入 R 限位</button>
-      </div>
-      <div class="axis-move">
-        <input class="axis-rotz-input" type="number" step="0.01" min="0" max="220" placeholder="允许旋转的最低 Z (mm)，默认 75">
-        <button class="btn ghost sm" data-act="set-rotz" type="button">写入旋转高度</button>
-      </div><div id="gate-feedback" class="sub mt8" role="status">等待 F429 回读旋转高度
-      </div>` : ""}
-      <details class="axis-cal">
-        <summary class="summary-toggle">量程与限位校准</summary>
-        <div class="sub mt8">${ax.id === 0 ? "Z 向上寻顶，退开 1.5 mm 后为校准上限。底部为 0。修改行程会同步更新当前坐标，禁止自动测程。" : (ax.id === 2 ? "R旋转轴行程 -180° ~ +360°（支持负角度与整圈旋转，阻尼越小越丝滑）" : "软上限与每圈行程设置（阻尼越小启停越柔和）")}</div>
-        <div class="btn-row wrap mt8">
-          ${ax.id === 1 ? `<button class="btn soft-blue sm" data-act="travel" type="button">自动测程(op=8)</button>` : ""}
-          ${ax.id !== 2 ? `<button class="btn ghost sm" data-act="set-max-cur" type="button">当前设为软上限</button>` : ""}
-        </div>
-        ${ax.id === 2 ? "" : `<div class="axis-cal-row">
-          <input class="axis-max-input" type="number" step="0.1" placeholder="软上限 ${ax.unit}">
-          <button class="btn ghost sm" data-act="set-max" type="button">设上限</button>
-        </div>`}
-        <div class="axis-cal-row">
-          <input class="axis-mpr-input" type="number" step="0.1" placeholder="每圈 ${ax.unit}">
-          <button class="btn ghost sm" data-act="set-mpr" type="button">设每圈</button>
-        </div>
-      </details>
-    </article>`).join("");
-
-  $("axis-grid").addEventListener("click", async (ev) => {
-    const btn = ev.target.closest("button[data-act]");
-    if (!btn) return;
-    const card = btn.closest(".axis-card");
-    const axis = AXES[Number(card.dataset.axis)];
-    const act = btn.dataset.act;
-    try {
-      if (act === "home") {
-        if (!await confirmDialog("轴回零", axis.id === 0 ? "确认上下行程空旷且可急停。新版向上寻顶后下退 1.5 mm，旧版向下回零。继续？" : `确认对 <b>${axis.name}（${axis.label}）</b> 执行回零？`, "回零")) return;
-        await armCommand(1, axis.id);
-        toast(`${axis.name} 轴回零已发送`);
-      } else if (act === "zero") {
-        if (!await confirmDialog("设软零点", axis.id === 0 ? "手动设零会把当前位置记为底部 0 mm。请确认已在底部，且上方有完整行程。" : `把 <b>${axis.name} 轴</b> 当前位置设为 0？`, "设零")) return;
-        await armCommand(5, axis.id);
-        toast(`${axis.name} 轴已设零`);
-      } else if (act === "stop") {
-        await armCommand(3, axis.id);
-        toast(`${axis.name} 轴已停止`);
-      } else if (act === "jog") {
-        const delta = Number(btn.dataset.delta);
-        const spd = num(card.querySelector(".axis-speed-input")?.value);
-        const acc = num(card.querySelector(".axis-accel-input")?.value);
-        const axState = state.lastArm?.[String(axis.id)] || {};
-        const basePos = (axState.moving && num(axState.target) !== null) ? num(axState.target) : num(axState.pos);
-        if (spd !== null && spd > 0 && basePos !== null) {
-          const extra = { target_cmm: Math.round((basePos + delta) * 100), speed: Math.round(spd * 10) };
-          if (acc !== null && acc > 0) extra.accel = Math.round(acc);
-          await armCommand(2, axis.id, extra);
-        } else {
-          await armCommand(6, axis.id, { target_cmm: Math.round(delta * 100) });
-        }
-        toast(`${axis.name} 点动 ${delta > 0 ? "+" : ""}${delta}${axis.unit}`);
-      } else if (act === "set-speed") {
-        const spd = num(card.querySelector(".axis-speed-input")?.value);
-        const acc = num(card.querySelector(".axis-accel-input")?.value);
-        if (spd === null || spd <= 0) return toast("速度需大于 0", false);
-        if (acc !== null && acc <= 0) return toast("阻尼/加速度需大于 0", false);
-        await api("/api/control/arm_speed", {
-          method: "POST",
-          body: { axis: axis.id, speed_mm_s: spd, ...(acc !== null ? { accel_mm_s2: acc } : {}) },
-        });
-        toast(`${axis.name} 已写入 速度=${spd} ${acc !== null ? `阻尼=${acc}` : ""}`);
-      } else if (act === "move") {
-        const val = num(card.querySelector(".axis-target-input").value);
-        if (val === null) return toast("请输入目标位置", false);
-        const spd = num(card.querySelector(".axis-speed-input")?.value);
-        const acc = num(card.querySelector(".axis-accel-input")?.value);
-        const extra = { target_cmm: Math.round(val * 100) };
-        if (spd !== null && spd > 0) extra.speed = Math.round(spd * 10);
-        if (acc !== null && acc > 0) extra.accel = Math.round(acc);
-        await armCommand(2, axis.id, extra);
-        toast(`${axis.name} 移动到 ${val}${axis.unit}`);
-      } else if (act === "travel" && axis.id === 1) {
-        if (!await confirmDialog("X轴自动测程", "确认 X 轴无障碍且已回零，开始碰撞测程？", "开始")) return;
-        await armCommand(8, axis.id);
-        toast("X 轴自动测程已启动");
-      } else if (act === "set-max-cur") {
-        const curPos = num(state.lastArm?.[String(axis.id)]?.pos);
-        if (curPos === null || curPos < 1 || curPos > 500) return toast("当前位置需在 1 ~ 500 之间", false);
-        await armCommand(13, axis.id, { target_cmm: Math.round(curPos * 100) });
-        toast(`${axis.name} 软上限设为 ${fmt(curPos, 2)}`);
-      } else if (act === "set-max") {
-        const val = num(card.querySelector(".axis-max-input").value);
-        if (val === null || val < 1 || val > 500) return toast("软上限需在 1 ~ 500", false);
-        await armCommand(13, axis.id, { target_cmm: Math.round(val * 100) });
-        toast(`${axis.name} 软上限设为 ${val}`);
-      } else if (act === "set-rotlim") {
-        const lo = num(card.querySelector(".axis-rotmin-input").value);
-        const hi = num(card.querySelector(".axis-rotmax-input").value);
-        if (lo === null && hi === null) return toast("请至少填一个角度", false);
-        if (lo !== null && hi !== null && lo >= hi) return toast("下限必须小于上限", false);
-        const body = {};
-        if (lo !== null) body.min_deg = lo;
-        if (hi !== null) body.max_deg = hi;
-        const r = await api("/api/control/rotate_limit", { method: "POST", body, timeout: 8000 });
-        toast(`R 轴限位已写入：${r.min_deg ?? "-"}° ~ ${r.max_deg ?? "-"}°`);
-      } else if (act === "set-rotz") {
-        const z = num(card.querySelector(".axis-rotz-input").value);
-        if (z === null || z < 0 || z > 220) return toast("旋转高度需在 0~220mm", false);
-        const r = await api("/api/control/rotate_limit", { method: "POST", body: { min_z_mm: z }, timeout: 8000 });
-        card.querySelector(".axis-rotz-input").value = r.rotate_min_z_mm;
-        renderGateFeedback(r.rotate_min_z_mm, null);
-        try {
-          updateDockPanels(await api("/api/workcell/poses"));
-          dockMessage("最低旋转高度已更新为 " + r.rotate_min_z_mm + " mm，未保存的位姿输入已保留。");
-        } catch (refreshError) {
-          dockMessage("高度已写入，位姿区间刷新失败。请重新读取。 " + refreshError.message, true);
-        }
-        toast("R 轴最低旋转高度已保存并下发 " + r.rotate_min_z_mm + " mm");
-      } else if (act === "set-mpr") {
-        const val = num(card.querySelector(".axis-mpr-input").value);
-        if (val === null || val < 5 || val > 500) return toast("每圈需在 5 ~ 500", false);
-        await armCommand(12, axis.id, { target_cmm: Math.round(val * 100) });
-        toast(`${axis.name} 每圈设为 ${val}`);
-      }
-      refreshOnce();
-    } catch (e) { toast(e.message, false); }
-  });
-}
-
-function bindGripperAndWorkcell() {
-  $("btn-autohome-start").addEventListener("click", async () => {
-    if (!await confirmDialog("全轴自动回零", "确认上下行程空旷且可急停。先恢复 Z 上限，X/Z 同步回零，最后处理 R。新版向上寻顶后下退 1.5 mm，旧版向下回零。", "开始回零")) return;
-    try {
-      await api("/api/control/arm_auto_home", { method: "POST", body: { action: "start", force_all: true } });
-      toast("已启动全轴回零");
-      refreshOnce();
-    } catch (e) { toast(e.message, false); }
-  });
-  $("btn-xzr-fill").addEventListener("click", () => {
-    const a = state.lastArm || {};
-    if (a["1"]?.pos != null) $("xzr-x").value = Number(a["1"].pos).toFixed(1);
-    if (a["0"]?.pos != null) $("xzr-z").value = Number(a["0"].pos).toFixed(1);
-    if (a["2"]?.pos != null) $("xzr-r").value = Number(a["2"].pos).toFixed(1);
-    toast("已填入当前三轴坐标");
-  });
-  $("btn-xzr-move").addEventListener("click", async () => {
-    const body = {};
-    const vx = num($("xzr-x").value);
-    const vz = num($("xzr-z").value);
-    const vr = num($("xzr-r").value);
-    if (vx !== null) body.x = vx;
-    if (vz !== null) body.z = vz;
-    if (vr !== null) body.r = vr;
-    if (Object.keys(body).length === 0) return toast("请至少填写 X、Z、R 中的一个目标值", false);
-    const readAxisTune = (axId, keySpd, keyAcc) => {
-      const card = document.querySelector(`.axis-card[data-axis="${axId}"]`);
-      const spd = num(card?.querySelector(".axis-speed-input")?.value);
-      const acc = num(card?.querySelector(".axis-accel-input")?.value);
-      if (spd !== null && spd > 0) body[keySpd] = spd;
-      if (acc !== null && acc > 0) body[keyAcc] = acc;
-    };
-    readAxisTune(0, "z_speed", "z_accel");
-    readAxisTune(1, "x_speed", "x_accel");
-    readAxisTune(2, "r_speed", "r_accel");
-    try {
-      await api("/api/control/arm_move_xzr", { method: "POST", body, timeout: 10000 });
-      toast("已下发三轴联动移动");
-      refreshOnce();
-    } catch (e) { toast(e.message, false); }
-  });
-  $("btn-autohome-stop").addEventListener("click", async () => {
-    try {
-      await api("/api/control/arm_auto_home", { method: "POST", body: { action: "stop" } });
-      toast("已中止自动回零");
-      refreshOnce();
-    } catch (e) { toast(e.message, false); }
-  });
-  $("autohome-enabled").addEventListener("change", async () => {
-    try {
-      await api("/api/control/arm_auto_home", {
-        method: "POST",
-        body: { action: "config", enabled: $("autohome-enabled").checked },
-      });
-      toast($("autohome-enabled").checked ? "已开启开机自动回零" : "已关闭开机自动回零");
-    } catch (e) { toast(e.message, false); }
-  });
-
-  $("btn-grip-move").addEventListener("click", async () => {
-    const position = num($("grip-pos").value);
-    const speed = num($("grip-speed").value) ?? 400;
-    if (position === null) return toast("请输入有效夹爪刻度", false);
-    try {
-      await api("/api/control/gripper", { method: "POST", body: { position, speed } });
-      toast(`夹爪移动到 ${position}`);
-    } catch (e) { toast(e.message, false); }
-  });
-  $("btn-grip-save-speed").addEventListener("click", async () => {
-    const raw = num($("grip-speed").value);
-    if (raw === null) return toast("请输入有效夹爪速度 (0-4095)", false);
-    const speed = Math.max(0, Math.min(4095, Math.round(raw)));
-    $("grip-speed").value = speed;
-    try {
-      await api("/api/control/gripper_cal", { method: "POST", body: { action: "set_speed", speed } });
-      toast(`已写入夹爪速度 ${speed}`);
-      refreshOnce();
-    } catch (e) { toast(e.message, false); }
-  });
-
-  document.querySelectorAll("button[data-grip-apply]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      try {
-        await api("/api/control/gripper_cal", {
-          method: "POST",
-          body: { action: "apply", point: btn.dataset.gripApply, speed: num($("grip-speed").value) ?? 400 },
-        });
-        toast(`夹爪执行 ${btn.dataset.gripApply}`);
-      } catch (e) { toast(e.message, false); }
+  const field = edit && draft ? draft : route.layout;
+  text(1200, 1950, '暂存区');
+  text(field?.qr?.center_x_mm ?? 1200, 226, '扫码区');
+  text(442, 1321, '加工区', '#374e5c', 47);
+  text(1947, (field?.turntable?.center_y_mm ?? 1200) + 119, '转盘');
+  if (m.pose_valid) {
+    ctx.save();
+    ctx.translate(m.x_mm, m.y_mm);
+    ctx.rotate(m.yaw_rad);
+    box(-145, -140, 290, 280, '#1d4262bd', '#103f68', 8);
+    ctx.beginPath();
+    ctx.moveTo(115, 0);
+    ctx.lineTo(-40, 73);
+    ctx.lineTo(-40, -73);
+    ctx.fillStyle = '#fff';
+    ctx.fill();
+    ctx.restore();
+  }
+  if (edit && draft) {
+    const tt = draft.turntable;
+    circle(tt.center_x_mm, tt.center_y_mm, tt.diameter_mm / 2, '#f4dcb2', '#b3773c', 6);
+    box(draft.qr.center_x_mm - 150, 0, 300, 25, '#233e47');
+    draft.obstacles.forEach((o, j) => {
+      const c = j === selected ? '#bb4025' : o.enabled ? '#99573a' : '#a4b0ad';
+      ctx.setLineDash(o.enabled ? [] : [16, 10]);
+      if (o.shape === 'rect')
+        box(o.x_mm - o.width_mm / 2, o.y_mm - o.height_mm / 2, o.width_mm, o.height_mm, c + '60', c, 8);
+      else circle(o.x_mm, o.y_mm, o.diameter_mm / 2, c + '60', c, 8);
+      text(o.x_mm, o.y_mm, String(j + 1), c, 46);
     });
-  });
-
-  $("btn-grip-cal-enter").addEventListener("click", async () => {
-    try { await api("/api/control/gripper_cal", { method: "POST", body: { action: "enter" } }); toast("夹爪已卸力进入标定"); }
-    catch (e) { toast(e.message, false); }
-  });
-  $("btn-grip-cal-mid").addEventListener("click", async () => {
-    if (!await confirmDialog("舵机置中(2048)", "请先将夹爪手工掰至半开，再点击置中清除跨零偏置。", "置中")) return;
-    try { await api("/api/control/gripper_cal", { method: "POST", body: { action: "set_midpoint" } }); toast("舵机零点已置中为 2048"); }
-    catch (e) { toast(e.message, false); }
-  });
-  document.querySelectorAll("button[data-grip-cap]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      try {
-        await api("/api/control/gripper_cal", { method: "POST", body: { action: "capture", point: btn.dataset.gripCap } });
-        toast(`已记录标定点: ${btn.dataset.gripCap}`);
-        refreshOnce();
-      } catch (e) { toast(e.message, false); }
-    });
-  });
-  $("btn-grip-cal-exit").addEventListener("click", async () => {
-    try { await api("/api/control/gripper_cal", { method: "POST", body: { action: "exit" } }); toast("夹爪已锁力退出标定"); }
-    catch (e) { toast(e.message, false); }
-  });
-  $("btn-grip-cal-clear").addEventListener("click", async () => {
-    if (!await confirmDialog("清空夹爪标定", "确认清空已保存的闭合/中位/张开三点记录？", "清空")) return;
-    try { await api("/api/control/gripper_cal", { method: "POST", body: { action: "clear" } }); toast("已清空夹爪标定"); }
-    catch (e) { toast(e.message, false); }
-  });
-
-  bindTray();
-
-  $("btn-wc-reload").addEventListener("click", () => loadWorkcellPoses(true));
-  $("btn-wc-save").addEventListener("click", saveWorkcellPoses);
-  ["hm-floor", "hm-grip", "hm-mat-h", "hm-stack-clr", "hm-table-h", "hm-tray-h", "hm-safe-z"].forEach((id) => {
-    $(id).addEventListener("input", updateHeightPreview);
-  });
+  }
+  ctx.restore();
+}
+function course() {
+  const rows = route.legs || [];
+  put('total', rows.length ? fix(rows.reduce((a, b) => a + b.seconds, 0)) + ' s' : '—');
+  const fly = route.flyby;
+  $('flySwitch').setAttribute('aria-pressed', String(!!route.flyby_qr));
+  put('flySwitch', route.flyby_qr ? '飞越扫码 · 开' : '飞越扫码 · 关');
+  put('flyTime', fly ? fix(rows.slice(2).reduce((a, b) => a + b.seconds, fly.seconds), 2) + ' s' : '停靠扫码');
+  put('flyNote', fly ? '蓝线为飞越首段，低速窗口 ' + fix(fly.window_s, 2) + ' s。橙圈为备用停靠点。扫码姿态不符时自动停靠。' : route.qr_fallback?.reason || '使用停靠路线');
+  $('legs').replaceChildren(
+    ...rows.map((row, i) => {
+      const button = document.createElement('button');
+      button.innerHTML = `<span class="index">0${i + 1}</span><span>${stages[row.stage] || '未知'}<small>净空 ${fix(row.gap_mm)} mm</small></span><em>${fix(row.seconds)} s</em>`;
+      button.onclick = () => {
+        leg = leg === i ? -1 : i;
+        lastDraw = '';
+        render();
+      };
+      return button;
+    }),
+  );
+  lastDraw = '';
+}
+async function loadRoute(reset = false) {
+  if (loadingRoute) return;
+  loadingRoute = true;
+  try {
+    const result = await api('route');
+    route = result.route;
+    leg = -1;
+    if (!changed || reset) loadDraft();
+    else if (editVersion !== route.route_revision) clearDraftPreview('路线已变化，请撤销编辑后重试。');
+    if (result.message) message(result.message, true);
+    course();
+    render();
+  } catch (e) {
+    message(e.message, true);
+  } finally {
+    loadingRoute = false;
+  }
+}
+function taskCode(q, m) {
+  if (m.run_id == null || m.run_id < lastRun) return;
+  if (m.run_id !== lastRun) {
+    lastRun = m.run_id;
+    lastQR = '';
+    lastQrRevision = -1;
+    $('digits').innerHTML = '<span>等待扫码</span>';
+    $('batches').replaceChildren();
+    $('big-code').replaceChildren();
+    $('big-batches').replaceChildren();
+    $('full').close();
+  }
+  if (!q || q.run_id !== m.run_id || !q.confirmed || q.revision <= lastQrRevision || (q.manual && m.running))
+    return;
+  if (!/^[1-6]{3}\+[1-3]{3}\+[1-6]{3}\+[1-3]{3}$/.test(q.text)) return;
+  const [a, b, c, d] = q.text.split('+');
+  const sorted = (x) => [...x].sort().join('');
+  if (new Set(a).size !== 3 || sorted(a) !== sorted(c) || sorted(b) !== '123' || sorted(d) !== '123') return;
+  lastQR = q.text;
+  lastQrRevision = q.revision;
+  let html = '',
+    cards = '';
+  for (const [i, [codes, rings]] of [
+    [a, b],
+    [c, d],
+  ].entries()) {
+    const storage = [...codes].map((x) => b[a.indexOf(x)]).join(' ');
+    const group = (part) => [...part].map((ch, j) => `<b class="c${codes[j]}">${ch}</b>`).join('');
+    html += `<div class="big-row">${group(codes)}+${group(rings)}${i ? '' : '+'}</div>`;
+    cards += `<div class="batch"><b>第 ${i + 1} 批　${[...codes].map((x) => colors[x]).join(' ')}</b>加工　${[...rings].join(' ')}<br>${i ? '码垛' : '暂存'}　${storage}</div>`;
+  }
+  for (const id of ['digits', 'big-code']) $(id).innerHTML = html;
+  for (const id of ['batches', 'big-batches']) $(id).innerHTML = cards;
 }
 
-function updateHeightPreview() {
-  const floor = num($("hm-floor").value) ?? 0;
-  const grip = num($("hm-grip").value) ?? 22;
-  const matH = num($("hm-mat-h").value) ?? 76;
-  const clr = num($("hm-stack-clr").value) ?? 2;
-  const tblH = num($("hm-table-h").value) ?? 90;
-  setText("hm-preview",
-    `推算Z(mm)：转盘 ${(floor + tblH + grip).toFixed(1)} · 环首层 ${(floor + grip).toFixed(1)} · 码垛 ${(floor + grip + matH + clr).toFixed(1)} · 托盘使用独立示教 Z`);
+function diagnostics() {
+  const s = data.state || {},
+    d = data.diag || {},
+    fmt = (x, k = 1, div = 1) => fix(x / div, k);
+  const hz = (x) => fmt(x) + ' Hz';
+  put('state', JSON.stringify(s, null, 2));
+  put('diagRaw', JSON.stringify(d, null, 2));
+  put('epoch', '代次 ' + (s.ops_epoch_id ?? '—'));
+  list('opsData', [
+    ['OPS 序号 / 时龄', `${s.ops_seq ?? '—'} / ${s.ops_age_ms ?? '—'} ms`],
+    ['X / Y · mm', fmt(s.ekf_x_cmm, 2, 100) + ' / ' + fmt(s.ekf_y_cmm, 2, 100)],
+    ['航向', fmt(s.ekf_yaw_mdeg, 3, 1000) + '°'],
+    ['双轴倍率', fmt(s.scale_x_x10000, 4, 10000) + ' / ' + fmt(s.scale_y_x10000, 4, 10000)],
+    ['零偏 53 / 52', `${d.ops_b53_mdps ?? '—'} / ${d.ops_b52_mdps ?? '—'} mdps`],
+    ['Z / X 上限', fmt(d.z_max_cmm, 2, 100) + ' / ' + fmt(d.x_max_cmm, 2, 100) + ' mm'],
+    ['旋转门槛', fmt(d.r_safe_z_cmm, 2, 100) + ' mm'],
+  ]);
+  list('faults', [
+    ['安全故障', s.safety_fault_code],
+    ['四轮在线 / 故障掩码', s.wheel_fault_mask?.toString(16)],
+    ['转速 FL FR RR RL', ['fl', 'fr', 'rr', 'rl'].map((k) => fmt(s[k + '_rpm_x10'], 1, 10)).join(' / ')],
+    ['Z / X / R 故障', axes.map((k) => s[k + '_fault'] ?? '—').join(' / ')],
+    ['夹爪 / 托盘标志', `${s.grip_flags ?? '—'} / ${s.tray_flags ?? '—'}`],
+    ['轨迹 / 错误', `${s.traj_state ?? '—'} / ${s.traj_err ?? '—'}`],
+    ['CBF 边距', fmt(s.cbf_min_h_cmm, 2, 100) + ' mm'],
+    ['通信', info.link_error || '待机'],
+  ]);
+  list(
+    'cameraData',
+    Object.values(info.cameras || {}).flatMap((c) => [
+      [c.name === 'main' ? '主相机' : '扫码相机', c.error || (c.paused ? '已暂停' : hz(c.hz))],
+      ['缓冲 / 订阅 / 编码', `${c.buffers} / ${c.viewers} / ${c.encoded}`],
+      ['档位 / 时标', `${c.mode} / ${c.source}`],
+      ['曝光 / 白平衡', `${c.exposure_locked ? '锁定' : '未锁'} / ${c.wb_locked ? '锁定' : '未锁'}`],
+    ]),
+  );
 }
-
-const DOCK_NAMES = {
-  travel: "跑图位", qr_view: "扫码位", turntable_view: "转盘观测位", place_view: "放置观测位",
+function render() {
+  const m = data.mission || {},
+    s = data.state || {},
+    d = data.diag || {};
+  const online = !!(data.connected && data.mission && performance.now() - stateTime < 1600);
+  const uart = !!(s.received_ns && data.now_ns - s.received_ns < 200000000);
+  put('net', !online ? '连接中断' : uart ? '已连接' : '等待底盘');
+  $('net').classList.toggle('online', online && uart);
+  put('run', '第 ' + (m.run_id ?? 0) + ' 局');
+  put('phase', m.phase);
+  put('activity', busy ? '正在执行操作…' : online ? m.detail : '等待比赛节点连接');
+  if (wasRunning && !m.running) setTimeout(loadRuns, 350);
+  wasRunning = !!m.running;
+  const blocked = busy || !online || m.running;
+  all('button[data-op],button[data-zone],#speed').forEach((n) => (n.disabled = !!blocked));
+  if (changed) {
+    all('button[data-zone],#speed').forEach(n => (n.disabled = true));
+    if ((draftPending || draftRoute || (draftActive && !draftTimer)) &&
+        (!online || m.running || m.route_revision !== editVersion)) {
+      clearDraftPreview('草稿未保存 · 状态已变化，请重新编辑。');
+      drawMap(true);
+    }
+  }
+  $('applyRelease').disabled = !!blocked || !suggestion;
+  $('flySwitch').disabled = !!blocked || changed || !route.route_revision;
+  $('start').disabled = !!(
+    blocked ||
+    changed ||
+    switching ||
+    !uart ||
+    !route.route_revision ||
+    route.route_revision !== m.route_revision ||
+    Math.abs(m.speed_scale * 100 - num('speed')) > 0.01
+  );
+  all('[data-zone]').forEach((n) => n.setAttribute('aria-pressed', String(m.zone) === n.dataset.zone));
+  if (!switching && document.activeElement !== $('speed') && m.speed_scale)
+    set('speed', Math.round(m.speed_scale * 100));
+  put('speed-out', `速度 ${val('speed')}%`);
+  const seconds = Math.max(0, m.elapsed_s || 0);
+  const tenth = Math.floor(seconds * 10);
+  put(
+    'elapsed',
+    String(Math.floor(tenth / 600)).padStart(2, '0') + ':' + ((tenth % 600) / 10).toFixed(1).padStart(4, '0'),
+  );
+  set('clock', seconds);
+  put('px', m.pose_valid ? fix(m.x_mm) : '—');
+  put('py', m.pose_valid ? fix(m.y_mm) : '—');
+  put('pyaw', m.pose_valid ? fix((m.yaw_rad * 180) / Math.PI) : '—');
+  taskCode(data.qr, m);
+  const p = data.progress && data.progress.run_id === m.run_id ? data.progress : {};
+  put('operation', p.operation || '等待抓取');
+  put('count', `${p.completed || 0} / 24`);
+  set('progress', p.completed || 0);
+  if (view === 'race') {
+    const drawKey = [
+      m.pose_valid,
+      m.zone,
+      fix(m.x_mm),
+      fix(m.y_mm),
+      fix(m.yaw_rad, 3),
+      leg,
+      m.stage,
+      m.running,
+    ].join('/');
+    if (drawKey !== lastDraw) {
+      drawMap();
+      all('#legs button').forEach((b, i) =>
+        b.classList.toggle(
+          'chosen',
+          leg === i || (leg < 0 && m.running && route.legs?.[i]?.stage === m.stage),
+        ),
+      );
+      lastDraw = drawKey;
+    }
+  }
+  if (view === 'field' && !lastDraw) {
+    drawMap(true);
+    lastDraw = 'field';
+  }
+  if (view === 'arm') {
+    put('takeupRead', uart && Number.isFinite(d.x_backlash_cmm) ?
+      'R ' + fix(d.r_backlash_cdeg / 100, 2) + '° · X ' + fix(d.x_backlash_cmm / 100, 2) + ' mm' : '等待回读');
+    put('safeRead', '回读 ' + (uart ? fix(d.r_safe_z_cmm / 100, 2) : '—') + ' mm');
+    for (const k of axes)
+      put(
+        'live-' + k,
+        k.toUpperCase() + ' ' + (uart ? fix(s[k === 'r' ? 'r_cdeg' : k + '_cmm'] / 100, 2) : '—'),
+      );
+    put(
+      'axis-status',
+      !uart ? '无反馈' : axes.every((k) => (s[k + '_stat'] & 191) === 18) ? '已回零并停稳' : '检查轴状态',
+    );
+    put('grip-read', uart ? String(s.grip_pos) + (s.grip_flags & 32 ? ' · 已夹稳' : '') : '—');
+    put('tray-read', uart ? String(s.tray_pos) : '—');
+  }
+  if (performance.now() > nextDiag) {
+    nextDiag = performance.now() + 250;
+    if (view === 'diag') diagnostics();
+    if (view === 'vision') {
+      const c = info.cameras?.[stream];
+      put('resolution', c ? '1920 × 1080' : '按需推流');
+      put(
+        'stream-info',
+        c
+          ? c.error || `${fix(c.hz)} fps　·　${c.source}　·　${c.exposure_locked ? '锁曝' : '曝光未锁定'}`
+          : '关闭预览后停止编码',
+      );
+      list('observations', [
+        ['三环', data.rings?.detail],
+        ['物料', data.materials?.color_id.map((v) => colors[v]).join(' ')],
+        ['转盘', data.turntable?.status],
+        ['半径', fix(data.turntable?.radius_px, 2) + ' px'],
+      ]);
+    }
+  }
+}
+function payload(op, key) {
+  const teach = key.endsWith('!'),
+    k = teach ? key.slice(0, -1) : key,
+    view = val('view');
+  const slot = num('trialSlot'),
+    stage = val('dock'),
+    ring = num('ring'),
+    color = num('trialColor');
+  const xy = (prefix) => ({ x: num(prefix + 'X'), r: num(prefix + 'R') });
+  const dimensions = () => Object.fromEntries(['cols', 'rows', 'step'].map((v) => [v, num(v)]));
+  switch (op) {
+    case 'home':
+      return { mechanical_zero: true };
+    case 'move':
+      return { axis: k, value: num('move-' + k) };
+    case 'clear_fault':
+      return { axis: k };
+    case 'work_z':
+      return { key: k, value: teach ? null : num(k) };
+    case 'teach':
+    case 'goto':
+      return { view };
+    case 'view': {
+      const pose = { ...xy('pose'), z: num('poseZ') };
+      if (view === 'place_view') pose.stack_z = val('stackZ') === '' ? null : num('stackZ');
+      return { view, pose };
+    }
+    case 'limits': {
+      const rows = {};
+      for (const a of axes) rows[a] = Object.fromEntries(limits.map((v) => [v, num(a + '-' + v)]));
+      rows.z.safe = num('safe');
+      return { limits: rows };
+    }
+    case 'rotate':
+      return { z: num('safe') };
+    case 'torque':
+      return { enable: Number(k) };
+    case 'servo_midpoint':
+      return { kind: k || 'grip' };
+    case 'grip':
+      return { mode: k === 'closed' ? 'close' : k };
+    case 'grip_cal':
+      return { point: k, value: teach ? null : num('grip' + k) };
+    case 'tray':
+      return { slot: Number(k) };
+    case 'tray_cal':
+      return { slot: Number(k), value: teach ? null : num('tray' + k) };
+    case 'servo_tick':
+      return { kind: k, value: num(k + 'Target') };
+    case 'servo_speeds':
+      return { kind: k, speed: num(k + 'Speed') };
+    case 'flyby_qr':
+      return { route_revision: route.route_revision, enabled: !route.flyby_qr };
+    case 'backlash':
+      return { r_backlash_deg: num('rBack'), x_backlash_mm: num('xBack'), unidirectional_approach: val('positive') === '1' };
+    case 'measure_backlash':
+      return { unidirectional_approach: val('positive') === '1' };
+    case 'apply_release':
+      if (!suggestion) throw new Error('请先完成回拍');
+      return { token: suggestion.token };
+    case 'ops_scale':
+      return { scale_x: num('scale_x'), scale_y: num('scale_y'), mount_deg: num('mount_deg') };
+    case 'field':
+      if (editVersion !== route.route_revision) throw new Error('路线已经更新，请重新载入场地后再编辑');
+      return { layout: copy(geometry()), route_revision: route.route_revision };
+    case 'trim':
+      return { ring: num('bindRing'), ...xy('trim') };
+    case 'bind_ring':
+      return { ring: num('bindRing') };
+    case 'table_trim':
+      return xy('table');
+    case 'single_drop':
+      return { color: num('dropColor'), ...xy('release') };
+    case 'extrinsic':
+      return { stage };
+    case 'test_grab':
+    case 'measure_release':
+    case 'test_place':
+      return { slot, stage, ring, color };
+    case 'calibrate_three_ring_drop':
+      return { slot, color };
+    case 'test_pick':
+      return { color: num('pickColor'), slot: num('pickSlot') };
+    case 'calibrate_table':
+      return { pitch_mm: num('pitch_mm') };
+    case 'lens_capture':
+    case 'lens_level':
+      return dimensions();
+    case 'calib_six':
+    case 'calib_auto':
+    case 'calib_rect':
+      return { rect: ['rx', 'ry', 'rw', 'rh'].map(num), color: num('labColor') };
+    case 'exposure':
+      return { camera: k === 'qr' ? 'qr' : 'main', mode: k };
+    case 'ops_zero':
+    case 'ops_bias':
+    case 'rls_reset':
+    case 'reset':
+    case 'fold':
+    case 'tray_pose':
+    case 'lens_clear':
+    case 'lens_solve':
+    case 'scan_rings':
+    case 'rings':
+    case 'fix':
+    case 'fix_clear':
+    case 'solve_ext':
+    case 'stack_reference':
+    case 'prepare':
+    case 'preflight':
+    case 'qr_scan':
+      return {};
+    default:
+      throw new Error('未绑定操作');
+  }
+}
+const warnings = {
+  start: '核对启停区、车头方向、工作空间和托盘空载状态。体检通过后将自动清零 OPS 并立即行驶。',
+  home: '确认已对准 R 机械零位，夹爪空载，三轴全行程无遮挡。将按 Z、X、R 顺序回零，并自动折叠、张开夹爪和归位托盘。',
+  reset: '确认故障原因已排除，车辆已停稳。复机后请重新检查机械臂和电机反馈。',
+  limits: '按页面输入更新三轴软限位、速度和旋转门槛，请核对机械行程。',
+  rotate: '更新旋转安全高度。请确认该高度能让机械臂避开托盘和物料。',
+  ops_zero: '确认车辆静止。清零后原有预览保留，场地坐标需重新绑定。',
+  backlash: '将补偿参数写入下位机并核对诊断回读。请先停稳并清空夹爪。',
+  measure_backlash: '即将往返移动 R ±4°、X ±4 mm。请确认三环全部可见，夹爪张开且运动范围安全。',
+  measure_release: '将从托盘取料，试放后回到观测位拍照。必要时底盘会微动，请清空动作区域。',
+  apply_release: '将使用最近一次回拍的建议更新对应环号的微调值。',
+  ops_scale: '写入倍率和安装角。请复核已有外参。',
+  ops_bias: '请保持静止，等待惯性测量完成。',
+  rls_reset: '清除底盘学习量，请确认车辆静止。',
+  single_drop: '请确认物料已夹稳。机械臂将下探至一层 Z，释放物料，再升降测量视差。',
+  extrinsic: '确认车辆处在所选工位的名义停靠点，台面为空，周围留有直移和转向余量。将自动移车、旋转和伸臂。',
+  test_grab: '核对停靠点、环号与空槽。将伸臂抓取物料，必要时底盘会微动。',
+  test_place: '核对停靠点、环号与槽内物料。将从托盘取料放到目标环，必要时底盘会微动。',
+  test_pick: '确认空爪和指定槽空置，按选定颜色从转盘试抓并送入托盘。',
+  calibrate_three_ring_drop: '确认指定槽内有单颗物料。机械臂将连续完成六次落点采集与回收。',
+  scan_rings: '将进行五个观测姿态的自动升降、摆动和伸缩。请确认手臂与三环区域净空。',
+  lens_solve: '更新当前光学标定。后续需复核手眼和相机外参。',
+  lens_level: '请确认机械臂处于三环观测位。更新后需复核手眼标定。',
+  servo_midpoint: '将把当前舵机物理位置写入为 2048 硬件中位（写入舵机 EEPROM）。请先卸扭矩并手动把夹爪/托盘摆到行程中间位置；设完后请重新点击「取回读」标定闭合、中位和全开刻度。',
 };
-const DOCK_AXES = {z: "Z / mm", x: "X / mm", r: "R / °", stack_z: "码垛观测 Z / mm"};
-
-function dockMessage(message, error = false) {
-  $("dock-message").textContent = message;
-  $("dock-message").dataset.error = error ? "yes" : "no";
-}
-
-function bindDockPanels() {
-  const grid = $("dock-grid");
-  for (const [name, label] of Object.entries(DOCK_NAMES)) {
-    const panel = document.createElement("div");
-    panel.className = "dock-panel";
-    panel.id = "dock-" + name;
-    panel.dataset.name = name;
-    const makeButton = (task, text, style, stack = false) =>
-      '<button class="btn sm ' + style + '" type="button" data-task="' + task +
-      '" data-stack="' + stack + '">' + text + '</button>';
-    const row = (k) => {
-      const id = panel.id + "-" + k;
-      const nudge = (d, symbol) => '<button class="btn ghost sm" type="button" data-delta="' + d +
-        '" aria-label="' + label + ' ' + DOCK_AXES[k] + ' ' + symbol + '0.5">' + symbol + '0.5</button>';
-      return '<div class="dock-row"><label for="' + id + '">' + DOCK_AXES[k] + '</label>' +
-        nudge(-0.5, "−") + '<input type="number" step="0.01" inputmode="decimal" id="' + id +
-        '" data-coordinate="' + k + '" placeholder="' + (k === "stack_z" ? "沿用 Z" : "") + '">' +
-        nudge(0.5, "+") + '</div>';
+const motion = new Set([
+  'move',
+  'fold',
+  'prepare',
+  'servo_tick',
+  'grip',
+  'tray',
+  'torque',
+  'goto',
+  'calibrate_table',
+  'stack_reference',
+  'clear_fault',
+]);
+function confirmAction(op, label, body) {
+  if (!warnings[op] && !motion.has(op)) return Promise.resolve(true);
+  put('ask-title', label);
+  let notice = warnings[op] || '请确认手臂、夹爪及托盘的动作范围内无人且无遮挡。';
+  if (op === 'start') notice = `启停区 0${body.zone}　速度 ${Math.round(body.speed_scale * 100)}%　` + notice;
+  else if (op === 'rotate') notice += '　Z ≥ ' + body.z + ' mm';
+  else if (op === 'move') notice += `　${body.axis.toUpperCase()} → ${body.value}`;
+  else if (body.stage) notice += '　' + stages[body.stage];
+  put('ask-text', notice);
+  return new Promise((resolve) => {
+    const dialog = $('ask');
+    dialog.returnValue = '';
+    dialog.oncancel = () => resolve(false);
+    dialog.onclose = () => resolve(dialog.returnValue === 'yes');
+    $('no').onclick = () => {
+      resolve(false);
+      dialog.close('no');
     };
-    const stack = name === "place_view";
-    panel.innerHTML = '<header><strong>' + label + '</strong><span class="dock-state"></span></header>' +
-      ["z","x","r"].map(row).join("") +
-      (stack ? row("stack_z") + '<div class="dock-actions">' +
-        makeButton("teach", "示教码垛 Z/X/R", "soft-blue", true) +
-        makeButton("go", "前往码垛观测", "soft-blue", true) + '</div>' : '') +
-      '<footer class="dock-actions">' + makeButton("save", "保存", "ghost") +
-      makeButton("teach", "示教当前位", "soft-blue") + makeButton("go", "一键前往", "primary") + '</footer>';
-    grid.append(panel);
-  }
-  grid.addEventListener("input", (event) => {
-    const panel = event.target.closest(".dock-panel");
-    panel.dataset.dirty = "yes";
-    panel.querySelector(".dock-state").textContent = "待保存";
-  });
-  grid.addEventListener("click", async (event) => {
-    const button = event.target.closest("button");
-    if (!button || state.dockBusy || !state.dockLimits) return;
-    const panel = button.closest(".dock-panel");
-    const name = panel.dataset.name;
-    const label = DOCK_NAMES[name];
-    if (button.dataset.delta) {
-      const input = button.parentElement.querySelector("input");
-      const base = input.value || (input.dataset.coordinate === "stack_z" ? $(panel.id + "-z").value : "");
-      if (!base || input.validity.badInput) return dockMessage("请先输入有效坐标", true);
-      input.value = (Number(base) + Number(button.dataset.delta)).toFixed(2);
-      input.dispatchEvent(new Event("input", {bubbles:true}));
-      return;
-    }
-    const action = button.dataset.task;
-    const use_stack_z = button.dataset.stack === "true";
-    const body = {action, pose:name, use_stack_z};
-    if (action === "save") {
-      body.values = {};
-      for (const input of panel.querySelectorAll("input")) {
-        const k = input.dataset.coordinate;
-        if (k === "stack_z" && input.value === "" && !input.validity.badInput) {
-          body.values[k] = null;
-          continue;
-        }
-        if (!input.checkValidity() || !Number.isFinite(input.valueAsNumber)) {
-          input.focus();
-          dockMessage(label + " · 请按校准限位填写 " + DOCK_AXES[k], true);
-          return;
-        }
-        body.values[k] = input.valueAsNumber;
-      }
-    } else if (panel.dataset.dirty === "yes") {
-      dockMessage("本位姿有未保存的修改，请先保存或重新读取。", true);
-      return;
-    } else if ((action === "go" || use_stack_z) && panel.dataset.saved !== "yes") {
-      dockMessage("请先保存或示教" + label + "的 Z、X、R。", true);
-      return;
-    }
-    state.dockBusy = true;
-    const controls = grid.querySelectorAll("button,input");
-    controls.forEach(el => el.disabled = true);
-    $("dock-refresh").disabled = true;
-    dockMessage(label + " · " + button.textContent + "中…");
-    try {
-      const result = await api("/api/control/workcell_pose", {method:"POST", body, timeout:60000});
-      updateDockPanels(result, name);
-      dockMessage(label + " · " + (action === "go" ? "已到位" : "已保存"));
-    } catch (error) {
-      dockMessage(error.message, true);
-    } finally {
-      controls.forEach(el => el.disabled = false);
-      $("dock-refresh").disabled = false;
-      state.dockBusy = false;
-    }
-  });
-  $("dock-refresh").addEventListener("click", async () => {
-    try {
-      updateDockPanels(await api("/api/workcell/poses"), "all");
-      dockMessage("已从上位机重新读取四个位姿。");
-    } catch (error) { dockMessage(error.message, true); }
+    $('yes').onclick = () => {
+      resolve(true);
+      dialog.close('yes');
+    };
+    dialog.showModal();
   });
 }
 
-function updateDockPanels(res, selected) {
-  if (res.limits?.z) {
-    const z = res.limits.z;
-    setText("tray-gate", `安全 Z ≥ 工作 Z 和门槛 ${fmt(z.safe ?? res.rotate_min_z_mm)} mm，上限 ${fmt(z.max_limit)} mm。`);
-  }
-  if (!res.limits) return;
-  state.dockLimits = res.limits;
-  setText("dock-warnings", Object.values(res.warnings || {}).join("。"));
-  const range = (k) => {
-    const v = res.limits[k];
-    return k.toUpperCase() + "  " + v.min_limit + " ～ " + v.max_limit + (k === "r" ? "°" : " mm");
-  };
-  setText("dock-limits", ["z","x","r"].map(range).join("　·　") + "　·　旋转前 Z ≥ " + res.limits.z.safe + " mm");
-  const zInput = document.querySelector(".axis-rotz-input");
-  if (zInput) {
-    zInput.max = Math.min(220, res.limits.z.max_limit);
-    zInput.placeholder = "当前最低旋转高度 " + (res.rotate_min_z_mm ?? res.limits.z.safe) + " mm";
-  }
-  for (const name of Object.keys(DOCK_NAMES)) {
-    const panel = $("dock-" + name);
-    const refresh = selected === "all" || name === selected || panel.dataset.dirty !== "yes";
-    for (const input of panel.querySelectorAll("input")) {
-      const k = input.dataset.coordinate;
-      const lim = res.limits[k === "stack_z" ? "z" : k];
-      input.min = name !== "qr_view" && (k === "z" || k === "stack_z") ? lim.safe : lim.min_limit;
-      input.max = lim.max_limit;
-      if (refresh) input.value = res.poses[name][k] ?? "";
+const pendingEdits = new Map();
+function remember(e) {
+  const t = e.target;
+  if (!t.id || !t.closest('#arm,#vision,#hand,#diag') || t.type !== 'number') return;
+  pendingEdits.set(t.id, t.value);
+}
+function acceptEdits(op, body) {
+  const take = (...ids) => ids.forEach((k) => pendingEdits.delete(k));
+  if (op === 'work_z') take(body.key);
+  if (op === 'rotate' || op === 'limits') take('safe');
+  if (op === 'limits') for (const a of axes) take(...limits.map((k) => a + '-' + k));
+  if (op === 'view' || op === 'teach') take('poseZ', 'poseX', 'poseR', 'stackZ');
+  if (op === 'tray_cal') take('tray' + body.slot);
+  if (op === 'tray_pose') take('tray_work_z');
+  if (op === 'grip_cal') take('grip' + body.point);
+  if (op === 'servo_speeds') take(body.kind + 'Speed');
+  if (['trim', 'apply_release'].includes(op)) take('trimX', 'trimR');
+  if (['backlash', 'measure_backlash'].includes(op)) take('rBack', 'xBack');
+  if (op === 'table_trim') take('tableX', 'tableR');
+  if (op === 'ops_scale') take('scale_x', 'scale_y', 'mount_deg');
+}
+async function config(reload = false) {
+  const number = ++seq;
+  try {
+    const doc = await api('config');
+    if (number !== seq) return;
+    info = doc;
+    cfg = doc.config;
+    if (reload) {
+      configFields();
+      for (const [k, v] of pendingEdits) set(k, v);
+    } else {
+      drawChecks();
+      put('metrics', JSON.stringify(doc.metrics || {}, null, 2));
     }
-    if (!refresh) continue;
-    const saved = res.saved.includes(name);
-    panel.dataset.dirty = "no";
-    panel.dataset.saved = saved ? "yes" : "no";
-    panel.querySelector(".dock-state").textContent = saved ? "已保存" : "待示教";
+    nextDiag = 0;
+    render();
+  } catch (e) {
+    if (reload) message(e.message, true);
   }
 }
-
-async function loadWorkcellPoses(notify = false) {
+async function execute(op, label, key = '') {
+  if (busy) return;
+  busy = true;
+  render();
   try {
-    const res = await api("/api/workcell/poses");
-    updateDockPanels(res);
-    const hm = res.poses?.height_model || {};
-    $("hm-floor").value = hm.floor_z_mm ?? 0;
-    $("hm-grip").value = hm.grip_offset_mm ?? 22;
-    $("hm-mat-h").value = hm.material_height_mm ?? 76;
-    $("hm-stack-clr").value = hm.stack_clearance_mm ?? 2;
-    $("hm-table-h").value = hm.default_table_height_mm ?? 90;
-    $("hm-tray-h").value = hm.tray_deck_height_mm ?? 43;
-    $("hm-safe-z").value = hm.safe_z_mm ?? res.limits.z.max_limit;
-    $("hm-focal-k").value = hm.focal_radius_k ?? 90900;
-    $("hm-use-param").checked = hm.use_parametric !== false;
-    $("hm-auto-radius").checked = hm.auto_height_from_radius !== false;
-    $("hm-tof").checked = !!hm.tof_enabled;
-    paintTray(res.tray_turntable || res.poses?.tray_turntable);
-    updateHeightPreview();
-    state.workcellLoaded = true;
-    if (notify) toast("已重载参数化高度模型");
-  } catch (e) { if (notify) toast(e.message, false); }
-}
-
-async function saveWorkcellPoses() {
-  const height_model = {
-    floor_z_mm: num($("hm-floor").value) ?? 0,
-    grip_offset_mm: num($("hm-grip").value) ?? 22,
-    material_height_mm: num($("hm-mat-h").value) ?? 76,
-    stack_clearance_mm: num($("hm-stack-clr").value) ?? 2,
-    default_table_height_mm: num($("hm-table-h").value) ?? 90,
-    tray_deck_height_mm: num($("hm-tray-h").value) ?? 43,
-    safe_z_mm: num($("hm-safe-z").value) ?? state.dockLimits.z.max_limit,
-    focal_radius_k: num($("hm-focal-k").value) ?? 90900,
-    use_parametric: $("hm-use-param").checked,
-    auto_height_from_radius: $("hm-auto-radius").checked,
-    tof_enabled: $("hm-tof").checked,
-  };
-  try {
-    await api("/api/workcell/poses", { method: "POST", body: { height_model } });
-    updateHeightPreview();
-    toast("高度模型已保存到 workcell_poses.json");
-  } catch (e) { toast(e.message, false); }
-}
-
-function renderGateFeedback(saved, actual) {
-  const label = $("gate-feedback");
-  if (!label) return;
-  const pending = actual == null || Math.round(100 * saved) !== Math.round(100 * actual);
-  const display = actual == null ? "等待回读" : actual + " mm" + (pending ? "（待同步）" : "（已同步）");
-  label.textContent = "保存值 " + saved + " mm　·　F429 " + display;
-  label.dataset.pending = pending ? "yes" : "no";
-}
-function renderArm(s) {
-  const ah = s.debug?.arm_auto_home || {};
-  const ahState = ah.state || "idle";
-  setPill($("autohome-state-pill"), AUTO_HOME_STATES[ahState] || ahState,
-    ahState === "done" ? "ok" : (ahState === "failed" ? "bad" : (ah.active ? "accent" : "")));
-  setText("autohome-reason", ah.reason ? `状态说明: ${ah.reason}` : "恢复 Z 上限 → X/Z 同步回零 → 核对高度 → R 回零。");
-  if ($("autohome-enabled") && ah.enabled !== undefined && document.activeElement !== $("autohome-enabled")) {
-    $("autohome-enabled").checked = !!ah.enabled;
-  }
-
-  const arm = s.debug?.arm || {};
-  const armSaved = s.debug?.arm_cal_saved || {};
-  state.lastArm = arm;
-  const limitKey = JSON.stringify([armSaved, ...["0","1","2"].map(k => arm[k]?.max_limit)]);
-  if (state.dockLimitKey !== limitKey && !state.dockBusy) {
-    state.dockLimitKey = limitKey;
-    api("/api/workcell/poses").then(res => updateDockPanels(res))
-      .catch(err => { state.dockLimitKey = null; dockMessage(err.message, true); });
-  }
-  for (const ax of AXES) {
-    const card = document.querySelector(`.axis-card[data-axis="${ax.id}"]`);
-    if (!card) continue;
-    const item = arm[String(ax.id)] || {};
-    const spdInput = card.querySelector(".axis-speed-input");
-  renderGateFeedback(armSaved["2"]?.rotate_min_z_mm ?? 75, s.debug?.rotate_min_z_feedback);
-    const accInput = card.querySelector(".axis-accel-input");
-    const savedSpd = armSaved[String(ax.id)]?.speed_mm_s;
-    const savedAcc = armSaved[String(ax.id)]?.accel_mm_s2;
-    if (!state.armSpeedsFilled && spdInput && savedSpd != null && document.activeElement !== spdInput) {
-      spdInput.value = savedSpd;
+    const args =
+      op === 'start'
+        ? { zone: route.zone, speed_scale: route.speed_scale, route_revision: route.route_revision }
+        : payload(op, key);
+    if (!(await confirmAction(op, label, args))) return;
+    if (op === 'start' && changed) throw Error('请先保存或撤销场地编辑');
+    if (op === 'start') showCam('');
+    if (['test_place', 'test_grab', 'measure_release', 'start', 'trim'].includes(op)) {
+      suggestion = null;
+      $('releaseResult').replaceChildren();
     }
-    if (!state.armSpeedsFilled && accInput && savedAcc != null && document.activeElement !== accInput) {
-      accInput.value = savedAcc;
+    const result =
+      op === 'start'
+        ? await api('mission/start', args)
+        : op === 'qr_scan'
+          ? await api('qr/scan', {})
+          : await api('command', { op, ...args });
+    const failed = op === 'preflight' && !result.data?.ok;
+    log(label, result.data ?? result, failed);
+    message(failed ? '体检未通过，请查看各项原因' : result.message || label + '完成', failed);
+    acceptEdits(op, args);
+    if (op === 'field' || op === 'flyby_qr') await loadRoute(true);
+    if (op === 'measure_release') {
+      suggestion = result.data;
+      const r = suggestion;
+      list('releaseResult', [
+        ['第 ' + r.ring + ' 环 · 偏心', fix(r.offset_mm, 2) + ' mm'],
+        ['车体 Δx / Δy', fix(r.dx_mm, 2) + ' / ' + fix(r.dy_mm, 2) + ' mm'],
+        ['建议增量 ΔX / ΔR', fix(r.delta_x_mm, 2) + ' mm / ' + fix(r.delta_r_deg, 2) + '°'],
+        ['应用后 X / R', fix(r.suggested.dx_mm, 2) + ' mm / ' + fix(r.suggested.dr_deg, 2) + '°'],
+      ]);
     }
-    const unit = item.unit || ax.unit;
-    const stateName = item.state_name || "UNKNOWN";
-    const fault = item.fault_name || "NONE";
-    const homed = !!item.homed;
-    const faulted = fault !== "NONE" || stateName === "FAULT";
-
-    card.querySelector(".axis-pos-num").textContent = fmt(item.pos, 2);
-    card.querySelector(".axis-target").textContent = `${fmt(item.target, 2)} ${unit}`;
-    card.querySelector(".axis-max").textContent = item.max_limit != null ? `${fmt(item.max_limit, 1)} ${unit}` : "--";
-    card.querySelector(".axis-mpr").textContent = item.units_per_rev != null ? fmt(item.units_per_rev, 2) : "--";
-
-    const reject = item.last_reject_name || "NONE";
-    card.querySelector(".axis-fault").textContent = fault !== "NONE"
-      ? (fault === "MOTOR" && item.fault_detail_name
-         ? item.fault_detail_name + " · mf=" + item.motor_flags : FAULTS[fault] || fault)
-      : (reject !== "NONE" ? (REJECTS[reject] || reject) : "正常");
-
-    setPill(card.querySelector(".axis-state"), ARM_STATES[stateName] || stateName,
-      faulted ? "bad" : (["MOVING", "VEL", "TRAVEL"].includes(stateName) ? "accent" : (homed ? "ok" : "warn")));
-    setPill(card.querySelector(".axis-homed"), homed ? "已回零" : "未回零", homed ? "ok" : "warn");
+    if (op === 'apply_release') {
+      set('bindRing', suggestion.ring);
+      put('releaseResult', '已更新第 ' + suggestion.ring + ' 环。请再试放一颗复核。');
+      suggestion = null;
+    }
+    if (op === 'backlash' || op === 'measure_backlash') {
+      const t = result.data;
+      put('takeupResult', '已回读 R ' + fix(t.r_backlash_cdeg / 100, 2) + '°、X ' +
+        fix(t.x_backlash_cmm / 100, 2) + ' mm' + (t.after ? '。复测回差 ' +
+        fix(t.after.r.gap, 2) + '° / ' + fix(t.after.x.gap, 2) + ' mm' : ''));
+    }
+    if (op !== 'start') await config(true);
+    if (op === 'preflight') $('checks').scrollIntoView({ block: 'nearest' });
+  } catch (e) {
+    message(label + ' · ' + e.message, true);
+    log(label, e.message, true);
+  } finally {
+    busy = false;
+    render();
   }
-  if (!state.armSpeedsFilled && Object.keys(armSaved).length > 0) {
-    state.armSpeedsFilled = true;
-  }
-
-  const grip = s.debug?.gripper || {};
-  const gcal = s.debug?.gripper_cal || {};
-  const gsaved = s.debug?.gripper_cal_saved || {};
-  const tcal = s.debug?.tray_cal || {};
-  if (!state.gripSpeedFilled && $("grip-speed") && gsaved.speed != null && document.activeElement !== $("grip-speed")) {
-    $("grip-speed").value = gsaved.speed;
-    state.gripSpeedFilled = true;
-  }
-  const mask = Number(gcal.captured_mask ?? grip.captured_mask ?? 0);
-  const savedMask = (gsaved.closed_raw != null ? 1 : 0) | (gsaved.center_raw != null ? 2 : 0) | (gsaved.open_raw != null ? 4 : 0);
-
-  if (tcal.active) {
-    setPill($("grip-online"), "被托盘占用", "warn");
-    setPill($("grip-torque"), "等待切回", "");
-    setText("grip-live-pos", "托盘标定中(总线正读 ID=2)");
-  } else {
-    setPill($("grip-online"), grip.online ? "在线" : "离线", grip.online ? "ok" : "warn");
-    setPill($("grip-torque"), grip.torque_enabled ? "锁力中" : "已释力", grip.torque_enabled ? "accent" : "");
-    setText("grip-live-pos", grip.wrapped_negative
-      ? `跨零 ${grip.pos_signed}（先置中2048）`
-      : (grip.pos != null ? `${grip.pos}${grip.moving ? " (运动中)" : ""}` : "--"));
-  }
-  setPill($("grip-cal-pill"),
-    (!tcal.active && gcal.active) ? "标定中" : (((mask & 5) === 5 || (savedMask & 5) === 5) ? "已校准" : "未校准"),
-    (!tcal.active && gcal.active) ? "accent" : (((mask & 5) === 5 || (savedMask & 5) === 5) ? "ok" : "warn"));
-
-  const cVal = (mask & 1) ? gcal.closed_raw : gsaved.closed_raw;
-  const mVal = (mask & 2) ? gcal.center_raw : gsaved.center_raw;
-  const oVal = (mask & 4) ? gcal.open_raw : gsaved.open_raw;
-  setText("grip-cal-points", `闭 ${cVal ?? "—"} / 中 ${mVal ?? "—"} / 开 ${oVal ?? "—"}`);
-
-  setText("grip-result", (!tcal.active && grip.err_status)
-    ? `异常码 ${grip.err_status}${grip.err_status & 32 ? "（过载，先释力再置中2048）" : ""}`
-    : ((!tcal.active && grip.wrapped_negative) ? "当前编码器跨零，请掰半开后点「舵机置中(2048)」" : "三点标定会自动持久化；已校准可直接点一键开合。"));
-
-  paintTray(s.tray_turntable ?? s.debug?.tray_turntable, tcal);
 }
-
-function renderTopAndLogs(s) {
-  const chip = $("chip-link");
-  const linkOk = !!s.serial_open;
-  chip.className = "link-chip " + (s.status?.estop ? "warn" : (linkOk ? "ok" : ""));
-  setText("chip-link-txt", s.status?.estop ? "急停锁止" : (linkOk ? "桥接在线" : "下位机离线"));
-
-  const evs = Array.isArray(s.events) ? s.events.slice(-15).reverse() : [];
-  $("event-log").innerHTML = evs.length
-    ? evs.map(([ts, msg]) => `<div>[${fmt(ts, 1)}s] ${esc(msg)}</div>`).join("")
-    : `<div class="sub">暂无操作日志</div>`;
-}
-
-async function refreshOnce() {
+async function select(zone) {
+  if (busy || switching) return;
+  switching = true;
+  busy = true;
+  render();
   try {
-    const rev = trayRevision;
-    const s = await api("/api/state", { timeout: 2500 });
-    if (rev !== trayRevision && trayDoc) s.tray_turntable = trayDoc;
-    state.data = s;
-    opsPanel?.receive(s.ops_calibration);
-    window.dispatchEvent(new CustomEvent("r1-map-state", {detail:s}));
-    renderTopAndLogs(s);
-    renderVision(s);
-    renderArm(s);
-  } catch {
-    const chip = $("chip-link");
-    if (chip) chip.className = "link-chip";
-    setText("chip-link-txt", "UI 断连");
-    opsPanel?.receive(null);
+    const r = await api('zone', { zone, speed_scale: num('speed') / 100 });
+    await loadRoute();
+    message(r.message);
+  } catch (e) {
+    message(e.message, true);
+  } finally {
+    switching = false;
+    busy = false;
+    $('speed').blur();
+    render();
   }
 }
-
-async function pollStreamStats() {
+async function stop() {
+  for (const id of ['ask', 'full']) if ($(id).open) $(id).close('stop');
   try {
-    const st = await api("/api/stream/status", { timeout: 2500 });
-    setText("hud-stream-fps", st.fps ? `流 ${fmt(st.fps, 1)} fps` : (st.active ? "推流中" : "未启动"));
-  } catch {
-    setText("hud-stream-fps", "流状态未知");
+    const r = await api('stop', {});
+    log('急停', r);
+    message(r.message, true);
+  } catch (e) {
+    message('急停未确认，请立即使用现场停机措施。' + e.message, true);
   }
 }
-
-const loadKeys = ["x", "r", "work_z", "safe_z"];
-let trayDoc, trayBusy = false, trayRevision = 0;
-const trayDirty = id => !!$(id)?.hasAttribute("data-dirty");
-
-function paintTray(doc, cal) {
-  if (!doc || trayBusy) return;
-  trayDoc = doc;
-  if (doc.error) {
-    setText("tray-result", doc.error);
+function reviewRun() {
+  const match = runList[Number(val('runChoice'))];
+  const el = $('runRows');
+  el.replaceChildren();
+  $('runSelect').hidden = !match;
+  $('runImage').hidden = true;
+  $('runImage').removeAttribute('href');
+  if (!match) {
+    put('slowStage', '暂无比赛记录');
+    put('runInfo', '比赛结束后可在此查看最近 30 局的分段用时和视觉残差。');
     return;
   }
-  const lp = doc.load_pose || {}, selected = Number(doc.selected_tray_slot ?? 0);
-  const fill = (id, value) => {
-    if (!trayDirty(id) && document.activeElement !== $(id)) $(id).value = value ?? "";
-  };
-  let n = 0;
-  for (let slot = 0; slot < 3; slot++) {
-    const tick = doc.slot_positions?.[slot], ready = Boolean(doc.captured_mask & (1 << slot));
-    if (ready) n++;
-    const button = document.querySelector(`[data-tray=select_slot][data-slot="${slot}"]`);
-    button.setAttribute("aria-pressed", String(slot === selected));
-    setText("tray-val-" + slot, tick ?? "—");
-    setText("tray-flag-" + slot, ready ? "已标定" : "未标定");
-    $("tray-flag-" + slot).classList.toggle("ready", ready);
-    fill("tray-tick-" + slot, tick);
+  const time = match.totals;
+  put('slowStage', fix(time.total_s, 2) + ' s · 最慢工位 ' + (stages[match.slowest] || '—'));
+  put('runInfo', (match.detail || '') + '　重叠 ' + fix(time.overlap_s, 2) + ' s · 其余 ' + fix(time.other_s, 2) + ' s');
+  if (match.jpeg && /^[0-9]{1,21}$/.test(match.id)) {
+    $('runImage').href = '/api/runs/' + match.id + '/last.jpg';
+    $('runImage').hidden = false;
   }
-  setPill($("tray-cal-pill"), `已标 ${n}/3`, n === 3 ? "ok" : "warn");
-  setText("tray-target", `料盘 ${selected + 1} (槽${selected})`);
-  $("sg-slot").value = String(selected);
-  fill("tray-speed", doc.speed);
-  fill("tray-step-deg", doc.step_deg ?? 60);
-  fill("tray-direction", doc.direction ?? 1);
-  loadKeys.forEach(k => fill("tray-" + k, lp[k]));
-  const ready = lp.saved && !doc.load_error;
-  setPill($("tray-saved"), doc.load_error ? "需重新标定" : (ready ? "已标定" : "未标定"), ready ? "ok" : "warn");
-  if (cal) {
-    const hint = !cal.active ? "未进入" : cal.wrapped_negative ? "编码器跨零，请置中重标" :
-      cal.err_status ? `异常码 ${cal.err_status}` : !cal.telemetry_fresh ? "等待新遥测" :
-      !cal.online ? "离线" : `${cal.torque_enabled ? "锁力" : "释力"} · ${cal.pos ?? "—"} ${cal.moving ? "运动中" : ""}`;
-    setText("tray-live-pos", hint);
+  const peak = Math.max(.001, ...match.stages.map((s) => s.total_s));
+  for (const stage of match.stages) {
+    const row = document.createElement('details');
+    const head = document.createElement('summary');
+    const name = document.createElement('b');
+    name.textContent = stages[stage.stage] || stage.stage;
+    const bar = document.createElement('progress');
+    bar.max = peak;
+    bar.value = stage.total_s;
+    const amount = document.createElement('span');
+    amount.textContent = fix(stage.total_s, 2) + ' s';
+    head.append(name, bar, amount);
+    row.append(head);
+    if (stage.stage === match.slowest) row.open = true;
+    const detail = document.createElement('div');
+    detail.className = 'runMetrics';
+    const metrics = [['行驶', 'drive'], ['机械臂', 'axes'], ['等待', 'wait'], ['夹爪', 'grip'], ['重叠', 'overlap'], ['其他', 'other']];
+    for (const [label, key] of metrics) {
+      const field = document.createElement('span');
+      field.textContent = label + ' ' + fix(stage[key + '_s'], 2) + ' s';
+      detail.append(field);
+    }
+    row.append(detail);
+    const note = (line) => {
+      const p = document.createElement('p');
+      p.textContent = line;
+      row.append(p);
+    };
+    if (stage.windows || stage.onsets) note('停顿窗 ' + stage.windows + ' 次 · 下降中重启 ' + stage.onsets + ' 次');
+    for (const v of stage.vision || []) {
+      note((v.occluded ? '遮挡 · ' : '') + '圆心 RMS ' + fix(v.rms_px, 3) + ' px · 抖动 ' + fix(v.std_px, 3) + ' px' +
+        (Number.isFinite(v.max_mm) ? ' · 最大配准误差 ' + fix(v.max_mm, 2) + ' mm' : ''));
+      if (v.ring_offset_mm?.length) {
+        const label = v.reference === 'before_drop' ? '加工回观' : '暂存底料';
+        note(label + ' · ' + v.ring_offset_mm.map((n, i) => Number.isFinite(n)
+          ? (i + 1) + ' 环偏心 ' + fix(n, 2) + ' mm' : (i + 1) + ' 环遮挡，未实测').join('　'));
+      } else if (v.ring_fit_mm?.length) {
+        note('配准残差 · ' + v.ring_fit_mm.map((n, i) => Number.isFinite(n)
+          ? (i + 1) + ' 环 ' + fix(n, 2) + ' mm' : (i + 1) + ' 环遮挡，未实测').join('　'));
+      }
+    }
+    for (const q of stage.ops || []) note('OPS 修正 ' + fix(q.dx_mm, 2) + ' / ' + fix(q.dy_mm, 2) + ' mm · ' + fix(q.dyaw_deg, 2) + '°');
+    el.append(row);
   }
 }
 
-function trayInput(id) {
-  const el = $(id), v = el.valueAsNumber;
-  if (!Number.isFinite(v) || !el.validity.valid) throw new Error("请填写有效数值并检查范围或小数位数");
-  return v;
-}
-
-function trayClean(slot) {
-  if (!trayDoc || trayDoc.error || trayBusy) throw new Error("请先等托盘配置加载完成");
-  if (trayDirty("tray-speed") || trayDirty("tray-tick-" + slot) || loadKeys.some(k => trayDirty("tray-" + k)))
-    throw new Error("有未保存的刻度、速度或装料位，请先保存再动作");
-}
-
-async function trayAction(action, slot) {
-  if (trayBusy) return;
-  const q = {action};
-  const dirty = [];
-  const panel = $("servo-tray");
+async function loadRuns() {
   try {
-    const target = trayDoc?.selected_tray_slot ?? 0;
-    if (["move","go_safe","go_work","test_place","test_pick"].includes(action)) {
-      trayClean(target);
-      q.slot = target;
-    }
-    if (slot != null) q.slot = Number(slot);
-    if (action === "manual") {
-      trayClean(target);
-      q.action = "move"; q.pos = trayInput("tray-tick");
-    }
-    if (action === "set_speed") {
-      q.speed = trayInput("tray-speed"); dirty.push("tray-speed");
-    }
-    if (action === "set_slot") {
-      q.pos = trayInput("tray-tick-" + slot); dirty.push("tray-tick-" + slot);
-    }
-    if (["save_load_pose","teach_load_pose","teach_load_safe_z"].includes(action)) {
-      if (action === "save_load_pose")
-        for (const k of loadKeys) q[k] = trayInput("tray-" + k);
-      dirty.push(...(action === "teach_load_safe_z" ? ["tray-safe_z"] : loadKeys.map(k => "tray-" + k)));
-    }
-    if (action === "capture_slot") dirty.push("tray-tick-" + slot);
-    if (action === "capture_base") {
-      q.step_deg = trayInput("tray-step-deg"); q.direction = Number($("tray-direction").value);
-      dirty.push("tray-step-deg", "tray-direction", ...[0,1,2].map(n => "tray-tick-" + n));
-    }
-    const prompts = {clear:"清空三槽标定标志，保留装料位", set_midpoint:"置中将使三槽标定失效", capture_base:"按槽0基准重新推算，会覆盖三槽刻度"};
-    if (prompts[action] && !await confirmDialog("确认托盘标定", prompts[action], "确认")) return;
-    if (trayBusy) return;
-    trayBusy = true;
-    trayRevision++;
-    panel.querySelectorAll("button, input, select").forEach(el => el.disabled = true);
-    $("sg-slot").disabled = true;
-    setText("tray-result", "正在处理…");
-    const cal = ["enter","exit","clear","capture_slot","capture_base","set_midpoint"].includes(action);
-    const res = await api(cal ? "/api/control/tray_cal" : "/api/control/tray",
-                          {method:"POST", body:q, timeout:90000});
-    dirty.forEach(id => $(id).removeAttribute("data-dirty"));
-    trayBusy = false;
-    trayRevision++;
-    paintTray(res.tray_turntable, res.tray_cal);
-    const msg = ({select_slot:"已切换目标，托盘未转动", enter:"已释力，请手转托盘，对准后记录", exit:"已锁力并恢复夹爪 ID=1",
-      go_work:"已到工作位，转槽前请先升 Z", test_pick:"已取料并抬回安全位", test_place:"已放料并抬回安全位",
-      move:"已转至刻度 " + res.pos, manual:"已转至刻度 " + res.pos, go_safe:"已到安全位"})[action] || "托盘标定已保存";
-    $("tray-result").dataset.error = "false";
-    setText("tray-result", msg);
-    if (action !== "select_slot") toast(msg);
-  } catch(e) {
-    $("tray-result").dataset.error = "true";
-    setText("tray-result", e.message);
-    toast(e.message, false);
-    $("sg-slot").value = String(trayDoc?.selected_tray_slot ?? 0);
-  } finally {
-    trayBusy = false;
-    panel.querySelectorAll("button, input, select").forEach(el => el.disabled = false);
-    $("sg-slot").disabled = false;
+    const data = await api('runs');
+    runList = data.runs || [];
+    $('runChoice').replaceChildren(...runList.map((r, i) => new Option(
+      (r.run_id ? '第 ' + r.run_id + ' 局' : '发车前') + ' · ' +
+      ({ finished: '完成', aborted: '中止', running: '阶段记录' }[r.status] || '未完成') + ' · ' +
+      new Date(r.started_utc).toLocaleString('zh-CN'), i)));
+    reviewRun();
+    if (data.record_error) put('runInfo', '记录异常 · ' + data.record_error);
+  } catch (e) {
+    put('slowStage', '暂时无法读取复盘');
+    put('runInfo', e.message);
   }
 }
 
-function bindTray() {
-  const panel = $("servo-tray");
-  panel.addEventListener("input", e => e.target.setAttribute("data-dirty", ""));
-  panel.addEventListener("click", e => {
-    const button = e.target.closest("button");
-    if (!button || trayBusy) return;
-    if (button.dataset.delta) {
-      const el = button.parentElement.querySelector("input");
-      if (!Number.isFinite(el.valueAsNumber)) return;
-      el.value = (el.valueAsNumber + Number(button.dataset.delta) * .1).toFixed(2);
-      el.setAttribute("data-dirty", "");
-    } else if (button.dataset.tray) trayAction(button.dataset.tray, button.dataset.slot);
-  });
-  $("sg-slot").addEventListener("change", e => trayAction("select_slot", e.target.value));
-}
-
-document.addEventListener("DOMContentLoaded", () => {
-  buildAxes();
-  bindGlobal();
-  opsPanel = bindOpsPanel();
-  bindVision();
-  bindDockPanels();
-  bindGripperAndWorkcell();
-  setStreamSource("main-ov", true);
-  loadWorkcellPoses(false);
-  refreshOnce();
-  pollStreamStats();
-  setInterval(refreshOnce, 250);
-  setInterval(pollStreamStats, 2000);
-});
-
-function bindStationLab() {
-  const field = $("st-stage");
-  if (!field) return;
-  const titles = {
-    rings: ["放置观测位 · 一层三环", "去放置观测位并自动对准底盘（一层）"],
-    stacking: ["放置观测位 · 二层码垛", "去放置观测位并自动对准底盘（二层码垛）"],
-    turntable: ["转盘观测位", "去转盘观测位并自动对准底盘"]
+function listen() {
+  $('runChoice').onchange = reviewRun;
+  $('refreshRuns').onclick = loadRuns;
+  loadRuns();
+  all('[data-op]').forEach((n) => (n.onclick = () => execute(n.dataset.op, n.textContent, n.dataset.key)));
+  all('[data-go]').forEach((n) => (n.onclick = () => (location.hash = n.dataset.go)));
+  all('[data-zone]').forEach((n) => (n.onclick = () => select(Number(n.dataset.zone))));
+  all('[data-cam]').forEach(
+    (n) =>
+      (n.onclick = () => {
+        showCam(n.dataset.cam);
+        config();
+      }),
+  );
+  window.addEventListener('hashchange', changeView);
+  document.addEventListener('input', remember);
+  $('view').onchange = () => {
+    acceptEdits('view');
+    poseFields();
   };
-  const states = {
-    idle:"空闲", waiting:"等待执行器", running:"执行中", stopping:"正在中止",
-    done:"已完成", error:"已拦截"
+  $('bindRing').onchange = () => {
+    acceptEdits('trim');
+    trimFields();
   };
-  const layer = () => field.value.startsWith("RAW_") ? "turntable" :
-    field.value === "STORAGE_2" ? "stacking" : "rings";
-  const post = (path, body = {}) => api("/api/stations/" + path, {method:"POST", body, timeout:1100});
-  const val = (num, unit=" mm") => Number.isFinite(num) ? num.toFixed(2) + unit : "—";
-  const delta = v => val(v[0]) + " / " + val(v[1]) + " / " + val(v[2], "°");
-  const cameraAPI = "/api/workcell/camera_ops_extrinsic";
-  let camera = {}, ops = null;
-  function showCamera(busy, p) {
-    const ground = layer()==="rings", available=!!camera.calibrated;
-    $("st-camera").hidden=layer()==="turntable";
-    $("st-extrinsic").disabled=busy || !ground || !p.view;
-    const measure=["ROUGH_1","STORAGE_1"].includes(field.value);
-    $("st-mount").hidden=!measure;
-    opsPanel?.station(busy,available && !!p.view,field.value);
-    $("st-camera-mode").disabled=busy || (!available && !(camera.error && camera.mode!=="legacy"));
-    setText("st-camera-mode",camera.enabled || (camera.error && camera.mode!=="legacy") ?
-      "切回旧版精对准" : "启用看图直抓");
-    setPill($("st-camera-badge"), camera.enabled ? "看图直抓" : camera.error && camera.mode!=="legacy" ?
-      "需要重标" : "旧版精对准",camera.enabled?"ok":"warn");
-    setText("st-camera-guide",ground ?
-      "空爪，地面三环完整入画即可。前进 40 mm，原地转至 ±8°，全程不横移。成功后启用看图直抓。" :
-      "请在一层地面三环标定外参。二层用手眼光心和实测跨度换算，无需另设工位基准。");
-    const stats=[];
-    if(available){
-      stats.push("OPS 像素  ("+val(camera.u_ops,"")+", "+val(camera.v_ops,"")+")　"+
-        val(camera.ppm," px/mm")+"　偏角 "+val(camera.theta_cam_deg,"°")+"　1 号环在"+(camera.ring1_side==="right"?"右":"左"));
-      stats.push("回投影 RMS "+val(camera.rms_mm)+"　最大 "+val(camera.max_mm)+"　角残差 "+val(camera.angle_residual_deg,"°"));
-      for(const [label,v] of [["R 轴相对 OPS",camera.arm_offset_body_mm],["光心相对 OPS",camera.camera_offset_body_mm]]){
-        if(Array.isArray(v))stats.push(label+"　X "+val(v[0])+"　Y "+val(v[1]));
-      }
-    }
-    setText("st-camera-data",stats.join("\n"));
-    setText("st-camera-warning", camera.error || (camera.enabled && camera.stack_error) || "");
-    const saved=!!ops?.true_pose;
-    $("st-absolute").hidden=!saved;
-    if(saved){
-      const pose=p=>p?delta([p.x_mm,p.y_mm,p.yaw_deg]):"—";
-      setText("st-absolute-title",ops.stage+" · "+(ops.accepted?"已刷新 OPS":"刷新被拒绝　"+ops.reason));
-      setText("st-true",pose(ops.true_pose));
-      setText("st-before",pose(ops.ops_before));
-      setText("st-correction",delta([ops.dx_mm,ops.dy_mm,ops.dyaw_deg]));
-    }
-  }
-  let profiles = {}, owned = "", active = false, last = {}, polling = false, error = "";
-  let nextRead = 0, starting = false, generation = 0;
-  const show = () => {
-    const p = profiles[layer()] || {};
-    const view = p.view || {};
-    const busy = starting || active || Boolean(owned);
-    showCamera(busy,p);
-    field.disabled = busy;
-    $("st-anchor").disabled = busy || !p.view;
-    $("st-reference").disabled = busy || !p.view;
-    $("st-micro").disabled = busy || !p.reference;
-    $("st-align").disabled = busy || !p.ready;
-    $("st-cancel").disabled = !busy;
-    setText("st-profile", titles[layer()][0]);
-    setText("st-align", p.direct ? "拍摄三环并预演绝对定位" : titles[layer()][1]);
-    setText("st-axes", "Z " + val(view.z) + "　X " + val(view.x) + "　R " + val(view.r, "°"));
-    setText("st-note", p.direct && p.ready ? "已绑定地面观测位。进站按图定位，超行程时沿车身直行补偿。" :
-      p.ready ? "基准像素 (" + (p.pixels || []).map(v=>val(v,"")).join(", ") + ")" :
-      p.error || "先在机械臂页保存对应的观测位。");
-    setPill($("st-bound"), p.ready ? "已标定" : p.reference ? "待微动" : "待设基准",
-            p.ready ? "ok" : "warn");
-    const rotation = layer() !== "turntable" ? "，再转 +4°" : "";
-    setText("st-recipe", p.direct ? "上方 1、2 两项供旧版精对准使用。看图直抓无需登记标称车位或标定横移。" :
-      "手动摆正后设基准，取 5 帧中值。自动标定沿车身 X、Y 各走 +30 mm" +
-      rotation + "，每次都回原位。已标定时，先登记标称车位，再推偏测试。");
-    const shown = !last.stage || field.value === last.stage;
-    const kind = shown ? last.kind : "idle";
-    setPill($("st-state"), states[kind] || "等待连接", kind==="error" ? "bad" :
-      busy ? "accent" : kind==="done" ? "ok" : "");
-    const rows = [];
-    let residual = {};
-    for (const e of (shown ? last.events || [] : [])) {
-      if (e.type==="view") rows.push("切换至" + titles[e.layer][0]);
-      if (e.type==="camera_origin" && e.source==="local_only") rows.push("无地图初值，使用临时局部坐标，未写入比赛定位。");
-      if (e.type==="camera_fix") rows.push(e.point+" 已采集 "+e.frames+" 帧　OPS "+delta([e.ops.x_mm,e.ops.y_mm,e.ops.yaw_deg]));
-      if (e.type==="camera_saved") rows.push("外参已保存并启用　回投影 RMS "+val(e.rms_mm));
-      if (e.type==="registration") rows.push("地图真值　"+delta([e.true_pose.x_mm,e.true_pose.y_mm,e.true_pose.yaw_deg]));
-      if (e.type==="capture") rows.push("静止采样 " + e.frames + " 帧" + (e.partial ? " · 局部环" : ""));
-      if (e.type==="residual") {
-        residual = e;
-        rows.push((e.step ? "第 " + e.step + " 步" : "初始") + "残差　" + delta([e.ex,e.ey,e.eyaw]));
-      }
-      if (e.type==="move") rows.push(e.action + "　实走 " + delta(e.actual) +
-        "　刹停净空 " + val(e.min_clearance_mm));
-      if (e.type==="aligned") rows.push("最终残差　" + val(e.xy_mm) + " / " + val(e.yaw_deg,"°") +
-        "　" + e.steps + " 步　" + val(e.seconds," s"));
-      if (e.type==="ops_preview") rows.push("Update_OPS 预演　" +
-        delta([e.dx_mm,e.dy_mm,e.dyaw_deg]) + (e.accepted ? "　未写比赛坐标" : "　" + e.reason));
-      if (e.type==="reference") rows.push(e.message);
-      if (e.type==="calibration") rows.push("映射已保存　" +
-        e.matrix.map(row=>"[" + row.map(v=>v.toFixed(4)).join(", ") + "]").join(" "));
-      if (e.type==="anchor") rows.push("已登记本次调试的标称车位");
-      if (e.type==="mount_yaw") rows.push("静态偏角 "+val(e.measured_deg,"°")+"　最大残差 "+val(e.max_mm));
-    }
-    setText("st-ex",val(residual.ex));
-    setText("st-ey",val(residual.ey));
-    setText("st-yaw",val(residual.eyaw,"°"));
-    const log = $("st-log");
-    const key = rows.join("\n");
-    if (log.dataset.key !== key) {
-      log.dataset.key = key;
-      log.replaceChildren(...rows.map(line=>{
-        const row=document.createElement("div");
-        row.textContent=line;
-        return row;
-      }));
-      log.scrollTop=log.scrollHeight;
-    }
-    const failed = error || (shown && last.error);
-    $("st-result").classList.toggle("bad",Boolean(failed));
-    setText("st-result",failed || (busy ? "请保持页面前台运行，人员远离底盘和机械臂。" :
-      "单站测试仅预演固定站修正，转盘不修改 OPS。"));
+  $('speed').oninput = () => put('speed-out', `速度 ${val('speed')}%`);
+  $('speed').onchange = () => select(data.mission?.zone || 1);
+  $('refresh').onclick = () => {
+    pendingEdits.clear();
+    config(true);
+    loadRoute();
   };
-  const accept = data => {
-    if (owned && data.owned_measurement && !data.active && data.action==="mount_yaw" && data.kind==="done" && !data.error) {
-      const result=(data.events||[]).find(e=>e.type==="mount_yaw" && e.stage===data.stage);
-      if(result) opsPanel?.measured(result);
-    }
-    if (data.profiles) profiles = data.profiles;
-    if (data.camera_ops) camera=data.camera_ops;
-    if ("last_ops" in data) ops=data.last_ops;
-    last = data;
-    active = data.active;
-    if (!active) owned = "";
-    if (active && data.stage) field.value = data.stage;
-    show();
+  $('digits').onclick = () => {
+    if (lastQR) $('full').showModal();
   };
-  async function refresh() {
-    if (document.hidden || starting || (polling && polling.token===owned) || (!owned && performance.now()<nextRead)) return;
-    const request = {token:owned, generation};
-    polling=request;
-    const token=owned;
+  $('close-code').onclick = () => $('full').close();
+  $('start').onclick = () => execute('start', '开始比赛');
+  for (const id of ['stop', 'stopAsk', 'stopCode']) $(id).onclick = stop;
+  $('new').onclick = () => loadObstacle(-1);
+  $('shape').onchange = shapeFields;
+  $('apply').onclick = () => {
     try {
-      const data = token ? await post("pulse",{job:token}) :
-        await api("/api/stations/status",{timeout:1100});
-      if (starting || request.generation !== generation || token !== owned) return;
-      accept(data);
-    } catch (exc) {
-      if (token && request.generation === generation && token === owned) {
-        ++generation;
-        owned="";
-        error="心跳中断，已请求中止。请确认停稳。";
-        post("cancel").catch(()=>{});
-        show();
-      }
-    } finally {
-      if (polling===request) polling=false;
-      nextRead = token ? 0 : performance.now()+(active ? 400 : 1650);
+      editObstacle();
+    } catch (e) {
+      message(e.message, true);
     }
-  }
-  function relinquish() {
-    ++generation;
-    owned="";
-    nextRead=0;
-  }
-  async function run(action) {
-    const ticket = ++generation;
-    const cancelled = () => ticket!==generation || document.hidden;
-    const label = $("st-"+action).textContent;
-    const at = field.value;
-    const where = field.options[field.selectedIndex].text;
-    const what = {
-      extrinsic:"确认所选站正确、地面三环完整入画且夹爪空载。机械臂到放置观测位并张开，底盘前进 40 mm 后返回，再原地转至 +8° 和 −8° 并回原位。首次无定位请确认相对进站点前后 ±30 mm、向环靠近不超过 10 mm 或远离不超过 30 mm，外壳偏航在 ±6° 内。成功后将替换外参并启用直抓。",
-      mount_yaw:"请将车身外框严格贴线摆正，确认夹爪空载、三只地面环完整可见。机械臂将到放置观测位并张开，底盘保持静止。采集 5 帧后显示偏角，应用前不改标定值。",
-      reference:"请把车摆在理想取放位置。将移动机械臂、重设基准，并使该层旧映射失效。",
-      micro:"底盘会逐轴微动并回原位。请先确认车仍在基准点。",
-      align:profiles[layer()]?.direct ? "机械臂到观测位，预演绝对定位。仅在视野或可达性不足时粗调，不写比赛坐标。" :
-        "机械臂将切换至观测位，底盘会自动微动。请确认已登记车位，当前站点正确。",
-      anchor:"请确认车辆已在所选工位的标称点摆正。只登记本次调试坐标。"
-    }[action];
-    if (!await confirmDialog(label, where+"<br>"+what+"<br>确认人员远离，周围无障碍并可随时急停。","确认执行")) return;
-    if (cancelled() || at!==field.value || active || owned || starting) return;
-    opsPanel?.measured(null);
-    error="";
-    active=true;
-    starting=true;
-    show();
-    try {
-      const res=action==="extrinsic" ?
-        await api(cameraAPI,{method:"POST",body:{action:"calibrate",stage:at,confirmed:true},timeout:1100}) :
-        await post("run",{action,stage:at,confirmed:true});
-      if (cancelled()) {
-        post("cancel",{job:res.job}).catch(()=>{});
+  };
+  $('remove').onclick = () => {
+    if (selected >= 0) {
+      draft.obstacles.splice(selected, 1);
+      markDraft();
+      loadObstacle(-1);
+    }
+  };
+  $('revert').onclick = () => loadRoute(true);
+  for (const id of ['docks', 'objects'])
+    $(id).oninput = () => {
+      try { geometry(); } catch {}
+      markDraft();
+    };
+  pointer($('editor'), (a, b, start) => {
+    if (!draft) return;
+    const x = Math.round((b[0] * 980 - 34) / 0.38),
+      y = Math.round((946 - b[1] * 980) / 0.38);
+    if (Math.min(x, y) < 0 || Math.max(x, y) > 2400) return;
+    if (start) {
+      const index = draft.obstacles.findIndex((o) =>
+        o.shape === 'circle'
+          ? Math.hypot(x - o.x_mm, y - o.y_mm) <= Math.max(o.diameter_mm / 2, 35)
+          : Math.abs(x - o.x_mm) <= o.width_mm / 2 && Math.abs(y - o.y_mm) <= o.height_mm / 2,
+      );
+      if (index >= 0) {
+        loadObstacle(index);
         return;
       }
-      owned=res.job;
-      // Immediately confirm the lease. The mission node cannot start on
-      // a queued or abandoned HTTP request alone.
-      const response=await post("pulse",{job:owned});
-      if (!cancelled() && owned===res.job) accept(response);
-    } catch (exc) {
-      if (cancelled()) return;
-      if (owned) post("cancel",{job:owned}).catch(()=>{});
-      owned="";
-      active=false;
-      error=exc.message;
-      show();
-    } finally { starting=false; nextRead=0; show(); }
-  }
-  for (const action of ["anchor","reference","micro","align","extrinsic","mount_yaw"]) {
-    $("st-"+action).addEventListener("click",()=>run(action));
-  }
-  $("ops-measure").addEventListener("click",()=>{
-    if(active || starting || owned || !camera.calibrated) return;
-    field.value=$("ops-stage").value;
-    document.querySelector('[data-tab="vision"]').click();
-    error=""; show();
-    $("st-mount").scrollIntoView({block:"center"});
-    if(!$("st-mount_yaw").disabled) run("mount_yaw");
-  });
-  $("st-camera-mode").addEventListener("click",async()=>{
-    const ticket=++generation;
-    const mode=camera.enabled || (camera.error && camera.mode!=="legacy") ? "legacy" : "direct";
-    if(!await confirmDialog($("st-camera-mode").textContent,mode==="legacy" ?
-        "将使用旧工位基准和底盘映射。已标定的相机外参继续保留。" :
-        "下次到站将按三环实测位置刷新 OPS 并直接抓放。","确认切换"))return;
-    if(ticket!==generation || document.hidden || active || owned || starting)return;
-    starting=true;error="";show();
+      if (selected >= 0) loadObstacle(-1);
+    }
+    set('x_mm', x);
+    set('y_mm', y);
     try {
-      const data=await api(cameraAPI,{method:"POST",body:{action:"mode",mode,confirmed:true}});
-      camera=data.camera_ops;
-      accept(await api("/api/stations/status"));
-    }catch(exc){error=exc.message;}
-    finally{starting=false;nextRead=0;show();}
-  });
-  document.addEventListener("hand-saved", ({detail}) => {
-    if (starting || owned || active || !detail.data?.profiles) return;
-    ++generation;
-    if (layer() !== detail.layer) {
-      field.value = {rings:"ROUGH_1", stacking:"STORAGE_2", turntable:"RAW_PICK_1"}[detail.layer];
+      editObstacle();
+    } catch (e) {
+      message(e.message, true);
     }
-    error = "";
-    accept(detail.data);
   });
-  field.addEventListener("change",()=>{error="";show();});
-  $("st-cancel").addEventListener("click",async()=>{
-    relinquish();
-    try { accept({...last,...await post("cancel"),kind:"stopping"}); }
-    catch { error="中止未确认，请立即检查现场。";show(); }
-  });
-  $("st-estop").addEventListener("click",async()=>{
-    relinquish();
-    try { await api("/api/control/estop",{method:"POST",body:{}});toast("已触发急停",false); }
-    catch { error="急停未确认，请立即使用现场急停。";show(); }
-  });
-  function leave() {
-    const job = owned;
-    relinquish();
-    if (job || starting) {
-      navigator.sendBeacon("/api/stations/cancel",new Blob([JSON.stringify({job})],{type:"application/json"}));
+  pointer($('roi'), (a, b, start) => {
+    if (start) return;
+    for (const [i, k, w, span] of [
+      [0, 'rx', 'rw', 1920],
+      [1, 'ry', 'rh', 1080],
+    ]) {
+      const low = Math.round(Math.min(a[i], b[i]) * span);
+      set(k, low);
+      set(w, Math.round(Math.max(a[i], b[i]) * span) - low);
     }
-  }
-  for (const id of ["btn-stop","btn-estop"]) {
-    $(id).addEventListener("click",relinquish,true);
-  }
-  window.addEventListener("pagehide",leave);
-  document.addEventListener("visibilitychange",()=>{ if (document.hidden) leave(); else refresh(); });
-  show();
-  refresh();
-  setInterval(refresh,210);
-}
-
-let opsPanel;
-function bindOpsPanel() {
-  const scale=$("ops-scale"), yaw=$("ops-yaw"), apply=$("st-mount-apply");
-  const path="/api/control/ops_calibration";
-  let current=null, original=null, dirty=false, writing=false, candidate=null;
-  let stationBusy=false, cameraReady=false, stage="";
-  const signed=a=>(a>0?"+":"")+Number(a.toFixed(4))+"°";
-  const message=(s,bad=false)=>{
-    setText("ops-action-result",s);
-    $("ops-action-result").classList.toggle("bad",bad);
+    drawRect();
+  });
+  $('rectangle').oninput = drawRect;
+  $('preview').onerror = () => {
+    if (stream) put('stream-info', '相机流已断开，重新点选相机可重试');
   };
-  const values=c=>({ops_pos_scale:c.ops_pos_scale,ops_mount_yaw_deg:c.ops_mount_yaw_deg});
-  function paint() {
-    const c=current;
-    const known=Number.isFinite(c?.ops_pos_scale)&&Number.isFinite(c?.ops_mount_yaw_deg);
-    const idle=known && c.idle && !writing && !stationBusy;
-    const stamp=c?.synced_at?new Date(c.synced_at*1000).toLocaleString("zh-CN",{hour12:false}):"—";
-    setPill($("ops-sync"),c?.synced?"已同步 F429 · 服务已受理":"待同步 F429",c?.synced?"ok":"warn");
-    setText("ops-saved", known ? "已保存  "+c.ops_pos_scale.toFixed(4)+"  /  "+signed(c.ops_mount_yaw_deg) : "未取得标定值");
-    setText("ops-wire",known?"协议倍率 "+fmt(c.wire_scale,3)+" · 最近受理 "+stamp+"。状态依据服务回执，硬件无倍率读回。":"");
-    $("ops-scale-help").hidden=!known || c.wire_scale===1;
-    setText("ops-reason",writing?"正在处理…":(c?.pending_reason||c?.idle_reason||(!c?"等待连接":"")));
-    $("ops-save").disabled=!idle;
-    $("ops-zero").disabled=!c?.idle || writing || stationBusy;
-    $("ops-reinit").disabled=!c?.can_reinit || writing || stationBusy;
-    $("ops-read").disabled=writing;
-    $("ops-measure").disabled=!idle || !cameraReady;
-    $("st-mount_yaw").disabled=!idle || !cameraReady || !["ROUGH_1","STORAGE_1"].includes(stage);
-    $("ops-measure").title=cameraReady?"打开三环定位并确认贴线工位":"请先标定相机-OPS 外参";
-    for (const el of document.querySelectorAll("#ops-panel .ops-step :is(input,button)")) el.disabled=writing||!known;
-    apply.hidden=!candidate || candidate.stage!==stage;
-    apply.disabled=!idle || dirty;
-    if (candidate && !apply.hidden) {
-      setText("st-mount-result","测得 "+signed(candidate.measured_deg)+" · 5 帧 · 最大残差 "+
-              fmt(candidate.max_mm,2)+" mm · 角残差 "+fmt(candidate.angle_deg,3)+"°"+
-              (dirty?"。地图页有未保存改动，请先保存或重读。":""));
-    } else if (!candidate || candidate.stage!==stage) setText("st-mount-result","");
-  }
-  function receive(c) {
-    if (!writing) {
-      current=c;
-      if (!dirty && Number.isFinite(c?.ops_pos_scale) && Number.isFinite(c?.ops_mount_yaw_deg)) {
-        original=values(c);
-        if(document.activeElement!==scale) scale.value=c.ops_pos_scale.toFixed(4);
-        if(document.activeElement!==yaw) yaw.value=String(c.ops_mount_yaw_deg);
-      }
-    }
-    paint();
-  }
-  function measured(result) {
-    candidate=result && result.frames===5 && Number.isFinite(result.measured_deg) &&
-              Math.abs(result.measured_deg)<=8 && Number.isFinite(result.max_mm) &&
-              result.max_mm>=0 && result.max_mm<=2.50000001 && Number.isFinite(result.angle_deg) &&
-              result.angle_deg>=0 && result.angle_deg<=.35000001 ? result : null;
-    paint();
-  }
-  function station(busy,available,at) {
-    if(!available || at!==stage) candidate=null;
-    stationBusy=busy; cameraReady=available; stage=at; paint();
-  }
-  for (const input of [scale,yaw]) input.oninput=()=>{dirty=true;paint();};
-  for (const step of document.querySelectorAll("#ops-panel [data-step]")) {
-    step.onclick=()=>{
-      const input=step.parentNode.querySelector("input");
-      if(!Number.isFinite(input.valueAsNumber))return;
-      input.value=String(Number((Math.min(+input.max,Math.max(+input.min,input.valueAsNumber+Number(step.dataset.step)))).toFixed(4)));
-      input.dispatchEvent(new Event("input"));
-    };
-  }
-  async function commit(measuredYaw) {
-    if (writing || !current?.idle || !original) return;
-    const a=measuredYaw ?? yaw.valueAsNumber;
-    const k=measuredYaw==null ? scale.valueAsNumber : original.ops_pos_scale;
-    if(!(k>=.85 && k<=1.15 && a>=-8 && a<=8)) {
-      message("请填写 0.85 至 1.15 的距离倍率和 ±8° 内的偏角。",true);
-      return;
-    }
-    writing=true;paint();
-    try {
-      const result=await api(path,{method:"POST",body:{ops_pos_scale:k,ops_mount_yaw_deg:a,expected:original}});
-      dirty=false;
-      current=result.ops_calibration;
-      candidate=null;
-      toast(result.message,!!current.synced);
-      message(result.message+"。下次发车将使用新标定。");
-      if (measuredYaw!=null) {
-        document.querySelector('[data-tab="map"]').click();
-        $("ops-panel").scrollIntoView({block:"center"});
-      }
-      window.dispatchEvent(new CustomEvent("r1-ops-saved",{detail:current}));
-    } catch(e) {message(e.message,true);toast(e.message,false);}
-    finally {writing=false; receive(current);}
-  }
-  $("ops-save").onclick=()=>commit();
-  apply.onclick=()=>{if(candidate && candidate.stage===stage && !dirty)commit(candidate.measured_deg);};
-  $("ops-read").onclick=async()=>{
-    if(writing)return;
-    try {
-      const info=await api(path);
-      dirty=false;receive(info.ops_calibration);message("已重读保存值。");
-    } catch(e) {message(e.message,true);}
-  };
-  async function shortcut(reset) {
-    const text=reset?"确认底盘已经停稳，并已排除触发保护的原因。将重新初始化四轮驱动，随后请检查电机就绪状态。":
-      "确认底盘静止。将依次发送 OPS STOP 和 START，重设里程计原点。距离倍率保留，旧车位登记失效。";
-    if(writing||!await confirmDialog(reset?"底盘重初始化（清保护）":"仅清零 OPS",text,"确认执行"))return;
-    if(writing || !(reset?current?.can_reinit:current?.idle))return;
-    writing=true; paint();message("");
-    try {
-      const r=await api("/api/control/"+(reset?"motor":"ops_zero"),
-        {method:"POST",body:reset?{action:"reinit"}:{},timeout:8000});
-      message(reset ? "重初始化指令已受理，请检查电机就绪状态。" :
-        "已收到新定位 · X "+r.ops.pose_x_mm+" mm · Y "+r.ops.pose_y_mm+" mm · OPS "+fmt(Number(r.ops.yaw_mdeg)/1000,2)+"°");
-    }catch(e){message(e.message,true);}
-    finally {writing=false;paint();refreshOnce();}
-  }
-  $("ops-zero").onclick=()=>shortcut(false);
-  $("ops-reinit").onclick=()=>shortcut(true);
-  paint();
-  return {receive,measured,station};
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) showCam('');
+  });
 }
+function connect() {
+  const feed = new EventSource('/api/live');
+  let previous = '',
+    running = false;
+  feed.onmessage = (e) => {
+    const value = JSON.parse(e.data);
+    if (!value.mission) return;
+    data = value;
+    stateTime = performance.now();
+    if (previous !== value.mission.route_revision) {
+      previous = value.mission.route_revision;
+      loadRoute();
+    }
+    if (running !== value.mission.running) {
+      running = value.mission.running;
+      if (running) {
+        showCam('');
+        leg = -1;
+      }
+      config();
+    }
+    render();
+  };
+  feed.onerror = () => {
+    data.connected = false;
+    render();
+  };
+  setInterval(() => {
+    if (!document.hidden && performance.now() - stateTime > 1450) render();
+  }, 700);
+  setInterval(() => {
+    if (!document.hidden && !busy && ['vision', 'diag'].includes(view)) config();
+  }, 1700);
+}
+build();
+listen();
+changeView();
+config(true);
+loadRoute();
+connect();

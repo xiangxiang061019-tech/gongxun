@@ -1,25 +1,16 @@
 <?xml version="1.0"?>
-<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
 <package format="3">
   <name>r1_vision</name>
-  <version>0.1.0</version>
-  <description>
-    R1 板材视觉识别：六色物料检测（颜色 + 图像位置 + 方位角）。
-    纯识别，不控制机械臂、不发串口。
-  </description>
+  <version>3.2.2</version>
+  <description>Camera acquisition and calibrated perception.</description>
   <maintainer email="youyeetoo@r1.local">youyeetoo</maintainer>
   <license>Apache-2.0</license>
-
-  <exec_depend>rclpy</exec_depend>
-  <exec_depend>std_msgs</exec_depend>
-  <exec_depend>sensor_msgs</exec_depend>
+  <buildtool_depend>ament_python</buildtool_depend>
+  <depend>libjpeg-dev</depend>
+  <exec_depend>r1_base</exec_depend>
   <exec_depend>r1_interfaces</exec_depend>
-
-  <test_depend>ament_copyright</test_depend>
-  <test_depend>ament_flake8</test_depend>
-  <test_depend>ament_pep257</test_depend>
-  <test_depend>python3-pytest</test_depend>
-
+  <exec_depend>python3-opencv</exec_depend>
+  <exec_depend>python3-numpy</exec_depend>
   <export>
     <build_type>ament_python</build_type>
   </export>

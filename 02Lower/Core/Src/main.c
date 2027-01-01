@@ -30,6 +30,7 @@
 #include "rk/rk_tx.h"
 #include "servo/servo_bus.h"
 #include "motor_bus/motor_bus_x42s.h"
+#include "system/fault_capture.h"
 #include "config/config_app.h"
 #include "ops/ops_link.h"
 /* USER CODE END Includes */
@@ -119,7 +120,8 @@ int main(void)
   /* Start scheduler */
   osKernelStart();
 
-  /* We should never get here as control is now taken by the scheduler */
+  /* The scheduler should never return. */
+  fault_capture(0x101U);
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
@@ -187,31 +189,43 @@ void SystemClock_Config(void)
 /* USER CODE BEGIN 4 */
 
 
+#include "system/uart_recover.h"
 void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
 {
+  const uint8_t tx_dma = uart_dma_tx_error(huart->ErrorCode & HAL_UART_ERROR_DMA,
+      huart->hdmatx ? huart->hdmatx->ErrorCode : 0U);
   if (huart->Instance == UART4)
   {
     rk_link_uart_error();
-    if ((huart->ErrorCode & HAL_UART_ERROR_DMA) != 0U)
+    if (tx_dma)
       rk_tx_uart_error();
   }
   else if (huart->Instance == USART1)
   {
     rk_link_debug_uart_error();
-    if ((huart->ErrorCode & HAL_UART_ERROR_DMA) != 0U)
+    if (tx_dma)
       rk_tx_debug_uart_error();
   }
   else if (huart->Instance == USART2)
+  {
     ops_link_uart_error();
+    if (tx_dma) ops_link_tx_aborted();
+  }
   else if (huart->Instance == USART3)
   {
-    if ((huart->ErrorCode & HAL_UART_ERROR_DMA) != 0U)
+    const uint32_t err = huart->ErrorCode;
+    if (tx_dma)
       motor_bus_x42s_uart_error();
-    motor_bus_x42s_uart_rx_error();
+    if (err & HAL_UART_ERROR_DMA)
+      motor_bus_x42s_uart_rx_error();
+    else
+      motor_bus_x42s_uart_rx_glitch();
   }
 #if SERVO_ENABLE
-  else if (huart->Instance == USART6)
+  else if (huart->Instance == USART6) {
+    if (tx_dma) servo_tx_error();
     servo_rx_error();
+  }
 #endif
 }
 
@@ -299,11 +313,7 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 void Error_Handler(void)
 {
   /* USER CODE BEGIN Error_Handler_Debug */
-  /* 记录错误标记到 RTC 备份寄存器后软复位：避免死循环只能靠断电 */
-  __HAL_RCC_PWR_CLK_ENABLE();
-  HAL_PWR_EnableBkUpAccess();
-  RTC->BKP0R = 0xDEAD0000U | 0x100U;
-  NVIC_SystemReset();
+  fault_capture(0x100U);
   /* USER CODE END Error_Handler_Debug */
 }
 

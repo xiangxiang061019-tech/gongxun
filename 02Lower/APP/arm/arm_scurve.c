@@ -45,7 +45,7 @@ bool arm_scurve_plan(arm_scurve_t *c, float from, float to,
     return u > 0.0f && isfinite(c->total) && isfinite(c->jerk);
 }
 
-/* Exact constant-jerk polynomial, used for the three braking segments. */
+/* Exact constant-jerk polynomial for unequal rise and fall halves. */
 static void integrate(arm_ref_t *s, float dt, float j)
 {
     s->p += dt * (s->v + dt * (0.5f*s->a + dt*j/6.0f));
@@ -54,24 +54,21 @@ static void integrate(arm_ref_t *s, float dt, float j)
     s->j = j;
 }
 
-static arm_ref_t brake_at(const arm_scurve_t *c, float t)
-{
-    arm_ref_t s = {c->start, c->initial_v, c->initial_a, 0.0f};
-    for (unsigned i = 0; i < 3; ++i) {
-        float dt = lesser(t, c->duration[i]);
-        integrate(&s, dt, ((float)i - 1.0f)*c->dir*c->jerk);
-        t -= dt;
-        if (t <= 0.0f) break;
-    }
-    return s;
-}
-
 arm_ref_t arm_scurve_at(const arm_scurve_t *c, float seconds)
 {
     if (seconds >= c->total) return (arm_ref_t){c->goal, 0, 0, 0};
     if (seconds < 0.0f) seconds = 0.0f;
-    if (c->braking) return brake_at(c, seconds);
-
+    if(c->down_jerk) {
+        arm_ref_t s={c->start,0,0,0};
+        const float up=-c->jerk,dn=c->down_jerk;
+        const float jerk[7]={up,0,-up,0,dn,0,-dn};
+        for(unsigned i=0;i<7 && seconds>0;i++) {
+            float step=lesser(seconds,c->duration[i]);
+            integrate(&s,step,jerk[i]);
+            seconds-=step;
+        }
+        return s;
+    }
     /* Reflect around T/2 to avoid cancellation near the destination. */
     bool end = seconds > c->total * 0.5f;
     float t = end ? c->total-seconds : seconds;
@@ -96,27 +93,31 @@ arm_ref_t arm_scurve_at(const arm_scurve_t *c, float seconds)
     return s;
 }
 
-void arm_scurve_brake(arm_scurve_t *c, float seconds, float a_max)
+/* For a given peak velocity, distance is v*(Ta+Td)/2. Reduce peak
+ * speed continuously for the triangular-jerk regime on either side. */
+static float half_time(float *dt,float v,float a,float u)
 {
-    if (c->braking || seconds >= c->total) return;
-    arm_scurve_brake_from(c,arm_scurve_at(c,seconds),a_max);
+    dt[0]=dt[2]=fminf(u,sqrtf(v*u/a));
+    dt[1]=fmaxf(0,v/a-dt[0]);
+    return 2*dt[0]+dt[1];
 }
-
-void arm_scurve_brake_from(arm_scurve_t *c, arm_ref_t s, float a_max)
+bool arm_short_drop(arm_scurve_t *c,float from,float to,float vmax)
 {
-    const float v = c->dir*s.v, a = c->dir*s.a, j = c->jerk;
-    /* Ramp a down to -B, hold if limited, return to zero. The removed
-     * speed is (2*B^2-a^2)/(2*J) + B*hold. No reversal at v=0. */
-    float B = lesser(a_max, sqrtf(j*v + 0.5f*a*a));
-    float hold = B > 0.0f ? (v + (0.5f*a*a-B*B)/j)/B : 0.0f;
-    c->braking = true;
-    c->initial_a = s.a;
-    c->initial_v = s.v;
-    c->start = s.p;
-    c->duration[0] = a+B > 0.0f ? (a+B)/j : 0.0f;
-    c->duration[1] = hold > 0.0f ? hold : 0.0f;
-    c->duration[2] = B/j;
-    for (unsigned i=3; i<7; ++i) c->duration[i] = 0.0f;
-    c->total = c->duration[0]+c->duration[1]+c->duration[2];
-    c->goal = brake_at(c, c->total).p;
+    float d=from-to;
+    if(!(d>0 && d<=25.0001f && vmax>0 && isfinite(vmax))) return false;
+    *c=(arm_scurve_t){.start=from,.goal=to,.dir=-1,.jerk=2600.f/.015f,.down_jerk=1700.f/.022f};
+    float lo=0,hi=vmax,t=0;
+    for(unsigned i=0;i<25;i++) {
+        float v=i==0 ? hi:.5f*(lo+hi);
+        t=half_time(c->duration,v,2600,.015f)+half_time(c->duration+4,v,1700,.022f);
+        if(.5f*v*t>d) hi=v;
+        else { lo=v; if(!i) break; }
+    }
+    if(lo<=0) return false;
+    t=half_time(c->duration,lo,2600,.015f)+half_time(c->duration+4,lo,1700,.022f);
+    c->peak_v=lo;
+    c->peak_a=c->duration[0]*c->jerk;
+    c->duration[3]=fmaxf(0,d/lo-.5f*t);
+    c->total=t+c->duration[3];
+    return true;
 }

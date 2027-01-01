@@ -1,0 +1,29 @@
+[Unit]
+Description=R1 V3 HDMI touch display
+After=display-manager.service r1-ui.service
+Wants=r1-ui.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=youyeetoo
+Group=youyeetoo
+WorkingDirectory=/opt/r1-v3/current
+Environment=HOME=/home/youyeetoo
+Environment=R1_RUNTIME_DIR=/run/r1-v3
+Environment=DISPLAY=:0
+Environment=XAUTHORITY=/home/youyeetoo/.Xauthority
+Environment=GDK_BACKEND=x11
+Environment=GDK_SCALE=1
+EnvironmentFile=-/etc/r1-v3.env
+ExecStart=/bin/bash /opt/r1-v3/current/deploy/start.bash kiosk
+NoNewPrivileges=true
+ProtectSystem=full
+UMask=0077
+KillSignal=SIGINT
+TimeoutStopSec=15
+Restart=always
+RestartSec=4
+
+[Install]
+WantedBy=graphical.target

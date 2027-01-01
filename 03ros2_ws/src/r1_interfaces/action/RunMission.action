@@ -1,10 +1,14 @@
-# Select a start zone and execute the fixed competition checkpoint sequence.
-uint8 start_zone
-bool perform_startup_scan
-bool wait_for_task_code
+uint8 zone
+float32 speed_scale
+string route_revision
+string origin
+int64 requested_ns
 ---
+uint64 run_id
 bool success
-uint16 error_code
 string message
 ---
-MissionStatus status
+uint64 run_id
+string stage
+uint8 completed
+float32 elapsed_s

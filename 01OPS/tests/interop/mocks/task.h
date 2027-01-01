@@ -1,0 +1,1 @@
+/* No scheduler is required for the synchronous link test. */
